@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS nodes (
     service_clients_json TEXT NOT NULL DEFAULT '[]',
     last_seen_at INTEGER NOT NULL DEFAULT 0,
     offline_alerted INTEGER NOT NULL DEFAULT 0,
+    sort_order INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
 
@@ -163,6 +164,17 @@ class Database:
         }
         if "agent_version" not in node_cols:
             self._conn.execute("ALTER TABLE nodes ADD COLUMN agent_version TEXT NOT NULL DEFAULT ''")
+        if "sort_order" not in node_cols:
+            self._conn.execute("ALTER TABLE nodes ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
+
+        max_row = self._conn.execute("SELECT COALESCE(MAX(sort_order), 0) AS m FROM nodes").fetchone()
+        next_order = int(max_row["m"]) if max_row and max_row["m"] is not None else 0
+        unset_rows = self._conn.execute(
+            "SELECT id FROM nodes WHERE sort_order <= 0 ORDER BY created_at ASC, rowid ASC"
+        ).fetchall()
+        for r in unset_rows:
+            next_order += 1
+            self._conn.execute("UPDATE nodes SET sort_order = ? WHERE id = ?", (next_order, r["id"]))
 
         # Archive legacy SVC-501 open events so they no longer clutter pending high-risk review
         self._conn.execute(
@@ -349,9 +361,11 @@ class Database:
     def create_node(self, node_id: str, name: str, token_hash: str) -> Dict[str, Any]:
         now = int(time.time())
         with self.tx() as conn:
+            row = conn.execute("SELECT COALESCE(MAX(sort_order), 0) AS m FROM nodes").fetchone()
+            next_order = (int(row["m"]) if row and row["m"] is not None else 0) + 1
             conn.execute(
-                "INSERT INTO nodes(id, name, token_hash, status, enabled, created_at) VALUES (?, ?, ?, 'offline', 1, ?)",
-                (node_id, name[:80], token_hash, now),
+                "INSERT INTO nodes(id, name, token_hash, status, enabled, sort_order, created_at) VALUES (?, ?, ?, 'offline', 1, ?, ?)",
+                (node_id, name[:80], token_hash, next_order, now),
             )
         node = self.get_node(node_id)
         assert node is not None
@@ -369,7 +383,7 @@ class Database:
 
     def list_nodes(self, mask_ip: bool = False) -> List[Dict[str, Any]]:
         with self._lock:
-            rows = self._conn.execute("SELECT * FROM nodes ORDER BY created_at ASC, rowid ASC").fetchall()
+            rows = self._conn.execute("SELECT * FROM nodes ORDER BY sort_order ASC, created_at ASC, rowid ASC").fetchall()
             open_counts = {
                 r["node_id"]: int(r["c"])
                 for r in self._conn.execute(
@@ -406,6 +420,36 @@ class Database:
         with self.tx() as conn:
             cur = conn.execute(f"UPDATE nodes SET {', '.join(fields)} WHERE id = ?", params)
             return cur.rowcount > 0
+
+    def reorder_nodes(self, node_ids: List[str]) -> bool:
+        """Persist custom node display order; unmentioned existing nodes are preserved at the end."""
+        deduped: List[str] = []
+        seen = set()
+        for raw_id in node_ids:
+            nid = str(raw_id or "").strip()
+            if nid and nid not in seen:
+                seen.add(nid)
+                deduped.append(nid)
+        if not deduped:
+            return False
+        with self.tx() as conn:
+            existing_rows = conn.execute(
+                "SELECT id FROM nodes ORDER BY sort_order ASC, created_at ASC, rowid ASC"
+            ).fetchall()
+            existing_ids = [str(r["id"]) for r in existing_rows]
+            existing_set = set(existing_ids)
+            ordered = [nid for nid in deduped if nid in existing_set]
+            if not ordered:
+                return False
+            ordered_set = set(ordered)
+            for nid in existing_ids:
+                if nid not in ordered_set:
+                    ordered.append(nid)
+            conn.executemany(
+                "UPDATE nodes SET sort_order = ? WHERE id = ?",
+                [(idx, nid) for idx, nid in enumerate(ordered, start=1)],
+            )
+            return True
 
     def delete_node(self, node_id: str) -> bool:
         with self.tx() as conn:
@@ -486,6 +530,7 @@ class Database:
             "os_info": row["os_info"],
             "ip": row["ip"],
             "agent_version": row["agent_version"] if "agent_version" in row.keys() else "",
+            "sort_order": int(row["sort_order"]) if "sort_order" in row.keys() else 0,
             "metrics": _safe_json_loads(row["metrics_json"], {}),
             "collectors": _safe_json_loads(row["collectors_json"], []),
             "listening_ports": _safe_json_loads(row["listening_ports_json"], []),

@@ -499,6 +499,10 @@ def make_handler(runtime: HubRuntime):
                 if self._require_user(check_csrf=True):
                     self._handle_put_notifications()
                 return
+            if parsed.path == "/api/nodes/order":
+                if self._require_user(check_csrf=True):
+                    self._handle_reorder_nodes()
+                return
             self._send_json(404, {"error": "Not Found"})
 
         def do_DELETE(self) -> None:
@@ -929,6 +933,26 @@ def make_handler(runtime: HubRuntime):
                 self._send_json(404, {"error": "节点不存在或无更新项"})
                 return
             self._send_json(200, {"ok": True})
+
+        def _handle_reorder_nodes(self) -> None:
+            body, code = self._read_json_body()
+            if body is None:
+                self._send_json(code, {"error": "无效请求体"})
+                return
+            raw_ids = body.get("node_ids")
+            if not isinstance(raw_ids, list) or not all(isinstance(x, str) for x in raw_ids):
+                self._send_json(400, {"error": "node_ids 必须为字符串列表"})
+                return
+            if not runtime.db.reorder_nodes(raw_ids):
+                self._send_json(400, {"error": "没有可排序的有效节点"})
+                return
+            latest_ver = get_latest_agent_version(runtime)
+            nodes = _annotate_nodes_version(
+                runtime.db.list_nodes(mask_ip=runtime.config.mask_node_ip),
+                latest_ver,
+            )
+            runtime.sse.publish("heartbeat", {"reordered": True})
+            self._send_json(200, {"ok": True, "nodes": nodes})
 
         def _handle_rotate_token(self, path: str) -> None:
             parts = path.split("/")

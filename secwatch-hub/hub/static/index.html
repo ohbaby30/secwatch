@@ -246,6 +246,11 @@
     border: 1px solid var(--border);
     color: var(--text-muted);
   }
+  .node-card.sort-mode { border-style: dashed; border-color: var(--accent); cursor: grab; }
+  .node-card.sort-mode:active { cursor: grabbing; }
+  .node-card.drag-over, .list-item.drag-over { border-color: var(--accent); background: var(--accent-soft); }
+  .node-sort-bar { display: flex; justify-content: flex-end; gap: 6px; margin-top: 8px; padding-top: 6px; border-top: 1px dashed var(--border); }
+  .drag-handle { cursor: grab; color: var(--text-muted); font-family: var(--mono); user-select: none; margin-right: 4px; }
 
   /* Main Split */
   .main-grid {
@@ -515,7 +520,10 @@
     <!-- Node Matrix -->
     <div class="section-title">
       <span>服务器安全矩阵（点击卡片筛选对应主机事件）</span>
-      <button id="btn-clear-node" class="btn btn-sm hidden" type="button">查看全部主机</button>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button id="btn-sort-nodes" class="btn btn-sm" type="button">调整排序</button>
+        <button id="btn-clear-node" class="btn btn-sm hidden" type="button">查看全部主机</button>
+      </div>
     </div>
     <section id="nodes-grid" class="nodes-grid"></section>
 
@@ -797,6 +805,8 @@
     pollTimer: null,
     rules: [],
     nodes: [],
+    sortMode: false,
+    draggingNodeId: "",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -918,7 +928,9 @@
         hideInstallCmd();
       }
     }
-    renderNodes(state.nodes);
+    if (!state.draggingNodeId) {
+      renderNodes(state.nodes);
+    }
     renderTrend(data.trend_24h || []);
     renderVisitors(data.active_service_visitors || []);
     renderTopIps(data.top_ips || []);
@@ -931,6 +943,79 @@
       return `<span class="tag" style="color:var(--ok);border-color:rgba(16,185,129,0.4)">${esc(ver)} 最新</span>`;
     }
     return `<span class="tag" style="color:var(--medium);border-color:rgba(245,158,11,0.45)" title="在被控机执行 sudo secwatch-update 即可升级">${esc(ver)} · 需升级</span>`;
+  }
+
+  async function saveNodeOrder(nodeIds) {
+    try {
+      const res = await api("/api/nodes/order", {
+        method: "PUT",
+        body: JSON.stringify({ node_ids: nodeIds }),
+      });
+      if (Array.isArray(res.nodes)) {
+        state.nodes = res.nodes;
+        renderNodes(state.nodes);
+      } else {
+        await loadSummary();
+      }
+      if (!$("modal-backdrop").classList.contains("hidden")) {
+        await loadNodesManage();
+      }
+      showToast("节点顺序已保存");
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  function reorderIdList(list, fromId, toId) {
+    const ids = list.map((n) => n.id);
+    const fromIdx = ids.indexOf(fromId);
+    const toIdx = ids.indexOf(toId);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx === toIdx) return null;
+    const [moved] = ids.splice(fromIdx, 1);
+    ids.splice(toIdx, 0, moved);
+    return ids;
+  }
+
+  function moveNodeByDelta(list, nodeId, delta) {
+    const ids = list.map((n) => n.id);
+    const idx = ids.indexOf(nodeId);
+    const target = idx + delta;
+    if (idx < 0 || target < 0 || target >= ids.length) return null;
+    [ids[idx], ids[target]] = [ids[target], ids[idx]];
+    return ids;
+  }
+
+  function bindReorderInteractions(container, itemSelector, list) {
+    container.querySelectorAll(itemSelector).forEach((el) => {
+      const nid = el.getAttribute("data-node-id");
+      el.addEventListener("dragstart", (e) => {
+        state.draggingNodeId = nid;
+        el.style.opacity = "0.55";
+        if (e.dataTransfer) {
+          e.dataTransfer.effectAllowed = "move";
+          e.dataTransfer.setData("text/plain", nid);
+        }
+      });
+      el.addEventListener("dragover", (e) => {
+        if (!state.draggingNodeId || state.draggingNodeId === nid) return;
+        e.preventDefault();
+        el.classList.add("drag-over");
+      });
+      el.addEventListener("dragleave", () => el.classList.remove("drag-over"));
+      el.addEventListener("drop", async (e) => {
+        e.preventDefault();
+        el.classList.remove("drag-over");
+        const fromId = state.draggingNodeId || (e.dataTransfer ? e.dataTransfer.getData("text/plain") : "");
+        state.draggingNodeId = "";
+        const nextIds = reorderIdList(list, fromId, nid);
+        if (nextIds) await saveNodeOrder(nextIds);
+      });
+      el.addEventListener("dragend", () => {
+        state.draggingNodeId = "";
+        el.style.opacity = "";
+        container.querySelectorAll(itemSelector).forEach((x) => x.classList.remove("drag-over"));
+      });
+    });
   }
 
   function renderNodes(nodes) {
@@ -951,7 +1036,7 @@
       return;
     }
 
-    grid.innerHTML = nodes.map((n) => {
+    grid.innerHTML = nodes.map((n, idx) => {
       const m = n.metrics || {};
       const cpu = Math.min(100, Math.round(m.cpu_pct || 0));
       const mem = Math.min(100, Math.round(m.mem_pct || 0));
@@ -959,14 +1044,20 @@
       const dotCls = !n.enabled ? "dot-warn" : (n.status === "online" ? "dot-ok" : "dot-bad");
       const visitors = (n.service_clients || []).length;
       const activeCls = state.selectedNodeId === n.id ? "active" : "";
+      const sortCls = state.sortMode ? "sort-mode" : "";
       const highBadge = n.open_high_count > 0
         ? `<span class="badge sev-high node-status">${n.open_high_count} 高危</span>`
         : `<span class="muted node-status">${n.status === "online" ? "在线" : "失联"}</span>`;
       const tags = (n.collectors || []).map((c) => `<span class="tag">${esc(c)}</span>`).join("");
+      const sortBar = state.sortMode ? `
+        <div class="node-sort-bar">
+          <button class="btn btn-sm" data-move-node="${esc(n.id)}" data-delta="-1" type="button" ${idx === 0 ? "disabled" : ""}>← 前移</button>
+          <button class="btn btn-sm" data-move-node="${esc(n.id)}" data-delta="1" type="button" ${idx === nodes.length - 1 ? "disabled" : ""}>后移 →</button>
+        </div>` : "";
       return `
-        <div class="node-card ${activeCls}" data-node-id="${esc(n.id)}">
+        <div class="node-card ${activeCls} ${sortCls}" data-node-id="${esc(n.id)}" ${state.sortMode ? 'draggable="true"' : ""}>
           <div class="node-head">
-            <div class="node-name"><span class="rule-code">#${esc(n.seq || "-")}</span><span class="dot ${dotCls}"></span><span class="node-title" title="${esc(n.name)}">${esc(n.name)}</span></div>
+            <div class="node-name">${state.sortMode ? '<span class="drag-handle">⋮⋮</span>' : ""}<span class="rule-code">#${esc(n.seq || "-")}</span><span class="dot ${dotCls}"></span><span class="node-title" title="${esc(n.name)}">${esc(n.name)}</span></div>
             ${highBadge}
           </div>
           <div class="node-meta">${esc(n.os_info || "等待首次心跳")}${n.ip ? ` · ${esc(n.ip)}` : ""}</div>
@@ -980,8 +1071,21 @@
             ${tags}
             ${visitors > 0 ? `<span class="tag" style="color:var(--accent)">服务访客 ${visitors}</span>` : ""}
           </div>
+          ${sortBar}
         </div>`;
     }).join("");
+
+    if (state.sortMode) {
+      bindReorderInteractions(grid, ".node-card", nodes);
+      grid.querySelectorAll("[data-move-node]").forEach((btn) => {
+        btn.addEventListener("click", async (e) => {
+          e.stopPropagation();
+          const nextIds = moveNodeByDelta(nodes, btn.getAttribute("data-move-node"), Number(btn.getAttribute("data-delta")));
+          if (nextIds) await saveNodeOrder(nextIds);
+        });
+      });
+      return;
+    }
 
     grid.querySelectorAll(".node-card").forEach((el) => {
       el.addEventListener("click", () => {
@@ -1249,19 +1353,29 @@
       box.innerHTML = '<div class="muted">暂无节点</div>';
       return;
     }
-    box.innerHTML = list.map((n) => `
-      <div class="list-item">
+    box.innerHTML = list.map((n, idx) => `
+      <div class="list-item" draggable="true" data-node-id="${esc(n.id)}">
         <div>
-          <span class="rule-code" style="margin-right:6px">#${esc(n.seq || "-")}</span><strong>${esc(n.name)}</strong> <span class="mono muted">(${esc(n.id)})</span> ${renderNodeVersionBadge(n)}
+          <span class="drag-handle" title="拖拽调整顺序">⋮⋮</span><span class="rule-code" style="margin-right:6px">#${esc(n.seq || "-")}</span><strong>${esc(n.name)}</strong> <span class="mono muted">(${esc(n.id)})</span> ${renderNodeVersionBadge(n)}
           <div class="muted">状态: ${n.status}${n.ip ? ` · IP: ${esc(n.ip)}` : " · 公网 IP 已隐藏"}</div>
         </div>
-        <div style="display:flex;gap:6px">
+        <div style="display:flex;gap:6px;flex-wrap:wrap">
+          <button class="btn btn-sm" data-m-move="${esc(n.id)}" data-delta="-1" type="button" ${idx === 0 ? "disabled" : ""} title="上移">↑</button>
+          <button class="btn btn-sm" data-m-move="${esc(n.id)}" data-delta="1" type="button" ${idx === list.length - 1 ? "disabled" : ""} title="下移">↓</button>
           <button class="btn btn-sm" data-rotate="${esc(n.id)}" data-name="${esc(n.name)}" type="button">轮换Token</button>
           <button class="btn btn-sm" data-toggle="${esc(n.id)}" data-en="${n.enabled ? "0" : "1"}" type="button">${n.enabled ? "禁用" : "启用"}</button>
           <button class="btn btn-sm btn-danger" data-del-node="${esc(n.id)}" type="button">删除</button>
         </div>
       </div>
     `).join("");
+
+    bindReorderInteractions(box, ".list-item", list);
+    box.querySelectorAll("[data-m-move]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const nextIds = moveNodeByDelta(list, b.getAttribute("data-m-move"), Number(b.getAttribute("data-delta")));
+        if (nextIds) await saveNodeOrder(nextIds);
+      });
+    });
 
     box.querySelectorAll("[data-rotate]").forEach((b) => {
       b.addEventListener("click", async () => {
@@ -1413,6 +1527,13 @@
     }
     state.notifyPerm = Notification.permission === "granted" && !state.notifyPerm;
     $("btn-notify-perm").textContent = `桌面提醒: ${state.notifyPerm ? "开" : "关"}`;
+  });
+
+  $("btn-sort-nodes").addEventListener("click", () => {
+    state.sortMode = !state.sortMode;
+    $("btn-sort-nodes").textContent = state.sortMode ? "完成排序" : "调整排序";
+    $("btn-sort-nodes").classList.toggle("btn-primary", state.sortMode);
+    renderNodes(state.nodes);
   });
 
   $("btn-clear-node").addEventListener("click", () => {
