@@ -1,0 +1,1665 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SecWatch — Debian / Ubuntu 安全监控看板</title>
+<style>
+  :root {
+    --bg: #0b0f17;
+    --bg-elev: #111827;
+    --bg-card: #151e2e;
+    --bg-hover: #1c273b;
+    --border: #243147;
+    --text: #e5edf7;
+    --text-muted: #8b9bb4;
+    --accent: #38bdf8;
+    --accent-soft: rgba(56, 189, 248, 0.14);
+    --critical: #ef4444;
+    --critical-soft: rgba(239, 68, 68, 0.16);
+    --high: #f97316;
+    --high-soft: rgba(249, 115, 22, 0.16);
+    --medium: #f59e0b;
+    --medium-soft: rgba(245, 158, 11, 0.15);
+    --info: #06b6d4;
+    --info-soft: rgba(6, 182, 212, 0.15);
+    --ok: #10b981;
+    --ok-soft: rgba(16, 185, 129, 0.15);
+    --shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  }
+
+  html[data-theme="light"] {
+    --bg: #f3f6fb;
+    --bg-elev: #ffffff;
+    --bg-card: #ffffff;
+    --bg-hover: #eef3fa;
+    --border: #dce4f0;
+    --text: #111827;
+    --text-muted: #5b6b82;
+    --accent: #0284c7;
+    --accent-soft: rgba(2, 132, 199, 0.12);
+    --critical: #dc2626;
+    --critical-soft: rgba(220, 38, 38, 0.11);
+    --high: #ea580c;
+    --high-soft: rgba(234, 88, 12, 0.11);
+    --medium: #d97706;
+    --medium-soft: rgba(217, 119, 6, 0.11);
+    --info: #0891b2;
+    --info-soft: rgba(8, 145, 178, 0.11);
+    --ok: #059669;
+    --ok-soft: rgba(5, 150, 105, 0.11);
+    --shadow: 0 12px 28px rgba(15, 23, 42, 0.1);
+  }
+
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 13px;
+    line-height: 1.5;
+  }
+
+  button, input, select {
+    font-family: inherit;
+    font-size: 13px;
+    color: var(--text);
+  }
+
+  .hidden { display: none !important; }
+
+  /* Login */
+  .login-wrap {
+    min-height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .login-card {
+    width: 100%;
+    max-width: 380px;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 28px;
+    box-shadow: var(--shadow);
+  }
+  .login-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 18px;
+    font-weight: 700;
+    margin-bottom: 6px;
+  }
+  .login-sub { color: var(--text-muted); font-size: 12px; margin-bottom: 20px; }
+  .field { margin-bottom: 14px; }
+  .field label { display: block; font-size: 12px; color: var(--text-muted); margin-bottom: 5px; }
+  .input, .select {
+    width: 100%;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    outline: none;
+  }
+  .input:focus, .select:focus { border-color: var(--accent); }
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-elev);
+    padding: 7px 12px;
+    border-radius: 8px;
+    cursor: pointer;
+    font-weight: 500;
+    white-space: nowrap;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  .btn:hover { background: var(--bg-hover); }
+  .btn-primary {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+  }
+  .btn-primary:hover { filter: brightness(1.08); background: var(--accent); }
+  .btn-danger {
+    background: var(--critical-soft);
+    border-color: rgba(239, 68, 68, 0.4);
+    color: var(--critical);
+  }
+  .btn-sm { padding: 4px 9px; font-size: 12px; border-radius: 6px; }
+  .err-box {
+    background: var(--critical-soft);
+    color: var(--critical);
+    border: 1px solid rgba(239, 68, 68, 0.35);
+    padding: 8px 10px;
+    border-radius: 8px;
+    margin-bottom: 12px;
+    font-size: 12px;
+  }
+
+  /* Topbar */
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: var(--bg-elev);
+    border-bottom: 1px solid var(--border);
+    padding: 10px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-weight: 700;
+    font-size: 15px;
+  }
+  .sse-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; display: inline-block; }
+  .dot-ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
+  .dot-warn { background: var(--medium); }
+  .dot-bad { background: var(--critical); box-shadow: 0 0 8px var(--critical); }
+  .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  .container { max-width: 1520px; margin: 0 auto; padding: 16px 20px 36px; }
+
+  /* KPI Grid */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .kpi-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .kpi-label { color: var(--text-muted); font-size: 12px; margin-bottom: 4px; }
+  .kpi-val { font-size: 24px; font-weight: 700; font-family: var(--mono); }
+  .kpi-sub { font-size: 11px; color: var(--text-muted); margin-top: 3px; }
+
+  /* Nodes Matrix */
+  .section-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-muted);
+    margin: 0 0 10px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .nodes-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(265px, 1fr));
+    gap: 10px;
+    margin-bottom: 18px;
+  }
+  .node-card {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    padding: 12px 14px;
+    cursor: pointer;
+    transition: border-color 0.15s, background 0.15s;
+  }
+  .node-card:hover { background: var(--bg-hover); }
+  .node-card.active { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .node-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+  .node-name { font-weight: 600; display: flex; align-items: center; gap: 7px; min-width: 0; flex: 1; }
+  .node-name .dot, .node-name .rule-code { flex-shrink: 0; }
+  .node-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .node-status { flex-shrink: 0; white-space: nowrap; }
+  .node-meta { font-size: 11px; color: var(--text-muted); margin-bottom: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .bars { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-bottom: 8px; }
+  .bar-item { font-size: 10px; color: var(--text-muted); }
+  .bar-track { height: 5px; background: var(--bg); border-radius: 4px; overflow: hidden; margin-top: 2px; }
+  .bar-fill { height: 100%; background: var(--accent); border-radius: 4px; }
+  .node-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+  .tag {
+    font-size: 10px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    color: var(--text-muted);
+  }
+
+  /* Main Split */
+  .main-grid {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 360px;
+    gap: 16px;
+    align-items: start;
+  }
+  .panel {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+  }
+  .panel-head {
+    padding: 12px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .filters {
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    background: var(--bg-elev);
+  }
+  .filters .select, .filters .input { width: auto; min-width: 118px; padding: 6px 8px; font-size: 12px; }
+  .filters .input-search { flex: 1; min-width: 170px; }
+
+  /* Table */
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td {
+    padding: 9px 10px;
+    text-align: left;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th { font-size: 11px; color: var(--text-muted); font-weight: 600; background: var(--bg-elev); white-space: nowrap; }
+  tr.ev-row { cursor: pointer; transition: background 0.12s; }
+  tr.ev-row:hover { background: var(--bg-hover); }
+  tr.ev-new { animation: flashRow 1.6s ease-out; }
+  @keyframes flashRow {
+    0% { background: var(--accent-soft); }
+    100% { background: transparent; }
+  }
+
+  .badge {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 600;
+    font-family: var(--mono);
+    white-space: nowrap;
+  }
+  .sev-critical { background: var(--critical-soft); color: var(--critical); }
+  .sev-high { background: var(--high-soft); color: var(--high); }
+  .sev-medium { background: var(--medium-soft); color: var(--medium); }
+  .sev-info { background: var(--info-soft); color: var(--info); }
+  .st-open { background: var(--high-soft); color: var(--high); }
+  .st-resolved { background: var(--ok-soft); color: var(--ok); }
+  .st-ignored { background: var(--bg); color: var(--text-muted); border: 1px solid var(--border); }
+  .rule-code { font-family: var(--mono); font-size: 11px; color: var(--accent); background: var(--accent-soft); padding: 2px 6px; border-radius: 4px; white-space: nowrap; }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .muted { color: var(--text-muted); font-size: 11px; }
+
+  /* Sidebar */
+  .side-stack { display: flex; flex-direction: column; gap: 14px; }
+  .side-body { padding: 12px 14px; }
+  .list-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 0;
+    border-bottom: 1px solid var(--border);
+  }
+  .list-item:last-child { border-bottom: none; }
+
+  /* Drawer & Modal */
+  .backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.55);
+    z-index: 60;
+    display: flex;
+    justify-content: flex-end;
+  }
+  .drawer {
+    width: 100%;
+    max-width: 520px;
+    height: 100%;
+    background: var(--bg-card);
+    border-left: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    box-shadow: var(--shadow);
+  }
+  .drawer-head {
+    padding: 14px 18px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .drawer-body { padding: 16px 18px; overflow-y: auto; flex: 1; }
+  .kv-grid { display: grid; grid-template-columns: 95px 1fr; gap: 8px 10px; margin-bottom: 14px; font-size: 12px; }
+  .kv-k { color: var(--text-muted); }
+  .pre-box {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    font-family: var(--mono);
+    font-size: 11px;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-all;
+    max-height: 220px;
+  }
+  .cmd-card {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    margin-bottom: 8px;
+  }
+  .cmd-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; font-size: 11px; color: var(--text-muted); }
+  .cmd-line { font-family: var(--mono); font-size: 11px; word-break: break-all; }
+
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.6);
+    z-index: 70;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+  }
+  .modal {
+    width: 100%;
+    max-width: 760px;
+    max-height: 90vh;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    display: flex;
+    flex-direction: column;
+    box-shadow: var(--shadow);
+  }
+  .tabs { display: flex; gap: 4px; padding: 0 16px; border-bottom: 1px solid var(--border); background: var(--bg-elev); }
+  .tab-btn {
+    padding: 10px 14px;
+    border: none;
+    background: transparent;
+    cursor: pointer;
+    color: var(--text-muted);
+    border-bottom: 2px solid transparent;
+    font-weight: 500;
+  }
+  .tab-btn.active { color: var(--accent); border-bottom-color: var(--accent); }
+  .modal-body { padding: 16px 18px; overflow-y: auto; }
+  .toast {
+    position: fixed;
+    bottom: 20px;
+    right: 20px;
+    z-index: 90;
+    background: var(--bg-elev);
+    border: 1px solid var(--accent);
+    padding: 9px 14px;
+    border-radius: 8px;
+    box-shadow: var(--shadow);
+    font-size: 12px;
+  }
+
+  @media (max-width: 1120px) {
+    .main-grid { grid-template-columns: 1fr; }
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  @media (max-width: 600px) {
+    .kpi-grid { grid-template-columns: 1fr; }
+  }
+</style>
+</head>
+<body>
+
+<!-- Login Screen -->
+<div id="login-screen" class="login-wrap">
+  <form id="login-form" class="login-card">
+    <div class="login-brand">
+      <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+      <span>SecWatch 安全看板</span>
+    </div>
+    <div class="login-sub">Debian / Ubuntu 多机集中安全态势监控（只读）</div>
+    <div id="login-error" class="err-box hidden"></div>
+    <div class="field">
+      <label for="login-user">管理员账号</label>
+      <input id="login-user" class="input" type="text" value="admin" autocomplete="username" required>
+    </div>
+    <div class="field">
+      <label for="login-pass">登录密码</label>
+      <input id="login-pass" class="input" type="password" autocomplete="current-password" required>
+    </div>
+    <div id="login-totp-wrap" class="field hidden">
+      <label for="login-totp">两步验证码（6 位动态码）</label>
+      <input id="login-totp" class="input mono" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="输入认证器 6 位数字">
+    </div>
+    <button class="btn btn-primary" style="width:100%;margin-top:4px" type="submit">登录看板</button>
+  </form>
+</div>
+
+<!-- Dashboard App -->
+<div id="app-screen" class="hidden">
+  <header class="topbar">
+    <div class="brand">
+      <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+      <span>SecWatch 服务器安全看板</span>
+      <span id="hub-ver-tag" class="tag hidden"></span>
+      <span id="sse-pill" class="sse-pill"><span id="sse-dot" class="dot dot-warn"></span><span id="sse-text">连接中</span></span>
+    </div>
+    <div class="top-actions">
+      <button id="btn-notify-perm" class="btn btn-sm" type="button" title="高危事件浏览器桌面提醒">桌面提醒: 关</button>
+      <button id="btn-sound" class="btn btn-sm" type="button">提示音: 关</button>
+      <select id="theme-select" class="select" style="width:auto;padding:4px 8px;font-size:12px" title="界面主题">
+        <option value="auto">主题: 跟随系统</option>
+        <option value="dark">主题: 深色</option>
+        <option value="light">主题: 浅色</option>
+      </select>
+      <button id="btn-manage" class="btn btn-sm btn-primary" type="button">节点与系统设置</button>
+      <button id="btn-logout" class="btn btn-sm" type="button">退出</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- KPI Row -->
+    <section class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">受控服务器</div>
+        <div id="kpi-nodes" class="kpi-val">0 / 0</div>
+        <div id="kpi-nodes-sub" class="kpi-sub">在线 / 总计</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">待审核高危告警</div>
+        <div id="kpi-high" class="kpi-val" style="color:var(--high)">0</div>
+        <div class="kpi-sub">Critical + High 未处理</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">24h 疑似攻击次数</div>
+        <div id="kpi-attacks" class="kpi-val">0</div>
+        <div class="kpi-sub">已聚合爆破 / 扫描 / 入侵信号</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">24h 活跃攻击源 IP</div>
+        <div id="kpi-ips" class="kpi-val">0</div>
+        <div class="kpi-sub">去重公网 / 异常源地址</div>
+      </div>
+    </section>
+
+    <!-- Node Matrix -->
+    <div class="section-title">
+      <span>服务器安全矩阵（点击卡片筛选对应主机事件）</span>
+      <button id="btn-clear-node" class="btn btn-sm hidden" type="button">查看全部主机</button>
+    </div>
+    <section id="nodes-grid" class="nodes-grid"></section>
+
+    <!-- Main Split -->
+    <section class="main-grid">
+      <div class="panel">
+        <div class="panel-head">
+          <div style="font-weight:600">实时风险与行为事件流</div>
+          <div style="display:flex;gap:8px;align-items:center">
+            <span id="ev-total-badge" class="muted">共 0 条</span>
+            <button id="btn-batch-resolve" class="btn btn-sm" type="button">批量标记已处理</button>
+            <button id="btn-refresh" class="btn btn-sm" type="button">刷新</button>
+          </div>
+        </div>
+        <div id="view-tabs" class="tabs" style="flex-wrap:wrap">
+          <button class="tab-btn active" data-view="harmful" type="button">高危待处理（有害）</button>
+          <button class="tab-btn" data-view="scans" type="button">外围扫描/拦截</button>
+          <button class="tab-btn" data-view="normal" type="button">常规行为记录</button>
+          <button class="tab-btn" data-view="all" type="button">全部事件</button>
+        </div>
+        <div class="filters">
+          <select id="f-node" class="select"><option value="">全部主机</option></select>
+          <select id="f-sev" class="select">
+            <option value="critical,high" selected>高危 (CRITICAL+HIGH)</option>
+            <option value="">全部级别</option>
+            <option value="critical">CRITICAL</option>
+            <option value="high">HIGH</option>
+            <option value="medium">MEDIUM</option>
+            <option value="info">INFO</option>
+          </select>
+          <select id="f-cat" class="select">
+            <option value="">全部类别</option>
+            <option value="ssh">SSH 登录</option>
+            <option value="privilege">提权与账号</option>
+            <option value="fim">文件防篡改</option>
+            <option value="process">进程异常</option>
+            <option value="network">端口与外连</option>
+            <option value="firewall">防火墙拦截</option>
+            <option value="web">Web 扫描</option>
+            <option value="docker">Docker 容器</option>
+            <option value="frp">FRP 穿透</option>
+            <option value="service">服务访客</option>
+            <option value="hub">看板与节点</option>
+          </select>
+          <select id="f-rule" class="select"><option value="">全部规则编号</option></select>
+          <select id="f-status" class="select">
+            <option value="open" selected>待审核</option>
+            <option value="">全部状态</option>
+            <option value="resolved">已处理</option>
+            <option value="ignored">已忽略</option>
+          </select>
+          <input id="f-q" class="input input-search" type="search" placeholder="搜索 IP / 规则 / 摘要...">
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th style="width:28px"><input id="chk-all" type="checkbox"></th>
+                <th>时间</th>
+                <th>服务器</th>
+                <th>规则</th>
+                <th>级别</th>
+                <th>事件摘要</th>
+                <th>来源 IP / 归属</th>
+                <th>次数</th>
+                <th>状态</th>
+                <th style="width:48px">详情</th>
+              </tr>
+            </thead>
+            <tbody id="events-tbody"></tbody>
+          </table>
+        </div>
+        <div class="panel-head" style="border-top:1px solid var(--border);border-bottom:none">
+          <button id="btn-prev" class="btn btn-sm" type="button">上一页</button>
+          <span id="page-info" class="muted">第 1 页</span>
+          <button id="btn-next" class="btn btn-sm" type="button">下一页</button>
+        </div>
+      </div>
+
+      <!-- Right Sidebar -->
+      <aside class="side-stack">
+        <div class="panel">
+          <div class="panel-head"><span style="font-weight:600">24 小时告警趋势</span><span class="muted">高危 vs 常规</span></div>
+          <div class="side-body">
+            <svg id="trend-svg" viewBox="0 0 320 110" width="100%" height="110"></svg>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><span style="font-weight:600">活跃服务访客（Xray 等）</span><span id="visitors-count" class="muted">0</span></div>
+          <div id="visitors-list" class="side-body" style="max-height:360px;overflow-y:auto"></div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-head"><span style="font-weight:600">24h Top 攻击源 IP</span><span class="muted">点击筛选</span></div>
+          <div id="top-ips-list" class="side-body"></div>
+        </div>
+      </aside>
+    </section>
+  </main>
+</div>
+
+<!-- Event Detail Drawer -->
+<div id="drawer-backdrop" class="backdrop hidden">
+  <div class="drawer">
+    <div class="drawer-head">
+      <div>
+        <span id="d-rule" class="rule-code"></span>
+        <strong id="d-title" style="margin-left:8px"></strong>
+      </div>
+      <button id="btn-close-drawer" class="btn btn-sm" type="button">关闭</button>
+    </div>
+    <div class="drawer-body">
+      <div class="kv-grid">
+        <div class="kv-k">服务器</div><div id="d-node"></div>
+        <div class="kv-k">发生时间</div><div id="d-time" class="mono"></div>
+        <div class="kv-k">风险级别</div><div id="d-sev"></div>
+        <div class="kv-k">审核状态</div><div id="d-status"></div>
+        <div class="kv-k">来源 IP</div><div id="d-ip" class="mono"></div>
+        <div class="kv-k">归属 / ASN</div><div id="d-geo"></div>
+        <div class="kv-k">目标 / 对象</div><div id="d-target" class="mono"></div>
+        <div class="kv-k">摘要说明</div><div id="d-summary"></div>
+      </div>
+
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:16px">
+        <button id="d-btn-resolve" class="btn btn-sm btn-primary" type="button">标记已处理</button>
+        <button id="d-btn-ignore" class="btn btn-sm" type="button">忽略</button>
+        <button id="d-btn-reopen" class="btn btn-sm" type="button">重开待审核</button>
+        <button id="d-btn-whitelist" class="btn btn-sm" type="button">加白名单(忽略该IP)</button>
+      </div>
+
+      <div style="font-weight:600;margin-bottom:6px">处置与排查命令（只读看板 · 请复制后到 SSH 复核执行）</div>
+      <div id="d-cmds" style="margin-bottom:16px"></div>
+
+      <div style="font-weight:600;margin-bottom:6px">原始取证载荷</div>
+      <pre id="d-raw" class="pre-box"></pre>
+    </div>
+  </div>
+</div>
+
+<!-- Management Modal -->
+<div id="modal-backdrop" class="modal-backdrop hidden">
+  <div class="modal">
+    <div class="drawer-head">
+      <strong>系统管理与配置</strong>
+      <button id="btn-close-modal" class="btn btn-sm" type="button">关闭</button>
+    </div>
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="nodes" type="button">服务器节点</button>
+      <button class="tab-btn" data-tab="whitelist" type="button">白名单规则</button>
+      <button class="tab-btn" data-tab="notify" type="button">告警推送</button>
+      <button class="tab-btn" data-tab="account" type="button">账号安全</button>
+    </div>
+    <div class="modal-body">
+      <!-- Tab: Nodes -->
+      <div id="tab-nodes">
+        <form id="form-add-node" style="display:flex;gap:8px;margin-bottom:12px">
+          <input id="new-node-name" class="input" type="text" placeholder="输入新服务器名称（如 debian-hk-01）" required>
+          <button class="btn btn-primary" type="submit">创建节点</button>
+        </form>
+        <div id="new-token-box" class="cmd-card hidden" style="border-color:var(--accent);margin-bottom:12px">
+          <div class="cmd-top">
+            <strong>一次性节点 Token（仅展示一次，请立即保存）</strong>
+            <div style="display:flex;gap:6px">
+              <button id="btn-copy-install" class="btn btn-sm" type="button">复制安装命令</button>
+              <button id="btn-hide-install" class="btn btn-sm" type="button">收起</button>
+            </div>
+          </div>
+          <div id="new-token-cmd" class="cmd-line"></div>
+        </div>
+        <div id="nodes-manage-list"></div>
+      </div>
+
+      <!-- Tab: Whitelist -->
+      <div id="tab-whitelist" class="hidden">
+        <form id="form-add-wl" style="display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-bottom:12px">
+          <input id="wl-ip" class="input" placeholder="IP 或 CIDR (如 1.2.3.4/32)">
+          <input id="wl-rule" class="input" placeholder="规则编号 (可选, 如 SVC-501)">
+          <input id="wl-kw" class="input" placeholder="关键字 (可选)">
+          <select id="wl-action" class="select">
+            <option value="ignore">直接忽略 (不提醒)</option>
+            <option value="downgrade_info">降级为 INFO</option>
+          </select>
+          <input id="wl-note" class="input" placeholder="备注说明">
+          <button class="btn btn-primary" type="submit">添加白名单</button>
+        </form>
+        <div id="wl-list"></div>
+      </div>
+
+      <!-- Tab: Notifications -->
+      <div id="tab-notify" class="hidden">
+        <form id="form-notify">
+          <div class="field">
+            <label>Telegram Bot Token（留空不改或清空以关闭）</label>
+            <input id="n-tg-token" class="input" type="password" placeholder="123456:ABC-DEF...">
+            <div id="n-tg-hint" class="muted" style="margin-top:4px"></div>
+          </div>
+          <div class="field">
+            <label>Telegram Chat ID</label>
+            <input id="n-tg-chat" class="input" type="text" placeholder="如 -1001234567890">
+          </div>
+          <div class="field">
+            <label>通用 Webhook URL（可选，已脱敏只写不回显）</label>
+            <input id="n-webhook" class="input" type="password" placeholder="https://...">
+            <div id="n-webhook-hint" class="muted" style="margin-top:4px"></div>
+          </div>
+          <div class="field">
+            <label>同类高危告警静默去重窗口（秒）</label>
+            <input id="n-cooldown" class="input" type="number" min="0" value="300">
+          </div>
+          <div style="display:flex;gap:8px">
+            <button class="btn btn-primary" type="submit">保存推送配置</button>
+            <button id="btn-test-notify" class="btn" type="button">发送测试告警</button>
+          </div>
+          <div id="notify-test-result" class="muted" style="margin-top:8px"></div>
+        </form>
+      </div>
+
+      <!-- Tab: Account -->
+      <div id="tab-account" class="hidden">
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:18px;margin-bottom:18px">
+          <form id="form-chpass">
+            <div style="font-weight:600;margin-bottom:10px">修改管理员密码</div>
+            <div class="field"><label>当前密码</label><input id="pw-old" class="input" type="password" required></div>
+            <div class="field"><label>新密码（至少 10 位）</label><input id="pw-new" class="input" type="password" minlength="10" required></div>
+            <button class="btn btn-primary" type="submit">更新管理员密码</button>
+          </form>
+
+          <div>
+            <div style="font-weight:600;margin-bottom:10px">两步验证（2FA / TOTP）<span id="twofa-badge" class="badge st-ignored" style="margin-left:8px">未开启</span></div>
+            <div id="twofa-off-box">
+              <div class="muted" style="margin-bottom:10px">开启后登录需额外输入 6 位动态码（兼容苹果密码 App、Google Authenticator、1Password 等）。</div>
+              <button id="btn-2fa-setup" class="btn btn-primary btn-sm" type="button">生成 2FA 二维码</button>
+              <div id="twofa-setup-box" class="cmd-card hidden" style="margin-top:10px">
+                <div class="cmd-top"><strong>第 1 步：用认证器 App 扫码（或手动复制密钥）</strong><button id="btn-copy-2fa-secret" class="btn btn-sm" type="button">复制密钥</button></div>
+                <img id="twofa-qr-img" alt="2FA 二维码" style="width:176px;height:176px;border-radius:8px;border:1px solid var(--border);background:#fff;display:block;margin:8px auto 10px">
+                <div class="muted" style="text-align:center;margin-bottom:6px">手动密钥: <span id="twofa-secret-txt" class="mono"></span></div>
+                <form id="form-2fa-enable" style="display:flex;gap:8px">
+                  <input id="twofa-enable-code" class="input mono" type="text" inputmode="numeric" maxlength="6" placeholder="输入 6 位动态码" required>
+                  <button class="btn btn-primary btn-sm" type="submit">验证并启用</button>
+                </form>
+              </div>
+            </div>
+            <div id="twofa-on-box" class="hidden">
+              <div class="muted" style="margin-bottom:10px">两步验证已保护当前管理员账号。如需关闭，请核验当前密码与动态码：</div>
+              <form id="form-2fa-disable">
+                <div class="field"><input id="twofa-dis-pw" class="input" type="password" placeholder="当前密码" required></div>
+                <div class="field"><input id="twofa-dis-code" class="input mono" type="text" inputmode="numeric" maxlength="6" placeholder="当前 6 位动态码" required></div>
+                <button class="btn btn-danger btn-sm" type="submit">关闭两步验证</button>
+              </form>
+            </div>
+          </div>
+        </div>
+
+        <div style="border-top:1px solid var(--border);padding-top:14px">
+          <div style="font-weight:600;margin-bottom:8px">历史登录记录（最近 50 条）</div>
+          <div id="login-history-list" style="max-height:240px;overflow-y:auto"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="toast" class="toast hidden"></div>
+
+<script>
+(() => {
+  const state = {
+    themeMode: localStorage.getItem("secwatch_theme_mode") || "auto",
+    sound: false,
+    notifyPerm: false,
+    selectedNodeId: "",
+    pendingTokenNodeId: "",
+    offset: 0,
+    limit: 50,
+    total: 0,
+    currentEvent: null,
+    sse: null,
+    pollTimer: null,
+    rules: [],
+    nodes: [],
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => (
+    { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]
+  ));
+
+  function showToast(msg) {
+    const t = $("toast");
+    t.textContent = msg;
+    t.classList.remove("hidden");
+    clearTimeout(t._timer);
+    t._timer = setTimeout(() => t.classList.add("hidden"), 2600);
+  }
+
+  const darkMq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+
+  function applyThemeMode(mode) {
+    state.themeMode = ["auto", "dark", "light"].includes(mode) ? mode : "auto";
+    localStorage.setItem("secwatch_theme_mode", state.themeMode);
+    if ($("theme-select")) $("theme-select").value = state.themeMode;
+    const resolved = state.themeMode === "auto"
+      ? (darkMq && !darkMq.matches ? "light" : "dark")
+      : state.themeMode;
+    document.documentElement.setAttribute("data-theme", resolved);
+  }
+
+  if (darkMq && darkMq.addEventListener) {
+    darkMq.addEventListener("change", () => {
+      if (state.themeMode === "auto") applyThemeMode("auto");
+    });
+  }
+
+  function fmtTime(ts) {
+    if (!ts) return "-";
+    const d = new Date(ts * 1000);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+  }
+
+  function fmtGeo(geo) {
+    if (!geo) return "";
+    if (geo.is_private) return "内网";
+    const parts = [geo.country_name || geo.country_code, geo.city, geo.org || geo.asn].filter(Boolean);
+    return parts.join(" · ");
+  }
+
+  async function api(url, opts = {}) {
+    const headers = Object.assign({}, opts.headers || {});
+    const method = (opts.method || "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      headers["X-SecWatch-CSRF"] = "1";
+      if (!(opts.body instanceof FormData) && !headers["Content-Type"]) {
+        headers["Content-Type"] = "application/json";
+      }
+    }
+    const resp = await fetch(url, Object.assign({}, opts, { headers, credentials: "same-origin" }));
+    if (resp.status === 401 && !url.startsWith("/api/auth/login")) {
+      showLogin();
+      throw new Error("未登录");
+    }
+    const data = await resp.json().catch(() => ({}));
+    if (!resp.ok) {
+      throw new Error(data.error || `请求失败 (${resp.status})`);
+    }
+    return data;
+  }
+
+  function showLogin() {
+    if (state.sse) { state.sse.close(); state.sse = null; }
+    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    $("app-screen").classList.add("hidden");
+    $("login-screen").classList.remove("hidden");
+  }
+
+  async function showApp() {
+    $("login-screen").classList.add("hidden");
+    $("app-screen").classList.remove("hidden");
+    await loadRules();
+    await refreshAll();
+    connectSSE();
+  }
+
+  async function loadRules() {
+    const data = await api("/api/rules");
+    state.rules = data.rules || [];
+    const sel = $("f-rule");
+    sel.innerHTML = '<option value="">全部规则编号</option>';
+    for (const r of state.rules) {
+      const opt = document.createElement("option");
+      opt.value = r.rule_id;
+      opt.textContent = `${r.rule_id} · ${r.name}`;
+      sel.appendChild(opt);
+    }
+  }
+
+  async function refreshAll() {
+    await Promise.all([loadSummary(), loadEvents()]);
+  }
+
+  async function loadSummary() {
+    const qs = state.selectedNodeId ? `?node_id=${encodeURIComponent(state.selectedNodeId)}` : "";
+    const data = await api(`/api/dashboard/summary${qs}`);
+    if (data.hub_version) {
+      $("hub-ver-tag").textContent = `Hub v${data.hub_version}`;
+      $("hub-ver-tag").classList.remove("hidden");
+    }
+    const k = data.kpi || {};
+    $("kpi-nodes").textContent = `${k.online_nodes || 0} / ${k.total_nodes || 0}`;
+    $("kpi-nodes-sub").textContent = k.offline_nodes > 0 ? `${k.offline_nodes} 台失联` : "全部受控主机正常";
+    $("kpi-high").textContent = String(k.open_high_alerts || 0);
+    $("kpi-attacks").textContent = String(k.attacks_24h || 0);
+    $("kpi-ips").textContent = String(k.unique_attack_ips_24h || 0);
+
+    state.nodes = data.nodes || [];
+    if (state.pendingTokenNodeId) {
+      const pendingNode = state.nodes.find((n) => n.id === state.pendingTokenNodeId);
+      if (pendingNode && pendingNode.status === "online") {
+        hideInstallCmd();
+      }
+    }
+    renderNodes(state.nodes);
+    renderTrend(data.trend_24h || []);
+    renderVisitors(data.active_service_visitors || []);
+    renderTopIps(data.top_ips || []);
+  }
+
+  function renderNodeVersionBadge(n) {
+    if (n.last_seen_at <= 0) return "";
+    const ver = n.agent_version ? `v${n.agent_version}` : "旧版";
+    if (!n.needs_update) {
+      return `<span class="tag" style="color:var(--ok);border-color:rgba(16,185,129,0.4)">${esc(ver)} 最新</span>`;
+    }
+    return `<span class="tag" style="color:var(--medium);border-color:rgba(245,158,11,0.45)" title="在被控机执行 sudo secwatch-update 即可升级">${esc(ver)} · 需升级</span>`;
+  }
+
+  function renderNodes(nodes) {
+    const grid = $("nodes-grid");
+    const sel = $("f-node");
+    const prevVal = sel.value;
+    sel.innerHTML = '<option value="">全部主机</option>';
+    for (const n of nodes) {
+      const opt = document.createElement("option");
+      opt.value = n.id;
+      opt.textContent = `#${n.seq || "-"} ${n.name}`;
+      sel.appendChild(opt);
+    }
+    sel.value = prevVal;
+
+    if (!nodes.length) {
+      grid.innerHTML = '<div class="kpi-card muted">暂无服务器节点，请点击右上角「节点与系统设置」添加第一台 Debian / Ubuntu。</div>';
+      return;
+    }
+
+    grid.innerHTML = nodes.map((n) => {
+      const m = n.metrics || {};
+      const cpu = Math.min(100, Math.round(m.cpu_pct || 0));
+      const mem = Math.min(100, Math.round(m.mem_pct || 0));
+      const disk = Math.min(100, Math.round(m.disk_pct || 0));
+      const dotCls = !n.enabled ? "dot-warn" : (n.status === "online" ? "dot-ok" : "dot-bad");
+      const visitors = (n.service_clients || []).length;
+      const activeCls = state.selectedNodeId === n.id ? "active" : "";
+      const highBadge = n.open_high_count > 0
+        ? `<span class="badge sev-high node-status">${n.open_high_count} 高危</span>`
+        : `<span class="muted node-status">${n.status === "online" ? "在线" : "失联"}</span>`;
+      const tags = (n.collectors || []).map((c) => `<span class="tag">${esc(c)}</span>`).join("");
+      return `
+        <div class="node-card ${activeCls}" data-node-id="${esc(n.id)}">
+          <div class="node-head">
+            <div class="node-name"><span class="rule-code">#${esc(n.seq || "-")}</span><span class="dot ${dotCls}"></span><span class="node-title" title="${esc(n.name)}">${esc(n.name)}</span></div>
+            ${highBadge}
+          </div>
+          <div class="node-meta">${esc(n.os_info || "等待首次心跳")}${n.ip ? ` · ${esc(n.ip)}` : ""}</div>
+          <div class="bars">
+            <div class="bar-item">CPU ${cpu}%<div class="bar-track"><div class="bar-fill" style="width:${cpu}%"></div></div></div>
+            <div class="bar-item">内存 ${mem}%<div class="bar-track"><div class="bar-fill" style="width:${mem}%"></div></div></div>
+            <div class="bar-item">磁盘 ${disk}%<div class="bar-track"><div class="bar-fill" style="width:${disk}%"></div></div></div>
+          </div>
+          <div class="node-tags">
+            ${renderNodeVersionBadge(n)}
+            ${tags}
+            ${visitors > 0 ? `<span class="tag" style="color:var(--accent)">服务访客 ${visitors}</span>` : ""}
+          </div>
+        </div>`;
+    }).join("");
+
+    grid.querySelectorAll(".node-card").forEach((el) => {
+      el.addEventListener("click", () => {
+        const nid = el.getAttribute("data-node-id");
+        state.selectedNodeId = state.selectedNodeId === nid ? "" : nid;
+        $("f-node").value = state.selectedNodeId;
+        $("btn-clear-node").classList.toggle("hidden", !state.selectedNodeId);
+        state.offset = 0;
+        refreshAll();
+      });
+    });
+  }
+
+  function renderTrend(buckets) {
+    const svg = $("trend-svg");
+    if (!buckets.length) { svg.innerHTML = ""; return; }
+    const maxVal = Math.max(1, ...buckets.map((b) => b.high + b.other));
+    const w = 320, h = 110, padB = 18;
+    const barW = Math.floor((w - 16) / buckets.length);
+    let out = "";
+    buckets.forEach((b, idx) => {
+      const x = 8 + idx * barW;
+      const totalH = Math.round(((b.high + b.other) / maxVal) * (h - padB - 6));
+      const highH = Math.round((b.high / maxVal) * (h - padB - 6));
+      const otherH = Math.max(0, totalH - highH);
+      const yOther = h - padB - totalH;
+      const yHigh = h - padB - highH;
+      if (otherH > 0) {
+        out += `<rect x="${x}" y="${yOther}" width="${Math.max(2, barW - 3)}" height="${otherH}" rx="1.5" fill="var(--accent)" opacity="0.65"></rect>`;
+      }
+      if (highH > 0) {
+        out += `<rect x="${x}" y="${yHigh}" width="${Math.max(2, barW - 3)}" height="${highH}" rx="1.5" fill="var(--high)"></rect>`;
+      }
+    });
+    out += `<line x1="8" y1="${h - padB}" x2="${w - 8}" y2="${h - padB}" stroke="var(--border)" stroke-width="1"/>`;
+    out += `<text x="8" y="${h - 4}" fill="var(--text-muted)" font-size="10">24h 前</text>`;
+    out += `<text x="${w - 32}" y="${h - 4}" fill="var(--text-muted)" font-size="10">现在</text>`;
+    svg.innerHTML = out;
+  }
+
+  function renderVisitors(list) {
+    const selectedNode = state.nodes.find((n) => n.id === state.selectedNodeId);
+    const scopeLabel = selectedNode ? `#${selectedNode.seq} ${selectedNode.name} · ` : "";
+    $("visitors-count").textContent = `${scopeLabel}${list.length} 活跃`;
+    const box = $("visitors-list");
+    if (!list.length) {
+      box.innerHTML = '<div class="muted">暂无连接 Xray / sing-box 等受控服务的活跃客户端</div>';
+      return;
+    }
+    box.innerHTML = list.map((v) => `
+      <div class="list-item">
+        <div>
+          <div class="mono">${esc(v.ip)} <span class="tag">${esc(v.service)}:${esc(v.port)}</span></div>
+          <div class="muted">${v.node_seq ? `#${esc(v.node_seq)} ` : ""}${esc(v.node_name)} · ${esc(fmtGeo(v.geo) || "公网IP")}</div>
+        </div>
+        <span class="badge sev-info">${v.connections} 连接</span>
+      </div>
+    `).join("");
+  }
+
+  function renderTopIps(ips) {
+    const box = $("top-ips-list");
+    if (!ips.length) {
+      box.innerHTML = '<div class="muted">24 小时内暂无攻击源记录</div>';
+      return;
+    }
+    box.innerHTML = ips.map((item) => `
+      <div class="list-item" style="cursor:pointer" data-filter-ip="${esc(item.ip)}">
+        <div>
+          <div class="mono">${esc(item.ip)}</div>
+          <div class="muted">${esc(fmtGeo(item) || "未知归属")} · 波及 ${item.node_count} 台</div>
+        </div>
+        <span class="badge sev-high">×${item.hits}</span>
+      </div>
+    `).join("");
+    box.querySelectorAll("[data-filter-ip]").forEach((el) => {
+      el.addEventListener("click", () => {
+        $("f-q").value = el.getAttribute("data-filter-ip");
+        state.offset = 0;
+        loadEvents();
+      });
+    });
+  }
+
+  async function loadEvents() {
+    const params = new URLSearchParams({
+      node_id: $("f-node").value,
+      severity: $("f-sev").value,
+      category: $("f-cat").value,
+      rule_id: $("f-rule").value,
+      status: $("f-status").value,
+      q: $("f-q").value.trim(),
+      limit: String(state.limit),
+      offset: String(state.offset),
+    });
+    const data = await api(`/api/events?${params.toString()}`);
+    state.total = data.total || 0;
+    $("ev-total-badge").textContent = `共 ${state.total} 条`;
+    const curPage = Math.floor(state.offset / state.limit) + 1;
+    const totalPages = Math.max(1, Math.ceil(state.total / state.limit));
+    $("page-info").textContent = `第 ${curPage} / ${totalPages} 页`;
+    $("btn-prev").disabled = state.offset <= 0;
+    $("btn-next").disabled = state.offset + state.limit >= state.total;
+    renderEventsTable(data.events || []);
+  }
+
+  function renderEventsTable(events) {
+    const tbody = $("events-tbody");
+    $("chk-all").checked = false;
+    if (!events.length) {
+      tbody.innerHTML = '<tr><td colspan="10" class="muted" style="text-align:center;padding:24px">当前筛选条件下暂无事件</td></tr>';
+      return;
+    }
+    tbody.innerHTML = events.map((ev) => {
+      const geoTxt = fmtGeo(ev.geo);
+      const stLabel = ev.status === "open" ? "待审核" : (ev.status === "resolved" ? "已处理" : "已忽略");
+      return `
+        <tr class="ev-row" data-ev-id="${ev.id}">
+          <td onclick="event.stopPropagation()"><input class="ev-chk" type="checkbox" value="${ev.id}"></td>
+          <td class="mono muted">${fmtTime(ev.ts)}</td>
+          <td>${esc(ev.node_name || ev.node_id)}</td>
+          <td><span class="rule-code">${esc(ev.rule_id)}</span></td>
+          <td><span class="badge sev-${esc(ev.severity)}">${esc(ev.severity.toUpperCase())}</span></td>
+          <td>
+            <div style="font-weight:500">${esc(ev.title)}</div>
+            <div class="muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ev.summary)}</div>
+          </td>
+          <td>
+            <div class="mono">${esc(ev.src_ip || "-")}</div>
+            ${geoTxt ? `<div class="muted">${esc(geoTxt)}</div>` : ""}
+          </td>
+          <td class="mono">${ev.count > 1 ? `×${ev.count}` : "1"}</td>
+          <td><span class="badge st-${esc(ev.status)}">${stLabel}</span></td>
+          <td>
+            <button class="btn btn-sm" type="button" title="查看取证详情">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </td>
+        </tr>
+      `;
+    }).join("");
+
+    tbody.querySelectorAll(".ev-row").forEach((row) => {
+      row.addEventListener("click", () => openDrawer(Number(row.getAttribute("data-ev-id"))));
+    });
+  }
+
+  async function openDrawer(eventId) {
+    const data = await api(`/api/events/${eventId}`);
+    const ev = data.event;
+    state.currentEvent = ev;
+    $("d-rule").textContent = ev.rule_id;
+    $("d-title").textContent = ev.title;
+    $("d-node").textContent = `${ev.node_name || ev.node_id} (${ev.node_id})`;
+    $("d-time").textContent = fmtTime(ev.ts);
+    $("d-sev").innerHTML = `<span class="badge sev-${esc(ev.severity)}">${esc(ev.severity.toUpperCase())}</span>`;
+    $("d-status").textContent = ev.status === "open" ? "待审核" : (ev.status === "resolved" ? "已处理" : "已忽略");
+    $("d-ip").textContent = ev.src_ip || "-";
+    $("d-geo").textContent = fmtGeo(ev.geo) || "-";
+    $("d-target").textContent = ev.target || "-";
+    $("d-summary").textContent = ev.summary || "-";
+    $("d-raw").textContent = JSON.stringify(ev.raw || {}, null, 2);
+
+    const cmdsBox = $("d-cmds");
+    const cmds = ev.remediation_commands || [];
+    if (!cmds.length) {
+      cmdsBox.innerHTML = '<div class="muted">此事件无关联 IP 封禁或复核命令</div>';
+    } else {
+      cmdsBox.innerHTML = cmds.map((c, i) => `
+        <div class="cmd-card">
+          <div class="cmd-top"><span>${esc(c.label)}</span><button class="btn btn-sm" data-copy-idx="${i}" type="button">复制</button></div>
+          <div class="cmd-line">${esc(c.command)}</div>
+        </div>
+      `).join("");
+      cmdsBox.querySelectorAll("[data-copy-idx]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const cmd = cmds[Number(btn.getAttribute("data-copy-idx"))].command;
+          await navigator.clipboard.writeText(cmd);
+          showToast("已复制到剪贴板");
+        });
+      });
+    }
+    $("d-btn-whitelist").classList.toggle("hidden", !ev.src_ip);
+    $("drawer-backdrop").classList.remove("hidden");
+  }
+
+  async function setCurrentEventStatus(status) {
+    if (!state.currentEvent) return;
+    await api(`/api/events/${state.currentEvent.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ status }),
+    });
+    $("drawer-backdrop").classList.add("hidden");
+    showToast("状态已更新");
+    await refreshAll();
+  }
+
+  function beepAlert() {
+    try {
+      const ctx = new (window.AudioContext || window.webkitAudioContext)();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.value = 880;
+      gain.gain.value = 0.08;
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      setTimeout(() => { osc.stop(); ctx.close(); }, 180);
+    } catch (_) {}
+  }
+
+  function connectSSE() {
+    if (state.sse) state.sse.close();
+    const es = new EventSource("/api/stream", { withCredentials: true });
+    state.sse = es;
+    es.onopen = () => {
+      $("sse-dot").className = "dot dot-ok";
+      $("sse-text").textContent = "实时流已连接";
+    };
+    es.onerror = () => {
+      $("sse-dot").className = "dot dot-warn";
+      $("sse-text").textContent = "重连中";
+    };
+    es.addEventListener("event", (e) => {
+      try {
+        const ev = JSON.parse(e.data);
+        if ((ev.severity === "critical" || ev.severity === "high") && ev.status === "open") {
+          if (state.sound) beepAlert();
+          if (state.notifyPerm && "Notification" in window && Notification.permission === "granted") {
+            new Notification(`[SecWatch ${ev.severity.toUpperCase()}] ${ev.title}`, {
+              body: `${ev.node_name || ev.node_id} · ${ev.src_ip || ""} · ${ev.summary}`,
+            });
+          }
+        }
+      } catch (_) {}
+      refreshAll().catch(() => {});
+    });
+    es.addEventListener("heartbeat", () => {
+      loadSummary().catch(() => {});
+    });
+    if (!state.pollTimer) {
+      state.pollTimer = setInterval(() => refreshAll().catch(() => {}), 20000);
+    }
+  }
+
+  // Management Modal
+  function hideInstallCmd() {
+    state.pendingTokenNodeId = "";
+    $("new-token-cmd").textContent = "";
+    $("new-token-box").classList.add("hidden");
+  }
+
+  async function openManageModal() {
+    hideInstallCmd();
+    $("modal-backdrop").classList.remove("hidden");
+    await Promise.all([loadNodesManage(), loadWhitelistManage(), loadNotifySettings(), loadAccountSecurity()]);
+  }
+
+  async function loadNodesManage() {
+    const data = await api("/api/nodes");
+    const list = data.nodes || [];
+    const box = $("nodes-manage-list");
+    if (!list.length) {
+      box.innerHTML = '<div class="muted">暂无节点</div>';
+      return;
+    }
+    box.innerHTML = list.map((n) => `
+      <div class="list-item">
+        <div>
+          <span class="rule-code" style="margin-right:6px">#${esc(n.seq || "-")}</span><strong>${esc(n.name)}</strong> <span class="mono muted">(${esc(n.id)})</span> ${renderNodeVersionBadge(n)}
+          <div class="muted">状态: ${n.status}${n.ip ? ` · IP: ${esc(n.ip)}` : " · 公网 IP 已隐藏"}</div>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button class="btn btn-sm" data-rotate="${esc(n.id)}" data-name="${esc(n.name)}" type="button">轮换Token</button>
+          <button class="btn btn-sm" data-toggle="${esc(n.id)}" data-en="${n.enabled ? "0" : "1"}" type="button">${n.enabled ? "禁用" : "启用"}</button>
+          <button class="btn btn-sm btn-danger" data-del-node="${esc(n.id)}" type="button">删除</button>
+        </div>
+      </div>
+    `).join("");
+
+    box.querySelectorAll("[data-rotate]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        const nid = b.getAttribute("data-rotate");
+        const res = await api(`/api/nodes/${nid}/rotate-token`, { method: "POST" });
+        showInstallCmd(nid, b.getAttribute("data-name"), res.token);
+      });
+    });
+    box.querySelectorAll("[data-toggle]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        await api(`/api/nodes/${b.getAttribute("data-toggle")}`, {
+          method: "PATCH",
+          body: JSON.stringify({ enabled: b.getAttribute("data-en") === "1" }),
+        });
+        await loadNodesManage();
+        await loadSummary();
+      });
+    });
+    box.querySelectorAll("[data-del-node]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        await api(`/api/nodes/${b.getAttribute("data-del-node")}`, { method: "DELETE" });
+        await loadNodesManage();
+        await loadSummary();
+      });
+    });
+  }
+
+  function showInstallCmd(nodeId, nodeName, token) {
+    const hubOrigin = window.location.origin;
+    const cmd = `sudo bash install-agent.sh --hub "${hubOrigin}" --token "${token}" --name "${nodeName}"`;
+    state.pendingTokenNodeId = nodeId;
+    $("new-token-cmd").textContent = cmd;
+    $("new-token-box").classList.remove("hidden");
+  }
+
+  async function loadWhitelistManage() {
+    const data = await api("/api/whitelist");
+    const rules = data.rules || [];
+    const box = $("wl-list");
+    if (!rules.length) {
+      box.innerHTML = '<div class="muted">暂无白名单规则</div>';
+      return;
+    }
+    box.innerHTML = rules.map((r) => `
+      <div class="list-item">
+        <div>
+          <span class="mono">${esc(r.src_ip_or_cidr || "*")}</span>
+          ${r.rule_id ? `<span class="rule-code">${esc(r.rule_id)}</span>` : ""}
+          ${r.keyword ? `<span class="tag">${esc(r.keyword)}</span>` : ""}
+          <span class="tag">${r.action === "ignore" ? "忽略" : "降级INFO"}</span>
+          <div class="muted">${esc(r.note || "")}</div>
+        </div>
+        <button class="btn btn-sm btn-danger" data-del-wl="${r.id}" type="button">删除</button>
+      </div>
+    `).join("");
+    box.querySelectorAll("[data-del-wl]").forEach((b) => {
+      b.addEventListener("click", async () => {
+        await api(`/api/whitelist/${b.getAttribute("data-del-wl")}`, { method: "DELETE" });
+        await loadWhitelistManage();
+      });
+    });
+  }
+
+  async function loadNotifySettings() {
+    const data = await api("/api/settings/notifications");
+    $("n-tg-token").value = data.has_telegram_token ? "__KEEP__" : "";
+    $("n-tg-hint").textContent = data.has_telegram_token ? `当前已配置 (${data.telegram_bot_token_masked})` : "未配置";
+    $("n-tg-chat").value = data.telegram_chat_id || "";
+    $("n-webhook").value = data.has_webhook_url ? "__KEEP__" : "";
+    $("n-webhook-hint").textContent = data.has_webhook_url ? `当前已配置 (${data.webhook_url_masked})` : "未配置";
+    $("n-cooldown").value = String(data.notify_cooldown_seconds ?? 300);
+  }
+
+  async function loadAccountSecurity() {
+    const [st, hist] = await Promise.all([
+      api("/api/auth/2fa/status"),
+      api("/api/auth/login-history"),
+    ]);
+    const enabled = Boolean(st.enabled);
+    $("twofa-badge").textContent = enabled ? "已开启" : "未开启";
+    $("twofa-badge").className = `badge ${enabled ? "st-resolved" : "st-ignored"}`;
+    $("twofa-off-box").classList.toggle("hidden", enabled);
+    $("twofa-on-box").classList.toggle("hidden", !enabled);
+    $("twofa-setup-box").classList.add("hidden");
+
+    const rows = hist.history || [];
+    const box = $("login-history-list");
+    if (!rows.length) {
+      box.innerHTML = '<div class="muted">暂无登录记录</div>';
+      return;
+    }
+    box.innerHTML = rows.map((h) => `
+      <div class="list-item">
+        <div>
+          <span class="badge ${h.success ? "st-resolved" : "sev-high"}">${h.success ? "成功" : "失败"}</span>
+          <span class="mono" style="margin-left:6px">${esc(h.ip)}</span>
+          <span class="muted">${h.geo ? ` · ${esc(fmtGeo(h.geo))}` : ""}</span>
+          <div class="muted">${fmtTime(h.ts)} · 账号: ${esc(h.username || "-")}${h.reason && h.reason !== "ok" ? ` · 原因: ${esc(h.reason)}` : ""}</div>
+        </div>
+        <div class="muted" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(h.user_agent || "-")}</div>
+      </div>
+    `).join("");
+  }
+
+  // Event Bindings
+  $("login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("login-error").classList.add("hidden");
+    try {
+      const res = await api("/api/auth/login", {
+        method: "POST",
+        body: JSON.stringify({
+          username: $("login-user").value.trim(),
+          password: $("login-pass").value,
+          totp_code: $("login-totp").value.trim(),
+        }),
+      });
+      if (res.totp_required && !res.ok) {
+        $("login-totp-wrap").classList.remove("hidden");
+        $("login-totp").focus();
+        $("login-error").textContent = res.error || "请输入两步验证码";
+        $("login-error").classList.remove("hidden");
+        return;
+      }
+      $("login-pass").value = "";
+      $("login-totp").value = "";
+      $("login-totp-wrap").classList.add("hidden");
+      await showApp();
+    } catch (err) {
+      $("login-error").textContent = err.message;
+      $("login-error").classList.remove("hidden");
+    }
+  });
+
+  $("btn-logout").addEventListener("click", async () => {
+    await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+    showLogin();
+  });
+
+  $("theme-select").addEventListener("change", () => applyThemeMode($("theme-select").value));
+  $("btn-sound").addEventListener("click", () => {
+    state.sound = !state.sound;
+    $("btn-sound").textContent = `提示音: ${state.sound ? "开" : "关"}`;
+  });
+  $("btn-notify-perm").addEventListener("click", async () => {
+    if (!("Notification" in window)) { showToast("当前浏览器不支持桌面通知"); return; }
+    if (Notification.permission !== "granted") {
+      await Notification.requestPermission();
+    }
+    state.notifyPerm = Notification.permission === "granted" && !state.notifyPerm;
+    $("btn-notify-perm").textContent = `桌面提醒: ${state.notifyPerm ? "开" : "关"}`;
+  });
+
+  $("btn-clear-node").addEventListener("click", () => {
+    state.selectedNodeId = "";
+    $("f-node").value = "";
+    $("btn-clear-node").classList.add("hidden");
+    state.offset = 0;
+    refreshAll();
+  });
+
+  $("view-tabs").querySelectorAll("[data-view]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("view-tabs").querySelectorAll("[data-view]").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const view = btn.getAttribute("data-view");
+      if (view === "harmful") {
+        $("f-sev").value = "critical,high";
+        $("f-status").value = "open";
+      } else if (view === "scans") {
+        $("f-sev").value = "medium";
+        $("f-status").value = "";
+      } else if (view === "normal") {
+        $("f-sev").value = "info";
+        $("f-status").value = "";
+      } else {
+        $("f-sev").value = "";
+        $("f-status").value = "";
+      }
+      state.offset = 0;
+      loadEvents();
+    });
+  });
+
+  ["f-node", "f-sev", "f-cat", "f-rule", "f-status"].forEach((id) => {
+    $(id).addEventListener("change", () => {
+      if (id === "f-node") {
+        state.selectedNodeId = $("f-node").value;
+        $("btn-clear-node").classList.toggle("hidden", !state.selectedNodeId);
+        state.offset = 0;
+        refreshAll();
+        return;
+      }
+      if (id === "f-sev" || id === "f-status") {
+        $("view-tabs").querySelectorAll("[data-view]").forEach((b) => {
+          b.classList.toggle("active", b.getAttribute("data-view") === "all");
+        });
+      }
+      state.offset = 0;
+      loadEvents();
+    });
+  });
+
+  let searchTimer = null;
+  $("f-q").addEventListener("input", () => {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => { state.offset = 0; loadEvents(); }, 250);
+  });
+
+  $("btn-refresh").addEventListener("click", () => refreshAll());
+  $("btn-prev").addEventListener("click", () => { state.offset = Math.max(0, state.offset - state.limit); loadEvents(); });
+  $("btn-next").addEventListener("click", () => { state.offset += state.limit; loadEvents(); });
+
+  $("chk-all").addEventListener("change", () => {
+    const checked = $("chk-all").checked;
+    document.querySelectorAll(".ev-chk").forEach((c) => { c.checked = checked; });
+  });
+
+  $("btn-batch-resolve").addEventListener("click", async () => {
+    const ids = Array.from(document.querySelectorAll(".ev-chk:checked")).map((c) => Number(c.value));
+    if (!ids.length) { showToast("请先勾选要处理的事件"); return; }
+    await api("/api/events/batch-status", { method: "POST", body: JSON.stringify({ ids, status: "resolved" }) });
+    showToast(`已标记 ${ids.length} 条为已处理`);
+    await refreshAll();
+  });
+
+  $("btn-close-drawer").addEventListener("click", () => $("drawer-backdrop").classList.add("hidden"));
+  $("drawer-backdrop").addEventListener("click", (e) => {
+    if (e.target === $("drawer-backdrop")) $("drawer-backdrop").classList.add("hidden");
+  });
+  $("d-btn-resolve").addEventListener("click", () => setCurrentEventStatus("resolved"));
+  $("d-btn-ignore").addEventListener("click", () => setCurrentEventStatus("ignored"));
+  $("d-btn-reopen").addEventListener("click", () => setCurrentEventStatus("open"));
+  $("d-btn-whitelist").addEventListener("click", async () => {
+    if (!state.currentEvent || !state.currentEvent.src_ip) return;
+    await api("/api/whitelist", {
+      method: "POST",
+      body: JSON.stringify({
+        src_ip_or_cidr: state.currentEvent.src_ip,
+        action: "ignore",
+        note: `从事件 #${state.currentEvent.id} 一键加白`,
+      }),
+    });
+    await setCurrentEventStatus("ignored");
+    showToast(`已将 ${state.currentEvent.src_ip} 加入白名单`);
+  });
+
+  $("btn-manage").addEventListener("click", openManageModal);
+  $("btn-close-modal").addEventListener("click", () => {
+    hideInstallCmd();
+    $("modal-backdrop").classList.add("hidden");
+  });
+  $("modal-backdrop").querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      $("modal-backdrop").querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+      btn.classList.add("active");
+      const tab = btn.getAttribute("data-tab");
+      ["nodes", "whitelist", "notify", "account"].forEach((t) => {
+        $(`tab-${t}`).classList.toggle("hidden", t !== tab);
+      });
+      if (tab === "account") loadAccountSecurity();
+    });
+  });
+
+  $("btn-2fa-setup").addEventListener("click", async () => {
+    try {
+      const res = await api("/api/auth/2fa/setup", { method: "POST" });
+      $("twofa-secret-txt").textContent = res.secret;
+      $("twofa-qr-img").src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(res.qr_svg || "");
+      $("twofa-setup-box").classList.remove("hidden");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+  $("btn-copy-2fa-secret").addEventListener("click", async () => {
+    await navigator.clipboard.writeText($("twofa-secret-txt").textContent);
+    showToast("2FA 密钥已复制");
+  });
+  $("form-2fa-enable").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/auth/2fa/enable", {
+        method: "POST",
+        body: JSON.stringify({ code: $("twofa-enable-code").value.trim() }),
+      });
+      $("twofa-enable-code").value = "";
+      await loadAccountSecurity();
+      showToast("两步验证已开启");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+  $("form-2fa-disable").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/auth/2fa/disable", {
+        method: "POST",
+        body: JSON.stringify({
+          password: $("twofa-dis-pw").value,
+          code: $("twofa-dis-code").value.trim(),
+        }),
+      });
+      $("twofa-dis-pw").value = "";
+      $("twofa-dis-code").value = "";
+      await loadAccountSecurity();
+      showToast("两步验证已关闭");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("form-add-node").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = $("new-node-name").value.trim();
+    if (!name) return;
+    const res = await api("/api/nodes", { method: "POST", body: JSON.stringify({ name }) });
+    $("new-node-name").value = "";
+    showInstallCmd(res.node.id, res.node.name, res.token);
+    await loadNodesManage();
+    await loadSummary();
+  });
+
+  $("btn-copy-install").addEventListener("click", async () => {
+    await navigator.clipboard.writeText($("new-token-cmd").textContent);
+    showToast("安装命令已复制");
+  });
+  $("btn-hide-install").addEventListener("click", hideInstallCmd);
+
+  $("form-add-wl").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/whitelist", {
+        method: "POST",
+        body: JSON.stringify({
+          src_ip_or_cidr: $("wl-ip").value.trim(),
+          rule_id: $("wl-rule").value.trim(),
+          keyword: $("wl-kw").value.trim(),
+          action: $("wl-action").value,
+          note: $("wl-note").value.trim(),
+        }),
+      });
+      ["wl-ip", "wl-rule", "wl-kw", "wl-note"].forEach((id) => { $(id).value = ""; });
+      await loadWhitelistManage();
+      showToast("白名单规则已添加");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("form-notify").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    await api("/api/settings/notifications", {
+      method: "PUT",
+      body: JSON.stringify({
+        telegram_bot_token: $("n-tg-token").value.trim(),
+        telegram_chat_id: $("n-tg-chat").value.trim(),
+        webhook_url: $("n-webhook").value.trim(),
+        notify_cooldown_seconds: Number($("n-cooldown").value || 300),
+      }),
+    });
+    await loadNotifySettings();
+    showToast("推送设置已保存");
+  });
+
+  $("btn-test-notify").addEventListener("click", async () => {
+    $("notify-test-result").textContent = "发送中...";
+    try {
+      const res = await api("/api/settings/notifications/test", { method: "POST" });
+      $("notify-test-result").textContent = `测试成功: ${JSON.stringify(res.results)}`;
+    } catch (err) {
+      $("notify-test-result").textContent = `测试失败: ${err.message}`;
+    }
+  });
+
+  $("form-chpass").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await api("/api/auth/change-password", {
+        method: "POST",
+        body: JSON.stringify({
+          old_password: $("pw-old").value,
+          new_password: $("pw-new").value,
+        }),
+      });
+      $("pw-old").value = "";
+      $("pw-new").value = "";
+      $("modal-backdrop").classList.add("hidden");
+      showToast("密码已更新，请重新登录");
+      showLogin();
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  // Init
+  applyThemeMode(state.themeMode);
+  api("/api/auth/me").then(() => showApp()).catch(() => showLogin());
+})();
+</script>
+</body>
+</html>

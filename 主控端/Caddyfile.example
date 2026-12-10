@@ -1,0 +1,15 @@
+# 将 sec.example.com 替换为你的实际域名
+sec.example.com {
+    encode zstd gzip
+
+    header {
+        X-Content-Type-Options nosniff
+        X-Frame-Options DENY
+        Referrer-Policy strict-origin-when-cross-origin
+    }
+
+    reverse_proxy 127.0.0.1:8780 {
+        # 保障 /api/stream SSE 实时事件流不被缓冲
+        flush_interval -1
+    }
+}

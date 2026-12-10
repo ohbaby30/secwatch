@@ -1,0 +1,1067 @@
+"""SQLite WAL data layer for SecWatch Hub."""
+
+from contextlib import contextmanager
+import json
+import os
+import sqlite3
+import threading
+import time
+from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode=WAL;
+PRAGMA synchronous=NORMAL;
+PRAGMA foreign_keys=ON;
+PRAGMA busy_timeout=5000;
+
+CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT UNIQUE NOT NULL,
+    password_hash TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    token_hash TEXT UNIQUE NOT NULL,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    ip TEXT NOT NULL,
+    user_agent TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS login_attempts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ip TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    success INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS nodes (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    token_hash TEXT UNIQUE NOT NULL,
+    status TEXT NOT NULL DEFAULT 'offline',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    os_info TEXT NOT NULL DEFAULT '',
+    ip TEXT NOT NULL DEFAULT '',
+    metrics_json TEXT NOT NULL DEFAULT '{}',
+    collectors_json TEXT NOT NULL DEFAULT '[]',
+    listening_ports_json TEXT NOT NULL DEFAULT '[]',
+    service_clients_json TEXT NOT NULL DEFAULT '[]',
+    last_seen_at INTEGER NOT NULL DEFAULT 0,
+    offline_alerted INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id TEXT NOT NULL,
+    node_name TEXT NOT NULL DEFAULT '',
+    rule_id TEXT NOT NULL,
+    ts INTEGER NOT NULL,
+    severity TEXT NOT NULL,
+    category TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL DEFAULT '',
+    src_ip TEXT NOT NULL DEFAULT '',
+    target TEXT NOT NULL DEFAULT '',
+    count INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'open',
+    whitelisted INTEGER NOT NULL DEFAULT 0,
+    raw_json TEXT NOT NULL DEFAULT '{}',
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS whitelist_rules (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id TEXT NOT NULL DEFAULT '',
+    src_ip_or_cidr TEXT NOT NULL DEFAULT '',
+    rule_id TEXT NOT NULL DEFAULT '',
+    category TEXT NOT NULL DEFAULT '',
+    keyword TEXT NOT NULL DEFAULT '',
+    action TEXT NOT NULL DEFAULT 'ignore',
+    note TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS geoip_cache (
+    ip TEXT PRIMARY KEY,
+    country_code TEXT NOT NULL DEFAULT '',
+    country_name TEXT NOT NULL DEFAULT '',
+    city TEXT NOT NULL DEFAULT '',
+    asn TEXT NOT NULL DEFAULT '',
+    org TEXT NOT NULL DEFAULT '',
+    is_private INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_events_filter ON events(status, severity, category, node_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_events_rule_ip ON events(rule_id, src_ip, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_login_attempts_ip_ts ON login_attempts(ip, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+"""
+
+
+def _safe_json_loads(raw: str, fallback: Any) -> Any:
+    if not raw:
+        return fallback
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return fallback
+
+
+class Database:
+    """Thread-safe SQLite database wrapper for SecWatch Hub."""
+
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        parent = os.path.dirname(os.path.abspath(db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=10.0)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.executescript(SCHEMA_SQL)
+            self._conn.commit()
+            self._run_migrations()
+
+    def _run_migrations(self) -> None:
+        """Apply idempotent schema and data migrations for existing databases."""
+        user_cols = {
+            r["name"] for r in self._conn.execute("PRAGMA table_info(users)").fetchall()
+        }
+        if "totp_secret" not in user_cols:
+            self._conn.execute("ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''")
+        if "totp_enabled" not in user_cols:
+            self._conn.execute("ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0")
+
+        login_cols = {
+            r["name"] for r in self._conn.execute("PRAGMA table_info(login_attempts)").fetchall()
+        }
+        if "username" not in login_cols:
+            self._conn.execute("ALTER TABLE login_attempts ADD COLUMN username TEXT NOT NULL DEFAULT ''")
+        if "user_agent" not in login_cols:
+            self._conn.execute("ALTER TABLE login_attempts ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''")
+        if "reason" not in login_cols:
+            self._conn.execute("ALTER TABLE login_attempts ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
+
+        node_cols = {
+            r["name"] for r in self._conn.execute("PRAGMA table_info(nodes)").fetchall()
+        }
+        if "agent_version" not in node_cols:
+            self._conn.execute("ALTER TABLE nodes ADD COLUMN agent_version TEXT NOT NULL DEFAULT ''")
+
+        # Archive legacy SVC-501 open events so they no longer clutter pending high-risk review
+        self._conn.execute(
+            "UPDATE events SET status = 'resolved' WHERE rule_id = 'SVC-501' AND status = 'open'"
+        )
+        # Downgrade legacy normal container-appear DOCK-502 events to info
+        self._conn.execute(
+            "UPDATE events SET severity = 'info', status = 'resolved' WHERE rule_id = 'DOCK-502' AND title LIKE '新容器出现:%' AND severity = 'medium'"
+        )
+        self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    @contextmanager
+    def tx(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            try:
+                yield self._conn
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+    # --- Users & Sessions ---
+
+    def get_user_by_username(self, username: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, username, password_hash, totp_secret, totp_enabled, created_at, updated_at FROM users WHERE username = ?",
+                (username,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def get_user_by_id(self, user_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, username, password_hash, totp_secret, totp_enabled, created_at, updated_at FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def set_user_totp(self, user_id: int, secret: str, enabled: bool) -> None:
+        now = int(time.time())
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE users SET totp_secret = ?, totp_enabled = ?, updated_at = ? WHERE id = ?",
+                (secret, 1 if enabled else 0, now, user_id),
+            )
+
+    def count_users(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS c FROM users").fetchone()
+            return int(row["c"]) if row else 0
+
+    def create_user(self, username: str, password_hash: str) -> int:
+        now = int(time.time())
+        with self.tx() as conn:
+            cur = conn.execute(
+                "INSERT INTO users(username, password_hash, created_at, updated_at) VALUES (?, ?, ?, ?)",
+                (username, password_hash, now, now),
+            )
+            return int(cur.lastrowid)
+
+    def update_user_password(self, user_id: int, password_hash: str) -> None:
+        now = int(time.time())
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
+                (password_hash, now, user_id),
+            )
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+
+    def create_session(self, token_hash: str, user_id: int, ip: str, user_agent: str, expires_at: int) -> None:
+        now = int(time.time())
+        with self.tx() as conn:
+            conn.execute(
+                "INSERT INTO sessions(token_hash, user_id, ip, user_agent, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (token_hash, user_id, ip[:64], user_agent[:256], now, expires_at),
+            )
+
+    def get_session_user(self, token_hash: str) -> Optional[Dict[str, Any]]:
+        now = int(time.time())
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT s.id AS session_id, s.expires_at, u.id AS user_id, u.username
+                FROM sessions s
+                JOIN users u ON u.id = s.user_id
+                WHERE s.token_hash = ? AND s.expires_at > ?
+                """,
+                (token_hash, now),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def delete_session(self, token_hash: str) -> None:
+        with self.tx() as conn:
+            conn.execute("DELETE FROM sessions WHERE token_hash = ?", (token_hash,))
+
+    def record_login_attempt(
+        self,
+        ip: str,
+        success: bool,
+        username: str = "",
+        user_agent: str = "",
+        reason: str = "",
+    ) -> None:
+        now = int(time.time())
+        with self.tx() as conn:
+            conn.execute(
+                "INSERT INTO login_attempts(ip, ts, success, username, user_agent, reason) VALUES (?, ?, ?, ?, ?, ?)",
+                (ip[:64], now, 1 if success else 0, username[:80], user_agent[:256], reason[:64]),
+            )
+
+    def has_prior_successful_login(self, ip: str) -> Tuple[bool, bool]:
+        """Return (any_prior_success, this_ip_seen_before) before recording current login."""
+        with self._lock:
+            any_row = self._conn.execute(
+                "SELECT 1 FROM login_attempts WHERE success = 1 LIMIT 1"
+            ).fetchone()
+            ip_row = self._conn.execute(
+                "SELECT 1 FROM login_attempts WHERE success = 1 AND ip = ? LIMIT 1",
+                (ip[:64],),
+            ).fetchone()
+            return bool(any_row), bool(ip_row)
+
+    def list_login_history(self, limit: int = 50) -> List[Dict[str, Any]]:
+        limit = max(1, min(200, int(limit)))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT l.id, l.ip, l.ts, l.success, l.username, l.user_agent, l.reason,
+                       g.country_code, g.country_name, g.city, g.asn, g.org, g.is_private
+                FROM login_attempts l
+                LEFT JOIN geoip_cache g ON g.ip = l.ip
+                ORDER BY l.ts DESC, l.id DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+            out: List[Dict[str, Any]] = []
+            for r in rows:
+                geo = None
+                if r["ip"] and r["country_name"] is not None:
+                    geo = {
+                        "country_code": r["country_code"] or "",
+                        "country_name": r["country_name"] or "",
+                        "city": r["city"] or "",
+                        "asn": r["asn"] or "",
+                        "org": r["org"] or "",
+                        "is_private": bool(r["is_private"]),
+                    }
+                out.append({
+                    "id": int(r["id"]),
+                    "ip": r["ip"],
+                    "ts": int(r["ts"]),
+                    "success": bool(r["success"]),
+                    "username": r["username"] or "",
+                    "user_agent": r["user_agent"] or "",
+                    "reason": r["reason"] or "",
+                    "geo": geo,
+                })
+            return out
+
+    def count_recent_login_failures(self, ip: str, since_ts: int) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM login_attempts WHERE ip = ? AND ts >= ? AND success = 0",
+                (ip[:64], since_ts),
+            ).fetchone()
+            return int(row["c"]) if row else 0
+
+    def last_login_failure_ts(self, ip: str) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(ts) AS m FROM login_attempts WHERE ip = ? AND success = 0",
+                (ip[:64],),
+            ).fetchone()
+            return int(row["m"]) if row and row["m"] is not None else 0
+
+    # --- Nodes ---
+
+    def create_node(self, node_id: str, name: str, token_hash: str) -> Dict[str, Any]:
+        now = int(time.time())
+        with self.tx() as conn:
+            conn.execute(
+                "INSERT INTO nodes(id, name, token_hash, status, enabled, created_at) VALUES (?, ?, ?, 'offline', 1, ?)",
+                (node_id, name[:80], token_hash, now),
+            )
+        node = self.get_node(node_id)
+        assert node is not None
+        return node
+
+    def get_node(self, node_id: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
+            return self._serialize_node(row) if row else None
+
+    def get_node_by_token_hash(self, token_hash: str) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM nodes WHERE token_hash = ?", (token_hash,)).fetchone()
+            return self._serialize_node(row) if row else None
+
+    def list_nodes(self, mask_ip: bool = False) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM nodes ORDER BY created_at ASC, rowid ASC").fetchall()
+            open_counts = {
+                r["node_id"]: int(r["c"])
+                for r in self._conn.execute(
+                    "SELECT node_id, COUNT(*) AS c FROM events WHERE status = 'open' AND severity IN ('critical', 'high') GROUP BY node_id"
+                ).fetchall()
+            }
+            result = []
+            for idx, row in enumerate(rows, start=1):
+                item = self._serialize_node(row)
+                item["seq"] = idx
+                item["open_high_count"] = open_counts.get(item["id"], 0)
+                if mask_ip:
+                    item["ip"] = ""
+                result.append(item)
+            return result
+
+    def update_node_token(self, node_id: str, token_hash: str) -> bool:
+        with self.tx() as conn:
+            cur = conn.execute("UPDATE nodes SET token_hash = ? WHERE id = ?", (token_hash, node_id))
+            return cur.rowcount > 0
+
+    def update_node_meta(self, node_id: str, name: Optional[str] = None, enabled: Optional[bool] = None) -> bool:
+        fields: List[str] = []
+        params: List[Any] = []
+        if name is not None:
+            fields.append("name = ?")
+            params.append(name[:80])
+        if enabled is not None:
+            fields.append("enabled = ?")
+            params.append(1 if enabled else 0)
+        if not fields:
+            return False
+        params.append(node_id)
+        with self.tx() as conn:
+            cur = conn.execute(f"UPDATE nodes SET {', '.join(fields)} WHERE id = ?", params)
+            return cur.rowcount > 0
+
+    def delete_node(self, node_id: str) -> bool:
+        with self.tx() as conn:
+            cur = conn.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
+            return cur.rowcount > 0
+
+    def record_node_heartbeat(
+        self,
+        node_id: str,
+        os_info: str,
+        ip: str,
+        metrics: Dict[str, Any],
+        collectors: List[str],
+        listening_ports: List[Dict[str, Any]],
+        service_clients: List[Dict[str, Any]],
+        agent_version: str = "",
+    ) -> Tuple[bool, str]:
+        """Update node state on ingest. Returns (was_offline, node_name)."""
+        now = int(time.time())
+        with self.tx() as conn:
+            row = conn.execute("SELECT name, status, offline_alerted FROM nodes WHERE id = ?", (node_id,)).fetchone()
+            was_offline = bool(row and row["status"] == "offline" and row["offline_alerted"] == 1)
+            node_name = row["name"] if row else node_id
+            conn.execute(
+                """
+                UPDATE nodes SET
+                    status = 'online',
+                    os_info = ?,
+                    ip = ?,
+                    agent_version = ?,
+                    metrics_json = ?,
+                    collectors_json = ?,
+                    listening_ports_json = ?,
+                    service_clients_json = ?,
+                    last_seen_at = ?,
+                    offline_alerted = 0
+                WHERE id = ?
+                """,
+                (
+                    os_info[:120],
+                    ip[:64],
+                    agent_version[:32],
+                    json.dumps(metrics, ensure_ascii=False),
+                    json.dumps(collectors, ensure_ascii=False),
+                    json.dumps(listening_ports[:100], ensure_ascii=False),
+                    json.dumps(service_clients[:200], ensure_ascii=False),
+                    now,
+                    node_id,
+                ),
+            )
+            return was_offline, node_name
+
+    def find_newly_offline_nodes(self, cutoff_ts: int) -> List[Dict[str, Any]]:
+        with self.tx() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, name, last_seen_at FROM nodes
+                WHERE enabled = 1 AND last_seen_at > 0 AND last_seen_at < ? AND offline_alerted = 0
+                """,
+                (cutoff_ts,),
+            ).fetchall()
+            result = [dict(r) for r in rows]
+            if result:
+                ids = [(r["id"],) for r in result]
+                conn.executemany(
+                    "UPDATE nodes SET status = 'offline', offline_alerted = 1 WHERE id = ?",
+                    ids,
+                )
+            return result
+
+    @staticmethod
+    def _serialize_node(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "id": row["id"],
+            "name": row["name"],
+            "status": row["status"],
+            "enabled": bool(row["enabled"]),
+            "os_info": row["os_info"],
+            "ip": row["ip"],
+            "agent_version": row["agent_version"] if "agent_version" in row.keys() else "",
+            "metrics": _safe_json_loads(row["metrics_json"], {}),
+            "collectors": _safe_json_loads(row["collectors_json"], []),
+            "listening_ports": _safe_json_loads(row["listening_ports_json"], []),
+            "service_clients": _safe_json_loads(row["service_clients_json"], []),
+            "last_seen_at": int(row["last_seen_at"]),
+            "created_at": int(row["created_at"]),
+        }
+
+    # --- Events ---
+
+    STATEFUL_RULES = ("PROC-301", "PROC-302", "DOCK-501")
+
+    def upsert_stateful_event(
+        self,
+        *,
+        node_id: str,
+        node_name: str,
+        rule_id: str,
+        ts: int,
+        severity: str,
+        category: str,
+        title: str,
+        summary: str,
+        src_ip: str,
+        target: str,
+        count: int,
+        status: str,
+        whitelisted: int,
+        raw: Dict[str, Any],
+    ) -> Tuple[Dict[str, Any], bool]:
+        """Deduplicate active stateful findings by (node_id, rule_id, target). Returns (event, is_new)."""
+        with self.tx() as conn:
+            existing = conn.execute(
+                """
+                SELECT id FROM events
+                WHERE node_id = ? AND rule_id = ? AND target = ? AND status = 'open'
+                ORDER BY id DESC LIMIT 1
+                """,
+                (node_id, rule_id[:32], target[:300]),
+            ).fetchone()
+            if existing:
+                eid = int(existing["id"])
+                conn.execute(
+                    """
+                    UPDATE events SET ts = ?, severity = ?, title = ?, summary = ?,
+                        count = count + ?, raw_json = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        ts,
+                        severity,
+                        title[:200],
+                        summary[:1000],
+                        max(1, int(count)),
+                        json.dumps(raw, ensure_ascii=False),
+                        eid,
+                    ),
+                )
+                ev = self.get_event(eid)
+                assert ev is not None
+                return ev, False
+
+        ev = self.insert_event(
+            node_id=node_id,
+            node_name=node_name,
+            rule_id=rule_id,
+            ts=ts,
+            severity=severity,
+            category=category,
+            title=title,
+            summary=summary,
+            src_ip=src_ip,
+            target=target,
+            count=count,
+            status=status,
+            whitelisted=whitelisted,
+            raw=raw,
+        )
+        return ev, True
+
+    def reconcile_stateful_events(self, node_id: str, active_findings: Dict[str, Any]) -> int:
+        """Auto-resolve open stateful events when the agent confirms those targets are gone."""
+        resolved_total = 0
+        with self.tx() as conn:
+            for rule_id in self.STATEFUL_RULES:
+                if rule_id not in active_findings:
+                    continue
+                raw_targets = active_findings.get(rule_id)
+                if not isinstance(raw_targets, list):
+                    continue
+                active_set = {str(t)[:300] for t in raw_targets if t}
+                rows = conn.execute(
+                    "SELECT id, target, summary FROM events WHERE node_id = ? AND rule_id = ? AND status = 'open'",
+                    (node_id, rule_id),
+                ).fetchall()
+                for r in rows:
+                    if r["target"] not in active_set:
+                        old_sum = r["summary"] or ""
+                        new_sum = old_sum if "[已自动复核恢复]" in old_sum else f"{old_sum} [已自动复核恢复]".strip()
+                        conn.execute(
+                            "UPDATE events SET status = 'resolved', summary = ? WHERE id = ?",
+                            (new_sum[:1000], int(r["id"])),
+                        )
+                        resolved_total += 1
+        return resolved_total
+
+    def auto_resolve_offline_events(self, node_id: str) -> int:
+        """Auto-resolve open NODE-902 offline alerts when the node recovers."""
+        with self.tx() as conn:
+            rows = conn.execute(
+                "SELECT id, summary FROM events WHERE node_id = ? AND rule_id = 'NODE-902' AND status = 'open'",
+                (node_id,),
+            ).fetchall()
+            for r in rows:
+                old_sum = r["summary"] or ""
+                new_sum = old_sum if "[节点已恢复上线]" in old_sum else f"{old_sum} [节点已恢复上线]".strip()
+                conn.execute(
+                    "UPDATE events SET status = 'resolved', summary = ? WHERE id = ?",
+                    (new_sum[:1000], int(r["id"])),
+                )
+            return len(rows)
+
+    def insert_event(
+        self,
+        *,
+        node_id: str,
+        node_name: str,
+        rule_id: str,
+        ts: int,
+        severity: str,
+        category: str,
+        title: str,
+        summary: str,
+        src_ip: str,
+        target: str,
+        count: int,
+        status: str,
+        whitelisted: int,
+        raw: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        now = int(time.time())
+        with self.tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO events(
+                    node_id, node_name, rule_id, ts, severity, category,
+                    title, summary, src_ip, target, count, status, whitelisted, raw_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    node_id,
+                    node_name[:80],
+                    rule_id[:32],
+                    ts,
+                    severity,
+                    category,
+                    title[:200],
+                    summary[:1000],
+                    src_ip[:64],
+                    target[:300],
+                    max(1, int(count)),
+                    status,
+                    whitelisted,
+                    json.dumps(raw, ensure_ascii=False),
+                    now,
+                ),
+            )
+            event_id = int(cur.lastrowid)
+        event = self.get_event(event_id)
+        assert event is not None
+        return event
+
+    def get_event(self, event_id: int) -> Optional[Dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                """
+                SELECT e.*, g.country_code, g.country_name, g.city, g.asn, g.org, g.is_private
+                FROM events e
+                LEFT JOIN geoip_cache g ON g.ip = e.src_ip
+                WHERE e.id = ?
+                """,
+                (event_id,),
+            ).fetchone()
+            return self._serialize_event(row) if row else None
+
+    def query_events(
+        self,
+        *,
+        node_id: str = "",
+        severity: str = "",
+        category: str = "",
+        rule_id: str = "",
+        status: str = "",
+        src_ip: str = "",
+        q: str = "",
+        since_hours: int = 0,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> Tuple[List[Dict[str, Any]], int]:
+        where: List[str] = []
+        params: List[Any] = []
+
+        if node_id:
+            where.append("e.node_id = ?")
+            params.append(node_id)
+        if severity:
+            sevs = [s.strip().lower() for s in severity.split(",") if s.strip()]
+            if len(sevs) == 1:
+                where.append("e.severity = ?")
+                params.append(sevs[0])
+            elif len(sevs) > 1:
+                placeholders = ",".join("?" for _ in sevs)
+                where.append(f"e.severity IN ({placeholders})")
+                params.extend(sevs)
+        if category:
+            where.append("e.category = ?")
+            params.append(category)
+        if rule_id:
+            where.append("e.rule_id = ?")
+            params.append(rule_id)
+        if status:
+            where.append("e.status = ?")
+            params.append(status)
+        if src_ip:
+            where.append("e.src_ip = ?")
+            params.append(src_ip)
+        if since_hours > 0:
+            where.append("e.ts >= ?")
+            params.append(int(time.time()) - since_hours * 3600)
+        if q:
+            like = f"%{q}%"
+            where.append("(e.title LIKE ? OR e.summary LIKE ? OR e.src_ip LIKE ? OR e.target LIKE ? OR e.rule_id LIKE ?)")
+            params.extend([like, like, like, like, like])
+
+        where_sql = f"WHERE {' AND '.join(where)}" if where else ""
+        limit = max(1, min(200, int(limit)))
+        offset = max(0, int(offset))
+
+        with self._lock:
+            total_row = self._conn.execute(f"SELECT COUNT(*) AS c FROM events e {where_sql}", params).fetchone()
+            total = int(total_row["c"]) if total_row else 0
+            rows = self._conn.execute(
+                f"""
+                SELECT e.*, g.country_code, g.country_name, g.city, g.asn, g.org, g.is_private
+                FROM events e
+                LEFT JOIN geoip_cache g ON g.ip = e.src_ip
+                {where_sql}
+                ORDER BY e.ts DESC, e.id DESC
+                LIMIT ? OFFSET ?
+                """,
+                [*params, limit, offset],
+            ).fetchall()
+            return [self._serialize_event(r) for r in rows], total
+
+    def update_event_status(self, event_id: int, status: str) -> bool:
+        with self.tx() as conn:
+            cur = conn.execute("UPDATE events SET status = ? WHERE id = ?", (status, event_id))
+            return cur.rowcount > 0
+
+    def batch_update_event_status(self, event_ids: List[int], status: str) -> int:
+        if not event_ids:
+            return 0
+        placeholders = ",".join("?" for _ in event_ids)
+        with self.tx() as conn:
+            cur = conn.execute(
+                f"UPDATE events SET status = ? WHERE id IN ({placeholders})",
+                [status, *event_ids],
+            )
+            return int(cur.rowcount)
+
+    @staticmethod
+    def _serialize_event(row: sqlite3.Row) -> Dict[str, Any]:
+        geo = None
+        if row["src_ip"] and row["country_name"] is not None:
+            geo = {
+                "country_code": row["country_code"] or "",
+                "country_name": row["country_name"] or "",
+                "city": row["city"] or "",
+                "asn": row["asn"] or "",
+                "org": row["org"] or "",
+                "is_private": bool(row["is_private"]),
+            }
+        return {
+            "id": int(row["id"]),
+            "node_id": row["node_id"],
+            "node_name": row["node_name"],
+            "rule_id": row["rule_id"],
+            "ts": int(row["ts"]),
+            "severity": row["severity"],
+            "category": row["category"],
+            "title": row["title"],
+            "summary": row["summary"],
+            "src_ip": row["src_ip"],
+            "target": row["target"],
+            "count": int(row["count"]),
+            "status": row["status"],
+            "whitelisted": bool(row["whitelisted"]),
+            "raw": _safe_json_loads(row["raw_json"], {}),
+            "geo": geo,
+            "created_at": int(row["created_at"]),
+        }
+
+    # --- Whitelist ---
+
+    def list_whitelist(self) -> List[Dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute("SELECT * FROM whitelist_rules ORDER BY id DESC").fetchall()
+            return [dict(r) for r in rows]
+
+    def create_whitelist(
+        self,
+        *,
+        node_id: str = "",
+        src_ip_or_cidr: str = "",
+        rule_id: str = "",
+        category: str = "",
+        keyword: str = "",
+        action: str = "ignore",
+        note: str = "",
+    ) -> Dict[str, Any]:
+        now = int(time.time())
+        with self.tx() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO whitelist_rules(node_id, src_ip_or_cidr, rule_id, category, keyword, action, note, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    node_id.strip(),
+                    src_ip_or_cidr.strip(),
+                    rule_id.strip(),
+                    category.strip().lower(),
+                    keyword.strip(),
+                    action if action in {"ignore", "downgrade_info"} else "ignore",
+                    note.strip()[:200],
+                    now,
+                ),
+            )
+            rid = int(cur.lastrowid)
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM whitelist_rules WHERE id = ?", (rid,)).fetchone()
+            assert row is not None
+            return dict(row)
+
+    def delete_whitelist(self, rule_db_id: int) -> bool:
+        with self.tx() as conn:
+            cur = conn.execute("DELETE FROM whitelist_rules WHERE id = ?", (rule_db_id,))
+            return cur.rowcount > 0
+
+    # --- GeoIP Cache ---
+
+    def get_geoip(self, ip: str, max_age_seconds: int = 30 * 24 * 3600) -> Optional[Dict[str, Any]]:
+        cutoff = int(time.time()) - max_age_seconds
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM geoip_cache WHERE ip = ? AND updated_at >= ?",
+                (ip, cutoff),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def upsert_geoip(
+        self,
+        ip: str,
+        *,
+        country_code: str = "",
+        country_name: str = "",
+        city: str = "",
+        asn: str = "",
+        org: str = "",
+        is_private: bool = False,
+    ) -> None:
+        now = int(time.time())
+        with self.tx() as conn:
+            conn.execute(
+                """
+                INSERT INTO geoip_cache(ip, country_code, country_name, city, asn, org, is_private, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(ip) DO UPDATE SET
+                    country_code = excluded.country_code,
+                    country_name = excluded.country_name,
+                    city = excluded.city,
+                    asn = excluded.asn,
+                    org = excluded.org,
+                    is_private = excluded.is_private,
+                    updated_at = excluded.updated_at
+                """,
+                (ip, country_code, country_name, city, asn, org, 1 if is_private else 0, now),
+            )
+
+    # --- Settings ---
+
+    def get_settings(self) -> Dict[str, str]:
+        with self._lock:
+            rows = self._conn.execute("SELECT key, value FROM settings").fetchall()
+            return {r["key"]: r["value"] for r in rows}
+
+    def set_settings(self, items: Dict[str, str]) -> None:
+        now = int(time.time())
+        with self.tx() as conn:
+            for k, v in items.items():
+                conn.execute(
+                    """
+                    INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                    """,
+                    (k, str(v), now),
+                )
+
+    # --- Dashboard & Retention ---
+
+    def get_dashboard_summary(self, node_id: str = "", mask_node_ip: bool = False) -> Dict[str, Any]:
+        now = int(time.time())
+        since_24h = now - 24 * 3600
+        nodes = self.list_nodes(mask_ip=mask_node_ip)
+        online_count = sum(1 for n in nodes if n["status"] == "online" and n["enabled"])
+        offline_count = sum(1 for n in nodes if n["status"] == "offline" and n["enabled"])
+
+        node_filter_sql = " AND node_id = ?" if node_id else ""
+        node_filter_e_sql = " AND e.node_id = ?" if node_id else ""
+        node_params: Tuple[Any, ...] = (node_id,) if node_id else ()
+
+        attack_rules = (
+            "'SSH-101','SSH-102','PRIV-103','ACCT-104','FIM-201',"
+            "'PROC-301','PROC-302','FW-401','FW-402','WEB-401','WEB-402','WEB-403',"
+            "'DOCK-501','FRP-601','HUB-901'"
+        )
+
+        with self._lock:
+            open_high_row = self._conn.execute(
+                f"SELECT COUNT(*) AS c FROM events WHERE status = 'open' AND severity IN ('critical', 'high'){node_filter_sql}",
+                node_params,
+            ).fetchone()
+            attacks_24h_row = self._conn.execute(
+                f"SELECT COALESCE(SUM(count), 0) AS s FROM events WHERE ts >= ? AND status != 'ignored' AND severity != 'info' AND rule_id IN ({attack_rules}){node_filter_sql}",
+                (since_24h, *node_params),
+            ).fetchone()
+            unique_ips_row = self._conn.execute(
+                f"SELECT COUNT(DISTINCT src_ip) AS c FROM events WHERE ts >= ? AND src_ip != '' AND status != 'ignored' AND severity != 'info' AND rule_id IN ({attack_rules}){node_filter_sql}",
+                (since_24h, *node_params),
+            ).fetchone()
+
+            # 24-hour trend buckets (24 hourly slots)
+            current_hour = (now // 3600) * 3600
+            start_hour = current_hour - 23 * 3600
+            buckets_map: Dict[int, Dict[str, int]] = {
+                start_hour + i * 3600: {"ts": start_hour + i * 3600, "high": 0, "other": 0}
+                for i in range(24)
+            }
+            bucket_rows = self._conn.execute(
+                f"""
+                SELECT (ts / 3600) * 3600 AS h, severity, COALESCE(SUM(count), 0) AS total
+                FROM events
+                WHERE ts >= ? AND status != 'ignored'{node_filter_sql}
+                GROUP BY h, severity
+                """,
+                (start_hour, *node_params),
+            ).fetchall()
+            for r in bucket_rows:
+                h = int(r["h"])
+                if h in buckets_map:
+                    if r["severity"] in ("critical", "high"):
+                        buckets_map[h]["high"] += int(r["total"])
+                    else:
+                        buckets_map[h]["other"] += int(r["total"])
+
+            # Top attacking source IPs
+            top_ip_rows = self._conn.execute(
+                f"""
+                SELECT e.src_ip, COALESCE(SUM(e.count), 0) AS hits, COUNT(DISTINCT e.node_id) AS node_count,
+                       MAX(e.ts) AS last_ts,
+                       g.country_code, g.country_name, g.asn, g.org, g.is_private
+                FROM events e
+                LEFT JOIN geoip_cache g ON g.ip = e.src_ip
+                WHERE e.ts >= ? AND e.src_ip != '' AND e.status != 'ignored' AND e.severity != 'info' AND e.rule_id IN ({attack_rules}){node_filter_e_sql}
+                GROUP BY e.src_ip
+                ORDER BY hits DESC
+                LIMIT 12
+                """,
+                (since_24h, *node_params),
+            ).fetchall()
+
+        top_ips = [
+            {
+                "ip": r["src_ip"],
+                "hits": int(r["hits"]),
+                "node_count": int(r["node_count"]),
+                "last_ts": int(r["last_ts"]),
+                "country_code": r["country_code"] or "",
+                "country_name": r["country_name"] or "",
+                "asn": r["asn"] or "",
+                "org": r["org"] or "",
+                "is_private": bool(r["is_private"]) if r["is_private"] is not None else False,
+            }
+            for r in top_ip_rows
+        ]
+
+        # Aggregate active service visitors (e.g. xray/sing-box) across online nodes (filtered if node_id set)
+        active_visitors: List[Dict[str, Any]] = []
+        geo_lookup_ips = set()
+        for n in nodes:
+            if node_id and n["id"] != node_id:
+                continue
+            if n["status"] != "online":
+                continue
+            for client in n.get("service_clients", []):
+                ip = client.get("ip", "")
+                if ip:
+                    geo_lookup_ips.add(ip)
+                active_visitors.append({
+                    "node_id": n["id"],
+                    "node_seq": n.get("seq", 0),
+                    "node_name": n["name"],
+                    "service": client.get("service", ""),
+                    "port": client.get("port", 0),
+                    "ip": ip,
+                    "connections": client.get("connections", 1),
+                })
+
+        active_visitors.sort(key=lambda item: (-int(item.get("connections", 0)), int(item.get("node_seq", 0))))
+
+        geo_map: Dict[str, Dict[str, Any]] = {}
+        if geo_lookup_ips:
+            with self._lock:
+                placeholders = ",".join("?" for _ in geo_lookup_ips)
+                for gr in self._conn.execute(
+                    f"SELECT ip, country_code, country_name, asn, org, is_private FROM geoip_cache WHERE ip IN ({placeholders})",
+                    list(geo_lookup_ips),
+                ).fetchall():
+                    geo_map[gr["ip"]] = dict(gr)
+
+        for v in active_visitors:
+            g = geo_map.get(v["ip"])
+            v["geo"] = g if g else None
+
+        return {
+            "selected_node_id": node_id,
+            "kpi": {
+                "total_nodes": len(nodes),
+                "online_nodes": online_count,
+                "offline_nodes": offline_count,
+                "open_high_alerts": int(open_high_row["c"]) if open_high_row else 0,
+                "attacks_24h": int(attacks_24h_row["s"]) if attacks_24h_row else 0,
+                "unique_attack_ips_24h": int(unique_ips_row["c"]) if unique_ips_row else 0,
+            },
+            "nodes": nodes,
+            "trend_24h": [buckets_map[k] for k in sorted(buckets_map.keys())],
+            "top_ips": top_ips,
+            "active_service_visitors": active_visitors,
+        }
+
+    def cleanup_expired(
+        self,
+        *,
+        high_days: int,
+        medium_days: int,
+        info_days: int,
+    ) -> int:
+        now = int(time.time())
+        high_cutoff = now - high_days * 86400
+        medium_cutoff = now - medium_days * 86400
+        info_cutoff = now - info_days * 86400
+        attempt_cutoff = now - 7 * 86400
+
+        with self.tx() as conn:
+            cur = conn.execute(
+                """
+                DELETE FROM events WHERE
+                    (severity IN ('critical', 'high') AND ts < ?)
+                    OR (severity = 'medium' AND ts < ?)
+                    OR (severity = 'info' AND ts < ?)
+                """,
+                (high_cutoff, medium_cutoff, info_cutoff),
+            )
+            deleted = int(cur.rowcount)
+            conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
+            conn.execute("DELETE FROM login_attempts WHERE ts < ?", (attempt_cutoff,))
+        with self._lock:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        return deleted

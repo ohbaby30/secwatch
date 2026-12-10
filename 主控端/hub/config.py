@@ -1,0 +1,82 @@
+"""Configuration loader for SecWatch Hub."""
+
+from dataclasses import dataclass
+import os
+
+
+HUB_VERSION = "1.4.0"
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _env_int(name: str, default: int, minimum: int = 1) -> int:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return default
+    return max(value, minimum)
+
+
+@dataclass(frozen=True)
+class HubConfig:
+    """Immutable runtime configuration for SecWatch Hub."""
+
+    host: str
+    port: int
+    db_path: str
+    admin_user: str
+    admin_pass: str
+    trust_proxy: bool
+    secure_cookie: bool
+    offline_seconds: int
+    retention_high_days: int
+    retention_medium_days: int
+    retention_info_days: int
+    geoip_enabled: bool
+    geoip_endpoint: str
+    telegram_bot_token: str
+    telegram_chat_id: str
+    webhook_url: str
+    notify_cooldown_seconds: int
+    mask_node_ip: bool = True
+    max_body_bytes: int = 2 * 1024 * 1024
+    max_sse_clients: int = 32
+    session_ttl_seconds: int = 7 * 24 * 3600
+    login_window_seconds: int = 15 * 60
+    login_max_failures: int = 5
+    login_lock_seconds: int = 15 * 60
+
+
+def load_config() -> HubConfig:
+    """Load configuration from environment variables with safe defaults."""
+    return HubConfig(
+        host=os.environ.get("SECWATCH_HOST", "0.0.0.0").strip() or "0.0.0.0",
+        port=_env_int("SECWATCH_PORT", 8780, minimum=1),
+        db_path=os.environ.get("SECWATCH_DB_PATH", "/data/secwatch.db").strip() or "/data/secwatch.db",
+        admin_user=os.environ.get("SECWATCH_ADMIN_USER", "admin").strip() or "admin",
+        admin_pass=os.environ.get("SECWATCH_ADMIN_PASS", "").strip(),
+        trust_proxy=_env_bool("SECWATCH_TRUST_PROXY", True),
+        secure_cookie=_env_bool("SECWATCH_SECURE_COOKIE", True),
+        offline_seconds=_env_int("SECWATCH_OFFLINE_SECONDS", 90, minimum=15),
+        retention_high_days=_env_int("SECWATCH_RETENTION_HIGH_DAYS", 90, minimum=1),
+        retention_medium_days=_env_int("SECWATCH_RETENTION_MEDIUM_DAYS", 30, minimum=1),
+        retention_info_days=_env_int("SECWATCH_RETENTION_INFO_DAYS", 14, minimum=1),
+        geoip_enabled=_env_bool("SECWATCH_GEOIP_ENABLED", True),
+        geoip_endpoint=os.environ.get(
+            "SECWATCH_GEOIP_ENDPOINT",
+            "http://ip-api.com/json/{ip}?fields=status,countryCode,country,city,as,org&lang=zh-CN",
+        ).strip(),
+        telegram_bot_token=os.environ.get("SECWATCH_TELEGRAM_BOT_TOKEN", "").strip(),
+        telegram_chat_id=os.environ.get("SECWATCH_TELEGRAM_CHAT_ID", "").strip(),
+        webhook_url=os.environ.get("SECWATCH_WEBHOOK_URL", "").strip(),
+        notify_cooldown_seconds=_env_int("SECWATCH_NOTIFY_COOLDOWN_SECONDS", 300, minimum=0),
+        mask_node_ip=_env_bool("SECWATCH_MASK_NODE_IP", True),
+    )

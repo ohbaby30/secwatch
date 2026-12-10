@@ -1,0 +1,11 @@
+services:
+  secwatch-hub:
+    build: .
+    container_name: secwatch-hub
+    restart: unless-stopped
+    env_file:
+      - .env
+    ports:
+      - "${SECWATCH_BIND_ADDR:-0.0.0.0}:${SECWATCH_BIND_PORT:-8780}:8780"
+    volumes:
+      - ./data:/data

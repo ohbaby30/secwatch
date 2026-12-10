@@ -1,0 +1,1 @@
+"""SecWatch Hub package."""
