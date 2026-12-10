@@ -20,7 +20,7 @@
 
 ## 1. 主控端部署（Docker Compose + 跨机 NPM / Caddy 反代）
 
-将 `主控端/` 目录上传至主控服务器（请使用英文目录名，例如 `./secwatch-hub/`），进入该目录执行：
+将 `secwatch-hub/` 目录上传至主控服务器（或 `git clone` 后进入 `./secwatch-hub/` 目录），执行：
 
 ```bash
 cp .env.example .env
@@ -38,7 +38,7 @@ docker compose logs -f secwatch-hub
 ## 2. 被控端接入（Debian / Ubuntu）
 
 1. 登录看板，点击右上角 **「节点与系统设置」→「服务器节点」**，输入名称创建节点，复制生成的一键安装命令。
-2. 将 `被控端/` 目录下的 **4 个文件**（`secwatch_agent.py`、`install-agent.sh`、`secwatch-agent.service.tmpl`、`secwatch-update`）上传到目标 Debian/Ubuntu 的同一目录后执行：
+2. 将 `secwatch-agent/` 目录下的 **4 个文件**（`secwatch_agent.py`、`install-agent.sh`、`secwatch-agent.service.tmpl`、`secwatch-update`）上传到目标 Debian/Ubuntu 的同一目录后执行：
 
 ```bash
 sudo bash ./install-agent.sh --hub "https://你的域名" --token "<节点Token>" --name "debian-hk-01"
