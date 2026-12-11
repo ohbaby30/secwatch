@@ -20,9 +20,13 @@ import urllib.error
 import urllib.request
 
 
-AGENT_VERSION = "1.4.0"
+AGENT_VERSION = "1.5.0"
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 SVC_COOLDOWN_SECONDS = 6 * 3600
+VIRTUAL_IFACE_PREFIXES = (
+    "lo", "docker", "br-", "veth", "virbr", "tailscale",
+    "wg", "tun", "tap", "flannel", "cni", "kube", "cali", "cilium", "podman",
+)
 
 # Regex patterns for SSH / Auth
 RE_SSH_FAIL = re.compile(
@@ -106,6 +110,7 @@ class AgentConfig:
     frp_logs: Tuple[str, ...] = ()
     watch_services: Tuple[str, ...] = DEFAULT_WATCH_SERVICES
     watch_ports: Tuple[int, ...] = ()
+    net_iface: str = ""
     insecure_tls: bool = False
     once: bool = False
 
@@ -139,6 +144,7 @@ class AgentConfig:
             frp_logs=frp_logs,
             watch_services=tuple(merged_svcs),
             watch_ports=tuple(watch_ports),
+            net_iface=os.environ.get("SECWATCH_NET_IFACE", "").strip(),
             insecure_tls=os.environ.get("SECWATCH_INSECURE_TLS", "").lower() in {"1", "true", "yes"},
             once=os.environ.get("SECWATCH_ONCE", "").lower() in {"1", "true", "yes"},
         )
@@ -1370,6 +1376,92 @@ def collect_host_metrics() -> Tuple[str, Dict[str, Any]]:
     return os_info, {"cpu_pct": cpu_pct, "mem_pct": mem_pct, "disk_pct": disk_pct}
 
 
+def is_virtual_iface(name: str) -> bool:
+    n = name.strip().lower()
+    if not n or n == "lo":
+        return True
+    return any(n.startswith(p) for p in VIRTUAL_IFACE_PREFIXES)
+
+
+def read_proc_net_dev(path: str = "/proc/net/dev") -> Dict[str, Tuple[int, int]]:
+    """Read cumulative (rx_bytes, tx_bytes) per interface from /proc/net/dev."""
+    result: Dict[str, Tuple[int, int]] = {}
+    if not os.path.exists(path):
+        return result
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                if ":" not in line:
+                    continue
+                iface_raw, rest = line.split(":", 1)
+                iface = iface_raw.strip()
+                cols = rest.split()
+                if not iface or len(cols) < 9:
+                    continue
+                try:
+                    rx_bytes = int(cols[0])
+                    tx_bytes = int(cols[8])
+                except ValueError:
+                    continue
+                if rx_bytes >= 0 and tx_bytes >= 0:
+                    result[iface] = (rx_bytes, tx_bytes)
+    except OSError:
+        return {}
+    return result
+
+
+def detect_primary_interface(
+    preferred: str = "",
+    route_path: str = "/proc/net/route",
+    dev_path: str = "/proc/net/dev",
+) -> str:
+    """Detect primary public/default-route network interface excluding container/virtual NICs."""
+    devs = read_proc_net_dev(dev_path)
+    if not devs:
+        return ""
+    pref = preferred.strip()
+    if pref and pref in devs:
+        return pref
+
+    if os.path.exists(route_path):
+        default_candidates: List[str] = []
+        try:
+            with open(route_path, "r", encoding="utf-8", errors="replace") as fh:
+                lines = fh.readlines()
+            for line in lines[1:]:
+                cols = line.split()
+                if len(cols) < 4:
+                    continue
+                iface, dest, _, flags_hex = cols[0], cols[1], cols[2], cols[3]
+                if dest != "00000000":
+                    continue
+                try:
+                    if (int(flags_hex, 16) & 0x1) == 0:
+                        continue
+                except ValueError:
+                    continue
+                if iface in devs and iface not in default_candidates:
+                    default_candidates.append(iface)
+        except OSError:
+            default_candidates = []
+        for iface in default_candidates:
+            if not is_virtual_iface(iface):
+                return iface
+        if default_candidates:
+            return default_candidates[0]
+
+    # Fallback for IPv6-only hosts without IPv4 default route
+    non_virtual = [(iface, rx + tx) for iface, (rx, tx) in devs.items() if not is_virtual_iface(iface)]
+    if non_virtual:
+        non_virtual.sort(key=lambda item: (-item[1], item[0]))
+        return non_virtual[0][0]
+    non_lo = [(iface, rx + tx) for iface, (rx, tx) in devs.items() if iface != "lo"]
+    if non_lo:
+        non_lo.sort(key=lambda item: (-item[1], item[0]))
+        return non_lo[0][0]
+    return ""
+
+
 class OfflineQueue:
     """5MB-capped JSONL queue for buffering events when Hub is unreachable."""
 
@@ -1471,6 +1563,35 @@ class SecWatchAgent:
         self._scan_tags: List[str] = []
         self._active_findings: Optional[Dict[str, List[str]]] = None
         self._active_collectors: List[str] = ["ssh", "fim", "proc"]
+        self._last_net_sample: Optional[Tuple[float, str, int, int]] = None
+
+    def _collect_net_metrics(self, now_mono: float) -> Dict[str, Any]:
+        iface = detect_primary_interface(self.config.net_iface)
+        if not iface:
+            return {}
+        devs = read_proc_net_dev()
+        pair = devs.get(iface)
+        if not pair:
+            return {}
+        curr_rx, curr_tx = pair
+        rx_bps = 0
+        tx_bps = 0
+        if self._last_net_sample is not None:
+            prev_ts, prev_iface, prev_rx, prev_tx = self._last_net_sample
+            dt = now_mono - prev_ts
+            if prev_iface == iface and dt > 0.1:
+                d_rx = curr_rx - prev_rx if curr_rx >= prev_rx else 0
+                d_tx = curr_tx - prev_tx if curr_tx >= prev_tx else 0
+                rx_bps = int(d_rx / dt)
+                tx_bps = int(d_tx / dt)
+        self._last_net_sample = (now_mono, iface, curr_rx, curr_tx)
+        return {
+            "net_iface": iface,
+            "net_rx_bytes": curr_rx,
+            "net_tx_bytes": curr_tx,
+            "net_rx_bps": rx_bps,
+            "net_tx_bps": tx_bps,
+        }
 
     def run_tick(self, now_mono: Optional[float] = None) -> None:
         now = now_mono if now_mono is not None else time.monotonic()
@@ -1534,6 +1655,7 @@ class SecWatchAgent:
         combined = queued + events
 
         os_info, metrics = collect_host_metrics()
+        metrics.update(self._collect_net_metrics(now))
         payload: Dict[str, Any] = {
             "node_name": self.config.node_name,
             "agent_version": AGENT_VERSION,

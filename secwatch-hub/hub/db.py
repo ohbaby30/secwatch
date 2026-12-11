@@ -123,6 +123,36 @@ def _safe_json_loads(raw: str, fallback: Any) -> Any:
         return fallback
 
 
+VALID_TRAFFIC_MODES = ("both", "out", "in", "max")
+BYTES_PER_GB = 1024 ** 3
+
+
+def compute_traffic_period_key(reset_day: int, now_ts: Optional[int] = None) -> str:
+    """Return billing period start date YYYY-MM-DD for reset_day (1..28)."""
+    day = max(1, min(28, int(reset_day or 1)))
+    lt = time.localtime(now_ts if now_ts is not None else int(time.time()))
+    year, month, mday = lt.tm_year, lt.tm_mon, lt.tm_mday
+    if mday < day:
+        month -= 1
+        if month < 1:
+            month = 12
+            year -= 1
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+def calc_traffic_used_bytes(rx: int, tx: int, offset: int, mode: str) -> int:
+    m = mode if mode in VALID_TRAFFIC_MODES else "both"
+    if m == "out":
+        base = tx
+    elif m == "in":
+        base = rx
+    elif m == "max":
+        base = max(rx, tx)
+    else:
+        base = rx + tx
+    return max(0, int(base) + int(offset))
+
+
 class Database:
     """Thread-safe SQLite database wrapper for SecWatch Hub."""
 
@@ -166,6 +196,22 @@ class Database:
             self._conn.execute("ALTER TABLE nodes ADD COLUMN agent_version TEXT NOT NULL DEFAULT ''")
         if "sort_order" not in node_cols:
             self._conn.execute("ALTER TABLE nodes ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
+        traffic_cols = (
+            ("traffic_quota_gb", "REAL NOT NULL DEFAULT 0"),
+            ("traffic_mode", "TEXT NOT NULL DEFAULT 'both'"),
+            ("traffic_reset_day", "INTEGER NOT NULL DEFAULT 1"),
+            ("traffic_period_key", "TEXT NOT NULL DEFAULT ''"),
+            ("traffic_rx_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("traffic_tx_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("traffic_offset_bytes", "INTEGER NOT NULL DEFAULT 0"),
+            ("traffic_last_raw_rx", "INTEGER NOT NULL DEFAULT -1"),
+            ("traffic_last_raw_tx", "INTEGER NOT NULL DEFAULT -1"),
+            ("traffic_last_iface", "TEXT NOT NULL DEFAULT ''"),
+            ("traffic_alert_level", "INTEGER NOT NULL DEFAULT 0"),
+        )
+        for col_name, col_def in traffic_cols:
+            if col_name not in node_cols:
+                self._conn.execute(f"ALTER TABLE nodes ADD COLUMN {col_name} {col_def}")
 
         max_row = self._conn.execute("SELECT COALESCE(MAX(sort_order), 0) AS m FROM nodes").fetchone()
         next_order = int(max_row["m"]) if max_row and max_row["m"] is not None else 0
@@ -466,13 +512,94 @@ class Database:
         listening_ports: List[Dict[str, Any]],
         service_clients: List[Dict[str, Any]],
         agent_version: str = "",
-    ) -> Tuple[bool, str]:
-        """Update node state on ingest. Returns (was_offline, node_name)."""
-        now = int(time.time())
+        now_ts: Optional[int] = None,
+    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """Update node state and cross-reboot traffic counters on ingest."""
+        now = int(now_ts) if now_ts is not None else int(time.time())
+        traffic_alert: Optional[Dict[str, Any]] = None
         with self.tx() as conn:
-            row = conn.execute("SELECT name, status, offline_alerted FROM nodes WHERE id = ?", (node_id,)).fetchone()
+            row = conn.execute(
+                """
+                SELECT name, status, offline_alerted,
+                       traffic_quota_gb, traffic_mode, traffic_reset_day, traffic_period_key,
+                       traffic_rx_bytes, traffic_tx_bytes, traffic_offset_bytes,
+                       traffic_last_raw_rx, traffic_last_raw_tx, traffic_last_iface,
+                       traffic_alert_level
+                FROM nodes WHERE id = ?
+                """,
+                (node_id,),
+            ).fetchone()
             was_offline = bool(row and row["status"] == "offline" and row["offline_alerted"] == 1)
             node_name = row["name"] if row else node_id
+
+            quota_gb = float(row["traffic_quota_gb"]) if row else 0.0
+            mode = str(row["traffic_mode"] or "both") if row else "both"
+            reset_day = int(row["traffic_reset_day"] or 1) if row else 1
+            period_key = str(row["traffic_period_key"] or "") if row else ""
+            rx_total = int(row["traffic_rx_bytes"] or 0) if row else 0
+            tx_total = int(row["traffic_tx_bytes"] or 0) if row else 0
+            offset_bytes = int(row["traffic_offset_bytes"] or 0) if row else 0
+            last_raw_rx = int(row["traffic_last_raw_rx"]) if row and row["traffic_last_raw_rx"] is not None else -1
+            last_raw_tx = int(row["traffic_last_raw_tx"]) if row and row["traffic_last_raw_tx"] is not None else -1
+            last_iface = str(row["traffic_last_iface"] or "") if row else ""
+            alert_level = int(row["traffic_alert_level"] or 0) if row else 0
+
+            raw_rx_val = metrics.get("net_rx_bytes") if isinstance(metrics, dict) else None
+            raw_tx_val = metrics.get("net_tx_bytes") if isinstance(metrics, dict) else None
+            curr_iface = str(metrics.get("net_iface") or "").strip()[:32] if isinstance(metrics, dict) else ""
+            if raw_rx_val is not None and raw_tx_val is not None:
+                try:
+                    curr_rx = int(raw_rx_val)
+                    curr_tx = int(raw_tx_val)
+                except (TypeError, ValueError):
+                    curr_rx, curr_tx = -1, -1
+                if curr_rx >= 0 and curr_tx >= 0:
+                    curr_period = compute_traffic_period_key(reset_day, now)
+                    if period_key != curr_period:
+                        period_key = curr_period
+                        rx_total = 0
+                        tx_total = 0
+                        offset_bytes = 0
+                        alert_level = 0
+                        last_raw_rx = curr_rx
+                        last_raw_tx = curr_tx
+                        last_iface = curr_iface
+                    elif last_raw_rx < 0 or (curr_iface and last_iface and curr_iface != last_iface):
+                        last_raw_rx = curr_rx
+                        last_raw_tx = curr_tx
+                        if curr_iface:
+                            last_iface = curr_iface
+                    else:
+                        d_rx = (curr_rx - last_raw_rx) if curr_rx >= last_raw_rx else curr_rx
+                        d_tx = (curr_tx - last_raw_tx) if curr_tx >= last_raw_tx else curr_tx
+                        rx_total += d_rx
+                        tx_total += d_tx
+                        last_raw_rx = curr_rx
+                        last_raw_tx = curr_tx
+                        if curr_iface:
+                            last_iface = curr_iface
+
+                    if quota_gb > 0:
+                        used_bytes = calc_traffic_used_bytes(rx_total, tx_total, offset_bytes, mode)
+                        used_pct = (used_bytes / (quota_gb * BYTES_PER_GB)) * 100.0
+                        hit_threshold = 0
+                        for thr in (100, 95, 85):
+                            if used_pct >= thr:
+                                hit_threshold = thr
+                                break
+                        if hit_threshold > alert_level:
+                            alert_level = hit_threshold
+                            traffic_alert = {
+                                "threshold": hit_threshold,
+                                "severity": "critical" if hit_threshold >= 95 else "high",
+                                "used_bytes": used_bytes,
+                                "quota_gb": quota_gb,
+                                "used_pct": round(used_pct, 1),
+                                "mode": mode,
+                                "period_key": period_key,
+                                "iface": last_iface,
+                            }
+
             conn.execute(
                 """
                 UPDATE nodes SET
@@ -485,7 +612,15 @@ class Database:
                     listening_ports_json = ?,
                     service_clients_json = ?,
                     last_seen_at = ?,
-                    offline_alerted = 0
+                    offline_alerted = 0,
+                    traffic_period_key = ?,
+                    traffic_rx_bytes = ?,
+                    traffic_tx_bytes = ?,
+                    traffic_offset_bytes = ?,
+                    traffic_last_raw_rx = ?,
+                    traffic_last_raw_tx = ?,
+                    traffic_last_iface = ?,
+                    traffic_alert_level = ?
                 WHERE id = ?
                 """,
                 (
@@ -497,10 +632,97 @@ class Database:
                     json.dumps(listening_ports[:100], ensure_ascii=False),
                     json.dumps(service_clients[:200], ensure_ascii=False),
                     now,
+                    period_key,
+                    rx_total,
+                    tx_total,
+                    offset_bytes,
+                    last_raw_rx,
+                    last_raw_tx,
+                    last_iface,
+                    alert_level,
                     node_id,
                 ),
             )
-            return was_offline, node_name
+            return was_offline, node_name, traffic_alert
+
+    def update_node_traffic_config(
+        self,
+        node_id: str,
+        *,
+        quota_gb: float,
+        mode: str,
+        reset_day: int,
+        calibrated_used_gb: Optional[float] = None,
+        reset_usage: bool = False,
+        now_ts: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Update per-node traffic quota, billing mode, reset day, or calibration offset."""
+        q_gb = max(0.0, min(1000000.0, float(quota_gb)))
+        m = mode.strip().lower() if mode else "both"
+        if m not in VALID_TRAFFIC_MODES:
+            m = "both"
+        r_day = max(1, min(28, int(reset_day)))
+        now = int(now_ts) if now_ts is not None else int(time.time())
+
+        with self.tx() as conn:
+            row = conn.execute(
+                """
+                SELECT traffic_rx_bytes, traffic_tx_bytes, traffic_offset_bytes,
+                       traffic_period_key, traffic_alert_level
+                FROM nodes WHERE id = ?
+                """,
+                (node_id,),
+            ).fetchone()
+            if not row:
+                return None
+
+            rx_total = int(row["traffic_rx_bytes"] or 0)
+            tx_total = int(row["traffic_tx_bytes"] or 0)
+            offset_bytes = int(row["traffic_offset_bytes"] or 0)
+            period_key = str(row["traffic_period_key"] or "") or compute_traffic_period_key(r_day, now)
+            alert_level = int(row["traffic_alert_level"] or 0)
+
+            if reset_usage:
+                rx_total = 0
+                tx_total = 0
+                offset_bytes = 0
+                alert_level = 0
+                period_key = compute_traffic_period_key(r_day, now)
+
+            if calibrated_used_gb is not None:
+                target_bytes = int(max(0.0, float(calibrated_used_gb)) * BYTES_PER_GB)
+                base_bytes = calc_traffic_used_bytes(rx_total, tx_total, 0, m)
+                offset_bytes = target_bytes - base_bytes
+
+            if q_gb <= 0:
+                alert_level = 0
+            else:
+                used_bytes = calc_traffic_used_bytes(rx_total, tx_total, offset_bytes, m)
+                used_pct = (used_bytes / (q_gb * BYTES_PER_GB)) * 100.0
+                current_tier = 0
+                for thr in (100, 95, 85):
+                    if used_pct >= thr:
+                        current_tier = thr
+                        break
+                if alert_level > current_tier:
+                    alert_level = current_tier
+
+            conn.execute(
+                """
+                UPDATE nodes SET
+                    traffic_quota_gb = ?,
+                    traffic_mode = ?,
+                    traffic_reset_day = ?,
+                    traffic_period_key = ?,
+                    traffic_rx_bytes = ?,
+                    traffic_tx_bytes = ?,
+                    traffic_offset_bytes = ?,
+                    traffic_alert_level = ?
+                WHERE id = ?
+                """,
+                (q_gb, m, r_day, period_key, rx_total, tx_total, offset_bytes, alert_level, node_id),
+            )
+        return self.get_node(node_id)
 
     def find_newly_offline_nodes(self, cutoff_ts: int) -> List[Dict[str, Any]]:
         with self.tx() as conn:
@@ -522,6 +744,26 @@ class Database:
 
     @staticmethod
     def _serialize_node(row: sqlite3.Row) -> Dict[str, Any]:
+        keys = set(row.keys())
+        metrics = _safe_json_loads(row["metrics_json"], {})
+        quota_gb = float(row["traffic_quota_gb"]) if "traffic_quota_gb" in keys and row["traffic_quota_gb"] is not None else 0.0
+        mode = str(row["traffic_mode"] or "both") if "traffic_mode" in keys else "both"
+        reset_day = int(row["traffic_reset_day"] or 1) if "traffic_reset_day" in keys else 1
+        period_key = str(row["traffic_period_key"] or "") if "traffic_period_key" in keys else ""
+        rx_bytes = int(row["traffic_rx_bytes"] or 0) if "traffic_rx_bytes" in keys else 0
+        tx_bytes = int(row["traffic_tx_bytes"] or 0) if "traffic_tx_bytes" in keys else 0
+        offset_bytes = int(row["traffic_offset_bytes"] or 0) if "traffic_offset_bytes" in keys else 0
+        last_raw_rx = int(row["traffic_last_raw_rx"]) if "traffic_last_raw_rx" in keys and row["traffic_last_raw_rx"] is not None else -1
+        last_iface = str(row["traffic_last_iface"] or "") if "traffic_last_iface" in keys else ""
+
+        used_bytes = calc_traffic_used_bytes(rx_bytes, tx_bytes, offset_bytes, mode)
+        quota_bytes = int(quota_gb * BYTES_PER_GB) if quota_gb > 0 else 0
+        used_pct = round((used_bytes / quota_bytes) * 100.0, 1) if quota_bytes > 0 else 0.0
+        rx_bps = int(metrics.get("net_rx_bps") or 0) if isinstance(metrics, dict) else 0
+        tx_bps = int(metrics.get("net_tx_bps") or 0) if isinstance(metrics, dict) else 0
+        iface = str(metrics.get("net_iface") or last_iface or "") if isinstance(metrics, dict) else last_iface
+        has_data = (last_raw_rx >= 0) or (used_bytes > 0) or (rx_bps > 0) or (tx_bps > 0)
+
         return {
             "id": row["id"],
             "name": row["name"],
@@ -529,12 +771,28 @@ class Database:
             "enabled": bool(row["enabled"]),
             "os_info": row["os_info"],
             "ip": row["ip"],
-            "agent_version": row["agent_version"] if "agent_version" in row.keys() else "",
-            "sort_order": int(row["sort_order"]) if "sort_order" in row.keys() else 0,
-            "metrics": _safe_json_loads(row["metrics_json"], {}),
+            "agent_version": row["agent_version"] if "agent_version" in keys else "",
+            "sort_order": int(row["sort_order"]) if "sort_order" in keys else 0,
+            "metrics": metrics,
             "collectors": _safe_json_loads(row["collectors_json"], []),
             "listening_ports": _safe_json_loads(row["listening_ports_json"], []),
             "service_clients": _safe_json_loads(row["service_clients_json"], []),
+            "traffic": {
+                "iface": iface,
+                "rx_bps": max(0, rx_bps),
+                "tx_bps": max(0, tx_bps),
+                "rx_bytes": rx_bytes,
+                "tx_bytes": tx_bytes,
+                "offset_bytes": offset_bytes,
+                "used_bytes": used_bytes,
+                "quota_gb": quota_gb,
+                "quota_bytes": quota_bytes,
+                "used_pct": used_pct,
+                "mode": mode,
+                "reset_day": reset_day,
+                "period_key": period_key,
+                "has_data": has_data,
+            },
             "last_seen_at": int(row["last_seen_at"]),
             "created_at": int(row["created_at"]),
         }

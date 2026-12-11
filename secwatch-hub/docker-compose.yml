@@ -1,6 +1,6 @@
 services:
   secwatch-hub:
-    build: .
+    image: ghcr.io/ohbaby30/secwatch-hub:latest
     container_name: secwatch-hub
     restart: unless-stopped
     env_file:

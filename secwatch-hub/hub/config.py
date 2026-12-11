@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import os
 
 
-HUB_VERSION = "1.4.3"
+HUB_VERSION = "1.5.0"
 
 
 def _env_bool(name: str, default: bool) -> bool:

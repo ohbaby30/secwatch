@@ -237,6 +237,14 @@
   .bar-item { font-size: 10px; color: var(--text-muted); }
   .bar-track { height: 5px; background: var(--bg); border-radius: 4px; overflow: hidden; margin-top: 2px; }
   .bar-fill { height: 100%; background: var(--accent); border-radius: 4px; }
+  .node-traffic { font-size: 11px; color: var(--text-muted); margin-bottom: 8px; }
+  .node-traffic-row { display: flex; justify-content: space-between; align-items: center; gap: 6px; font-family: var(--mono); font-size: 10px; }
+  .traffic-track { height: 4px; background: var(--bg); border-radius: 4px; overflow: hidden; margin-top: 3px; }
+  .traffic-fill { height: 100%; background: var(--accent); border-radius: 4px; transition: width 0.25s; }
+  .traffic-fill.warn { background: var(--medium); }
+  .traffic-fill.crit { background: var(--critical); }
+  .traffic-cfg-box { background: var(--bg); border: 1px solid var(--accent); border-radius: 10px; padding: 12px; margin-bottom: 12px; }
+  .traffic-cfg-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 8px 0; }
   .node-tags { display: flex; flex-wrap: wrap; gap: 4px; }
   .tag {
     display: inline-flex;
@@ -415,7 +423,7 @@
   }
   .modal {
     width: 100%;
-    max-width: 840px;
+    max-width: 880px;
     max-height: 90vh;
     background: var(--bg-card);
     border: 1px solid var(--border);
@@ -705,13 +713,37 @@
         </form>
         <div id="new-token-box" class="cmd-card hidden" style="border-color:var(--accent);margin-bottom:12px">
           <div class="cmd-top">
-            <strong>一次性节点 Token（仅展示一次，请立即保存）</strong>
+            <strong>一次性节点 Token（仅展示一次 · 无需上传文件或 git，在目标机直接粘贴执行）</strong>
             <div style="display:flex;gap:6px">
               <button id="btn-copy-install" class="btn btn-sm" type="button">复制安装命令</button>
               <button id="btn-hide-install" class="btn btn-sm" type="button">收起</button>
             </div>
           </div>
           <div id="new-token-cmd" class="cmd-line"></div>
+        </div>
+        <div id="node-traffic-box" class="traffic-cfg-box hidden">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
+            <strong id="nt-title">流量配额与计费周期</strong>
+            <span id="nt-stat" class="muted mono"></span>
+          </div>
+          <form id="form-node-traffic">
+            <input id="nt-node-id" type="hidden">
+            <div class="traffic-cfg-grid">
+              <div class="field" style="margin:0"><label for="nt-quota">月流量上限 (GB, 0 不限)</label><input id="nt-quota" class="input" type="number" min="0" step="0.1" value="0"></div>
+              <div class="field" style="margin:0"><label for="nt-mode">计费方式</label><select id="nt-mode" class="select"><option value="both">双向合计 (上行+下行)</option><option value="out">仅出站 (上行)</option><option value="in">仅入站 (下行)</option><option value="max">出入站取大值</option></select></div>
+              <div class="field" style="margin:0"><label for="nt-reset-day">每月重置日 (1-28)</label><input id="nt-reset-day" class="input" type="number" min="1" max="28" value="1"></div>
+            </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:8px">
+              <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+                <input id="nt-cal-gb" class="input" type="number" min="0" step="0.01" placeholder="校准当前已用 GB (留空不改)" style="width:205px">
+                <label class="muted" style="display:flex;align-items:center;gap:4px;cursor:pointer"><input id="nt-reset-now" type="checkbox"> 重置本周期已用流量</label>
+              </div>
+              <div style="display:flex;gap:6px">
+                <button id="btn-cancel-traffic" class="btn btn-sm" type="button">取消</button>
+                <button class="btn btn-sm btn-primary" type="submit">保存配额</button>
+              </div>
+            </div>
+          </form>
         </div>
         <div id="nodes-manage-list"></div>
       </div>
@@ -871,6 +903,26 @@
     if (geo.is_private) return "内网";
     const parts = [geo.country_name || geo.country_code, geo.city, geo.org || geo.asn].filter(Boolean);
     return parts.join(" · ");
+  }
+
+  function fmtBytes(bytes) {
+    const val = Math.max(0, Number(bytes || 0));
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let idx = 0;
+    let num = val;
+    while (num >= 1024 && idx < units.length - 1) {
+      num /= 1024;
+      idx += 1;
+    }
+    return idx === 0 ? `${Math.round(num)} ${units[idx]}` : `${num.toFixed(num >= 100 ? 0 : (num >= 10 ? 1 : 2))} ${units[idx]}`;
+  }
+
+  function fmtRate(bps) {
+    return `${fmtBytes(bps)}/s`;
+  }
+
+  function trafficModeLabel(mode) {
+    return { both: "双向", out: "出站", in: "入站", max: "取大值" }[mode] || "双向";
   }
 
   async function api(url, opts = {}) {
@@ -1068,6 +1120,25 @@
         ? `<span class="badge sev-high node-status">${n.open_high_count} 高危</span>`
         : `<span class="muted node-status">${n.status === "online" ? "在线" : "失联"}</span>`;
       const tags = (n.collectors || []).map((c) => `<span class="tag">${esc(c)}</span>`).join("");
+      const tr = n.traffic || {};
+      let trafficHtml = "";
+      if (tr.has_data || (tr.quota_gb || 0) > 0) {
+        const hasQuota = (tr.quota_gb || 0) > 0;
+        const pct = Math.min(100, Number(tr.used_pct || 0));
+        const fillCls = pct >= 95 ? "crit" : (pct >= 85 ? "warn" : "");
+        const rightTxt = hasQuota
+          ? `${fmtBytes(tr.used_bytes)} / ${tr.quota_gb} GB (${tr.used_pct}%)`
+          : `周期 ${fmtBytes(tr.used_bytes)}`;
+        const tip = `网卡: ${tr.iface || "-"} | 方式: ${trafficModeLabel(tr.mode)} | 上行 ${fmtBytes(tr.tx_bytes)} / 下行 ${fmtBytes(tr.rx_bytes)}`;
+        trafficHtml = `
+          <div class="node-traffic" title="${esc(tip)}">
+            <div class="node-traffic-row">
+              <span>↑ ${fmtRate(tr.tx_bps)} · ↓ ${fmtRate(tr.rx_bps)}</span>
+              <span>${esc(rightTxt)}</span>
+            </div>
+            ${hasQuota ? `<div class="traffic-track"><div class="traffic-fill ${fillCls}" style="width:${pct}%"></div></div>` : ""}
+          </div>`;
+      }
       const sortBar = state.sortMode ? `
         <div class="node-sort-bar">
           <button class="btn btn-sm" data-move-node="${esc(n.id)}" data-delta="-1" type="button" ${idx === 0 ? "disabled" : ""}>← 前移</button>
@@ -1085,6 +1156,7 @@
             <div class="bar-item">内存 ${mem}%<div class="bar-track"><div class="bar-fill" style="width:${mem}%"></div></div></div>
             <div class="bar-item">磁盘 ${disk}%<div class="bar-track"><div class="bar-fill" style="width:${disk}%"></div></div></div>
           </div>
+          ${trafficHtml}
           <div class="node-tags">
             ${renderNodeVersionBadge(n)}
             ${tags}
@@ -1395,6 +1467,7 @@
 
   async function openManageModal() {
     hideInstallCmd();
+    $("node-traffic-box").classList.add("hidden");
     $("modal-backdrop").classList.remove("hidden");
     await Promise.all([loadNodesManage(), loadWhitelistManage(), loadNotifySettings(), loadAccountSecurity()]);
   }
@@ -1424,6 +1497,7 @@
         <div class="list-actions">
           <button class="btn btn-sm" data-m-move="${esc(n.id)}" data-delta="-1" type="button" ${idx === 0 ? "disabled" : ""} title="上移">↑</button>
           <button class="btn btn-sm" data-m-move="${esc(n.id)}" data-delta="1" type="button" ${idx === list.length - 1 ? "disabled" : ""} title="下移">↓</button>
+          <button class="btn btn-sm" data-traffic-node="${esc(n.id)}" type="button">流量</button>
           <button class="btn btn-sm" data-rotate="${esc(n.id)}" data-name="${esc(n.name)}" type="button">轮换Token</button>
           <button class="btn btn-sm" data-toggle="${esc(n.id)}" data-en="${n.enabled ? "0" : "1"}" type="button">${n.enabled ? "禁用" : "启用"}</button>
           <button class="btn btn-sm btn-danger" data-del-node="${esc(n.id)}" type="button">删除</button>
@@ -1436,6 +1510,24 @@
       b.addEventListener("click", async () => {
         const nextIds = moveNodeByDelta(list, b.getAttribute("data-m-move"), Number(b.getAttribute("data-delta")));
         if (nextIds) await saveNodeOrder(nextIds);
+      });
+    });
+
+    box.querySelectorAll("[data-traffic-node]").forEach((b) => {
+      b.addEventListener("click", () => {
+        const nid = b.getAttribute("data-traffic-node");
+        const node = list.find((item) => item.id === nid);
+        if (!node) return;
+        const tr = node.traffic || {};
+        $("nt-node-id").value = node.id;
+        $("nt-title").textContent = `流量配额设置 · #${node.seq || "-"} ${node.name}`;
+        $("nt-stat").textContent = `${tr.iface || "-"} · ↑ ${fmtBytes(tr.tx_bytes)} / ↓ ${fmtBytes(tr.rx_bytes)} · 已用 ${fmtBytes(tr.used_bytes)}`;
+        $("nt-quota").value = String(tr.quota_gb || 0);
+        $("nt-mode").value = tr.mode || "both";
+        $("nt-reset-day").value = String(tr.reset_day || 1);
+        $("nt-cal-gb").value = "";
+        $("nt-reset-now").checked = false;
+        $("node-traffic-box").classList.remove("hidden");
       });
     });
 
@@ -1467,7 +1559,7 @@
 
   function showInstallCmd(nodeId, nodeName, token) {
     const hubOrigin = window.location.origin;
-    const cmd = `sudo bash install-agent.sh --hub "${hubOrigin}" --token "${token}" --name "${nodeName}"`;
+    const cmd = `curl -fsSL -H "Authorization: Bearer ${token}" "${hubOrigin}/api/v1/agent/install" | sudo bash -s -- --hub "${hubOrigin}" --token "${token}" --name "${nodeName}"`;
     state.pendingTokenNodeId = nodeId;
     $("new-token-cmd").textContent = cmd;
     $("new-token-box").classList.remove("hidden");
@@ -1773,6 +1865,32 @@
     showToast("安装命令已复制");
   });
   $("btn-hide-install").addEventListener("click", hideInstallCmd);
+
+  $("btn-cancel-traffic").addEventListener("click", () => {
+    $("node-traffic-box").classList.add("hidden");
+  });
+  $("form-node-traffic").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const nid = $("nt-node-id").value;
+    if (!nid) return;
+    try {
+      await api(`/api/nodes/${nid}/traffic`, {
+        method: "PUT",
+        body: JSON.stringify({
+          quota_gb: Number($("nt-quota").value || 0),
+          mode: $("nt-mode").value,
+          reset_day: Number($("nt-reset-day").value || 1),
+          calibrated_used_gb: $("nt-cal-gb").value.trim() === "" ? null : Number($("nt-cal-gb").value),
+          reset_usage: $("nt-reset-now").checked,
+        }),
+      });
+      $("node-traffic-box").classList.add("hidden");
+      showToast("流量配额设置已保存");
+      await Promise.all([loadNodesManage(), loadSummary()]);
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
 
   $("form-add-wl").addEventListener("submit", async (e) => {
     e.preventDefault();

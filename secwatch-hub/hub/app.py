@@ -43,6 +43,8 @@ STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
 STATIC_INDEX_PATH = os.path.join(STATIC_DIR, "index.html")
 STATIC_AGENT_PATH = os.path.join(STATIC_DIR, "secwatch_agent.py")
 STATIC_UPDATER_PATH = os.path.join(STATIC_DIR, "secwatch-update")
+STATIC_INSTALLER_PATH = os.path.join(STATIC_DIR, "install-agent.sh")
+STATIC_SERVICE_TMPL_PATH = os.path.join(STATIC_DIR, "secwatch-agent.service.tmpl")
 SESSION_COOKIE_NAME = "secwatch_sid"
 
 
@@ -420,6 +422,20 @@ def make_handler(runtime: HubRuntime):
                     builtin_path=STATIC_UPDATER_PATH,
                 )
                 return
+            if path == "/api/v1/agent/install":
+                self._handle_agent_download(
+                    override_path=os.path.join(os.path.dirname(runtime.config.db_path), "install-agent.sh"),
+                    builtin_path=STATIC_INSTALLER_PATH,
+                    content_type="text/x-shellscript; charset=utf-8",
+                )
+                return
+            if path == "/api/v1/agent/service-tmpl":
+                self._handle_agent_download(
+                    override_path=os.path.join(os.path.dirname(runtime.config.db_path), "secwatch-agent.service.tmpl"),
+                    builtin_path=STATIC_SERVICE_TMPL_PATH,
+                    content_type="text/plain; charset=utf-8",
+                )
+                return
 
             self._send_json(404, {"error": "Not Found"})
 
@@ -502,6 +518,10 @@ def make_handler(runtime: HubRuntime):
             if parsed.path == "/api/nodes/order":
                 if self._require_user(check_csrf=True):
                     self._handle_reorder_nodes()
+                return
+            if parsed.path.startswith("/api/nodes/") and parsed.path.endswith("/traffic"):
+                if self._require_user(check_csrf=True):
+                    self._handle_put_node_traffic(parsed.path)
                 return
             self._send_json(404, {"error": "Not Found"})
 
@@ -676,7 +696,13 @@ def make_handler(runtime: HubRuntime):
                 extra_headers={"Set-Cookie": self._build_session_cookie("", 0)},
             )
 
-        def _handle_agent_download(self, *, override_path: str, builtin_path: str) -> None:
+        def _handle_agent_download(
+            self,
+            *,
+            override_path: str,
+            builtin_path: str,
+            content_type: str = "text/x-python; charset=utf-8",
+        ) -> None:
             auth_header = self.headers.get("Authorization", "")
             if not auth_header.startswith("Bearer "):
                 self._send_json(401, {"error": "缺少 Agent Bearer Token"})
@@ -695,7 +721,7 @@ def make_handler(runtime: HubRuntime):
                 raw = fh.read()
             digest = hashlib.sha256(raw).hexdigest()
             self.send_response(200)
-            self.send_header("Content-Type", "text/x-python; charset=utf-8")
+            self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(raw)))
             self.send_header("X-SecWatch-SHA256", digest)
             self.send_header("Cache-Control", "no-store")
@@ -726,7 +752,7 @@ def make_handler(runtime: HubRuntime):
             client_ip = str(body.get("host_ip") or self._client_ip())
             agent_version = str(body.get("agent_version") or "").strip()[:32]
 
-            was_offline, node_name = runtime.db.record_node_heartbeat(
+            was_offline, node_name, traffic_alert = runtime.db.record_node_heartbeat(
                 node["id"],
                 os_info=os_info,
                 ip=client_ip,
@@ -736,6 +762,31 @@ def make_handler(runtime: HubRuntime):
                 service_clients=service_clients,
                 agent_version=agent_version,
             )
+
+            if traffic_alert:
+                mode_labels = {"both": "双向合计", "out": "仅出站", "in": "仅入站", "max": "出入站取大值"}
+                used_gb = traffic_alert["used_bytes"] / (1024 ** 3)
+                traf_ev = runtime.db.insert_event(
+                    node_id=node["id"],
+                    node_name=node_name,
+                    rule_id="TRAF-701",
+                    ts=int(time.time()),
+                    severity=traffic_alert["severity"],
+                    category="network",
+                    title=f"月流量配额预警: {node_name} 已达 {traffic_alert['used_pct']:.1f}%",
+                    summary=(
+                        f"本周期（{traffic_alert['period_key']} 起，{mode_labels.get(traffic_alert['mode'], traffic_alert['mode'])}）"
+                        f"已用 {used_gb:.2f} GB / 配额 {traffic_alert['quota_gb']:.1f} GB（触发 {traffic_alert['threshold']}% 阈值）"
+                    ),
+                    src_ip="",
+                    target=traffic_alert["iface"] or node["id"],
+                    count=1,
+                    status="open",
+                    whitelisted=0,
+                    raw=traffic_alert,
+                )
+                runtime.sse.publish("event", traf_ev)
+                runtime.notifier.notify_event_async(traf_ev)
 
             # Enqueue geoip for active service visitors too
             for sc in service_clients:
@@ -953,6 +1004,46 @@ def make_handler(runtime: HubRuntime):
             )
             runtime.sse.publish("heartbeat", {"reordered": True})
             self._send_json(200, {"ok": True, "nodes": nodes})
+
+        def _handle_put_node_traffic(self, path: str) -> None:
+            parts = path.split("/")
+            node_id = parts[3] if len(parts) >= 5 else ""
+            if not node_id:
+                self._send_json(400, {"error": "无效节点 ID"})
+                return
+            body, code = self._read_json_body()
+            if body is None:
+                self._send_json(code, {"error": "无效请求体"})
+                return
+            try:
+                quota_gb = float(body.get("quota_gb", 0) or 0)
+                reset_day = int(body.get("reset_day", 1) or 1)
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": "配额或重置日格式无效"})
+                return
+            mode = str(body.get("mode") or "both").strip().lower()
+            cal_raw = body.get("calibrated_used_gb")
+            cal_gb: Optional[float] = None
+            if cal_raw is not None and str(cal_raw).strip() != "":
+                try:
+                    cal_gb = float(cal_raw)
+                except (TypeError, ValueError):
+                    self._send_json(400, {"error": "校准已用流量格式无效"})
+                    return
+            reset_usage = bool(body.get("reset_usage", False))
+            updated = runtime.db.update_node_traffic_config(
+                node_id,
+                quota_gb=quota_gb,
+                mode=mode,
+                reset_day=reset_day,
+                calibrated_used_gb=cal_gb,
+                reset_usage=reset_usage,
+            )
+            if not updated:
+                self._send_json(404, {"error": "节点不存在"})
+                return
+            runtime.sse.publish("heartbeat", {"node_id": node_id, "traffic_updated": True})
+            self._send_json(200, {"ok": True, "node": updated})
 
         def _handle_rotate_token(self, path: str) -> None:
             parts = path.split("/")

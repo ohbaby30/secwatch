@@ -1,0 +1,3 @@
+services:
+  secwatch-hub:
+    build: .

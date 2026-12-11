@@ -1,0 +1,18 @@
+[Unit]
+Description=SecWatch Security Monitoring Agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/secwatch-agent/agent.env
+ExecStart=/usr/bin/python3 /opt/secwatch-agent/secwatch_agent.py
+Restart=always
+RestartSec=5
+Nice=15
+IOSchedulingClass=idle
+__RESOURCE_LIMITS__
+__SANDBOX_DIRECTIVES__
+
+[Install]
+WantedBy=multi-user.target

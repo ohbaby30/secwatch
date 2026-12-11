@@ -34,6 +34,7 @@ RULE_CATALOG: Dict[str, RuleMeta] = {
     "FRP-601": RuleMeta("FRP-601", "frps 鉴权或 Token 失败", "high", "frp", "frps 服务端拦截到 Token 不匹配或客户端鉴权失败"),
     "FRP-602": RuleMeta("FRP-602", "FRP 登录或隧道上线", "info", "frp", "frps/frpc 客户端登录成功或新建隧道上线记录"),
     "FRP-603": RuleMeta("FRP-603", "frpc 登录或隧道异常", "high", "frp", "frpc 客户端连接服务端失败或隧道启动异常"),
+    "TRAF-701": RuleMeta("TRAF-701", "月流量配额预警", "high", "network", "节点当前计费周期已用流量达到或超过设定配额阈值（85% / 95% / 100%）"),
     "AGENT-801": RuleMeta("AGENT-801", "Agent 日志洪峰熔断", "medium", "system", "单轮日志行数超过上限触发快进保护，防止采集器拖垮宿主机"),
     "HUB-900": RuleMeta("HUB-900", "看板管理员登录", "high", "hub", "监控看板管理员登录记录（陌生新 IP 登录将触发高危告警）"),
     "HUB-901": RuleMeta("HUB-901", "看板登录爆破锁定", "high", "hub", "监控看板登录接口遭到连续爆破并已锁定来源 IP"),
@@ -210,10 +211,16 @@ def build_remediation_commands(event: Dict[str, Any]) -> List[Dict[str, str]]:
             "command": "sudo ls -la /etc/passwd /etc/shadow /etc/sudoers.d /root/.ssh/authorized_keys",
         })
     elif category in {"process", "network"}:
-        commands.append({
-            "label": "核查实时监听端口与进程",
-            "command": "sudo ss -tunap && ps auxf | head -n 40",
-        })
+        if rule_id == "TRAF-701":
+            commands.append({
+                "label": "核查网卡统计与实时活跃连接",
+                "command": "ip -s link && sudo ss -tunap | head -n 40",
+            })
+        else:
+            commands.append({
+                "label": "核查实时监听端口与进程",
+                "command": "sudo ss -tunap && ps auxf | head -n 40",
+            })
     elif category == "docker":
         commands.append({
             "label": "核查运行中容器与挂载信息",
