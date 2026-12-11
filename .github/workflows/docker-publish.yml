@@ -8,9 +8,6 @@ on:
       - "secwatch-hub/**"
       - "secwatch-agent/**"
       - ".github/workflows/docker-publish.yml"
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
 
 permissions:
