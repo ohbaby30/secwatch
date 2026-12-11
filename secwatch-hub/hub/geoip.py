@@ -4,11 +4,17 @@ import ipaddress
 import json
 import queue
 import threading
+import time
 from typing import Any, Callable, Dict, Optional
 import urllib.request
 
 from hub.config import HubConfig
 from hub.db import Database
+
+MAX_RESPONSE_BYTES = 64 * 1024
+GEOIP_PENDING_PER_NODE = 16
+GEOIP_LOOKUPS_PER_NODE_PER_MINUTE = 32
+MAX_FAILURE_BACKOFF = 60
 
 
 def is_private_or_special_ip(ip_str: str) -> bool:
@@ -31,8 +37,19 @@ def is_private_or_special_ip(ip_str: str) -> bool:
 
 def default_http_fetcher(url: str, timeout: float = 4.0) -> Dict[str, Any]:
     req = urllib.request.Request(url, headers={"User-Agent": "SecWatch-Hub/1.0"})
+    deadline = time.monotonic() + timeout
     with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+        raw = bytearray()
+        while True:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("GeoIP response deadline exceeded")
+            chunk = resp.read1(min(8192, MAX_RESPONSE_BYTES + 1 - len(raw)))
+            if not chunk:
+                break
+            raw.extend(chunk)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise ValueError("GeoIP response exceeds 64 KiB")
+        return json.loads(raw.decode("utf-8"))
 
 
 class GeoIPWorker:
@@ -47,8 +64,11 @@ class GeoIPWorker:
         self.db = db
         self.config = config
         self.fetcher = fetcher or default_http_fetcher
-        self._q: "queue.Queue[Optional[str]]" = queue.Queue(maxsize=1024)
+        self._q: "queue.Queue[Optional[tuple[str, str]]]" = queue.Queue(maxsize=1024)
         self._inflight: set[str] = set()
+        self._pending: Dict[str, int] = {}
+        self._node_usage: Dict[str, int] = {}
+        self._minute = -1
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -68,69 +88,95 @@ class GeoIPWorker:
         if self._thread is not None:
             self._thread.join(timeout=2.0)
 
-    def enqueue(self, ip_str: str) -> None:
+    def enqueue(self, ip_str: str, *, node_id: str = "hub") -> None:
         """Schedule an IP for geo resolution if not cached."""
-        if not ip_str:
+        if not ip_str or len(ip_str) > 45 or "%" in ip_str or self._stop.is_set():
             return
         try:
             normalized = str(ipaddress.ip_address(ip_str.strip()))
         except ValueError:
             return
 
-        if is_private_or_special_ip(normalized):
-            if self.db.get_geoip(normalized) is None:
-                self.db.upsert_geoip(
-                    normalized,
-                    country_code="LAN",
-                    country_name="内网 / 保留地址",
-                    is_private=True,
-                )
-            return
-
-        if not self.config.geoip_enabled or not self.config.geoip_endpoint:
+        private = is_private_or_special_ip(normalized)
+        if not private and (not self.config.geoip_enabled or not self.config.geoip_endpoint):
             return
 
         if self.db.get_geoip(normalized) is not None:
             return
 
         with self._lock:
-            if normalized in self._inflight:
+            minute = int(time.monotonic()) // 60
+            if minute != self._minute:
+                self._minute = minute
+                self._node_usage.clear()
+            count = self._node_usage.get(node_id, 0)
+            pending = self._pending.get(node_id, 0)
+            if (
+                normalized in self._inflight or count >= GEOIP_LOOKUPS_PER_NODE_PER_MINUTE
+                or pending >= GEOIP_PENDING_PER_NODE
+            ):
                 return
+            if not private:
+                try:
+                    self._q.put_nowait((normalized, node_id))
+                except queue.Full:
+                    return
             self._inflight.add(normalized)
-        try:
-            self._q.put_nowait(normalized)
-        except queue.Full:
-            with self._lock:
-                self._inflight.discard(normalized)
+            self._pending[node_id] = pending + 1
+            self._node_usage[node_id] = count + 1
+        if private:
+            try:
+                self.db.upsert_geoip(normalized, country_code="LAN", country_name="内网 / 保留地址", is_private=True)
+            finally:
+                self._finish(normalized, node_id)
 
-    def resolve_one(self, ip_str: str) -> None:
+    def _finish(self, ip_str: str, node_id: str) -> None:
+        with self._lock:
+            self._inflight.discard(ip_str)
+            if self._pending[node_id] == 1:
+                self._pending.pop(node_id)
+            else:
+                self._pending[node_id] -= 1
+
+    def resolve_one(self, ip_str: str) -> bool:
         """Synchronously resolve and cache one public IP."""
         try:
             url = self.config.geoip_endpoint.format(ip=ip_str)
             data = self.fetcher(url)
-            if isinstance(data, dict) and data.get("status", "success") == "success":
-                self.db.upsert_geoip(
-                    ip_str,
-                    country_code=str(data.get("countryCode") or "")[:8],
-                    country_name=str(data.get("country") or "")[:64],
-                    city=str(data.get("city") or "")[:64],
-                    asn=str(data.get("as") or "")[:120],
-                    org=str(data.get("org") or "")[:120],
-                    is_private=False,
-                )
+            if not isinstance(data, dict) or data.get("success") is False or data.get("status", "success") != "success":
+                return False
+            connection = data.get("connection")
+            if not isinstance(connection, dict):
+                connection = {}
+            self.db.upsert_geoip(
+                ip_str,
+                country_code=str(data.get("country_code") or data.get("countryCode") or "")[:8],
+                country_name=str(data.get("country") or "")[:64],
+                city=str(data.get("city") or "")[:64],
+                asn=str(connection.get("asn") or data.get("as") or "")[:120],
+                org=str(connection.get("org") or data.get("org") or "")[:120],
+                is_private=False,
+            )
+            return True
         except Exception:
-            pass
+            return False
 
     def _run(self) -> None:
+        backoff = 0
         while not self._stop.is_set():
             try:
-                ip_str = self._q.get(timeout=1.0)
+                item = self._q.get(timeout=1.0)
             except queue.Empty:
                 continue
-            if ip_str is None:
+            if item is None:
                 break
+            ip_str, node_id = item
             try:
-                self.resolve_one(ip_str)
+                if self._stop.is_set():
+                    break
+                success = self.resolve_one(ip_str)
             finally:
-                with self._lock:
-                    self._inflight.discard(ip_str)
+                self._finish(ip_str, node_id)
+            backoff = 0 if success else min(MAX_FAILURE_BACKOFF, max(1, backoff * 2))
+            if backoff and self._stop.wait(backoff):
+                break

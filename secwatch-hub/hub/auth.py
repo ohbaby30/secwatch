@@ -14,6 +14,10 @@ from hub.db import Database
 
 
 PBKDF2_ITERATIONS = 200_000
+DUMMY_PASSWORD_HASH = (
+    f"pbkdf2_sha256${PBKDF2_ITERATIONS}$"
+    "AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+)
 
 
 def hash_password(password: str) -> str:
@@ -73,22 +77,29 @@ def totp_code(secret: str, for_time: Optional[int] = None, step: int = 30, digit
     return str(code_int).zfill(digits)
 
 
-def verify_totp(secret: str, code: str, window: int = 1, for_time: Optional[int] = None) -> bool:
-    """Verify a 6-digit TOTP code within +/- window 30s steps."""
+def match_totp_step(
+    secret: str, code: str, window: int = 1, for_time: Optional[int] = None,
+) -> Optional[int]:
+    """Return the matching counter within +/- window 30s steps."""
     if not secret or not code:
-        return False
+        return None
     cleaned = code.strip().replace(" ", "")
-    if not cleaned.isdigit() or len(cleaned) != 6:
-        return False
+    if len(cleaned) != 6 or not cleaned.isascii() or not cleaned.isdigit():
+        return None
     ts = int(time.time()) if for_time is None else int(for_time)
     try:
-        for delta in range(-window, window + 1):
-            expected = totp_code(secret, for_time=ts + delta * 30)
+        # Use the newest match if adjacent counters happen to produce the same code.
+        for counter in range(ts // 30 + window, max(-1, ts // 30 - window - 1), -1):
+            expected = totp_code(secret, for_time=counter * 30)
             if hmac.compare_digest(cleaned, expected):
-                return True
-    except Exception:
-        return False
-    return False
+                return counter
+    except (ValueError, struct.error):
+        return None
+    return None
+
+
+def verify_totp(secret: str, code: str, window: int = 1, for_time: Optional[int] = None) -> bool:
+    return match_totp_step(secret, code, window, for_time) is not None
 
 
 def build_otpauth_uri(username: str, secret: str, issuer: str = "SecWatch") -> str:
@@ -109,18 +120,19 @@ def ensure_initial_admin(db: Database, config: HubConfig) -> Optional[str]:
     return generated
 
 
-def check_login_rate_limit(db: Database, config: HubConfig, ip: str) -> Tuple[bool, int]:
+def check_login_rate_limit(
+    db: Database, config: HubConfig, ip: str, account_id: Optional[int] = None,
+) -> Tuple[bool, int]:
     """Return (allowed, retry_after_seconds)."""
     now = int(time.time())
     window_start = now - config.login_window_seconds
-    failures = db.count_recent_login_failures(ip, window_start)
-    if failures < config.login_max_failures:
-        return True, 0
-    last_fail = db.last_login_failure_ts(ip)
-    unlock_at = last_fail + config.login_lock_seconds
-    if now < unlock_at:
-        return False, unlock_at - now
-    return True, 0
+    retry_after = 0
+    for scope in (None, account_id) if account_id is not None else (None,):
+        failures = db.count_recent_login_failures(ip, window_start, account_id=scope)
+        if failures >= config.login_max_failures:
+            last_fail = db.last_login_failure_ts(ip, account_id=scope)
+            retry_after = max(retry_after, last_fail + config.login_lock_seconds - now)
+    return retry_after == 0, retry_after
 
 
 def attempt_login(
@@ -135,8 +147,7 @@ def attempt_login(
     on_lockout: Optional[Callable[[str, int], None]] = None,
 ) -> Dict[str, Any]:
     """Authenticate user with optional TOTP 2FA. Returns structured result dict."""
-    allowed, retry_after = check_login_rate_limit(db, config, ip)
-    if not allowed:
+    def locked(retry_after: int) -> Dict[str, Any]:
         return {
             "ok": False,
             "token": None,
@@ -146,59 +157,80 @@ def attempt_login(
             "is_new_ip": False,
         }
 
+    allowed, retry_after = check_login_rate_limit(db, config, ip)
+    if not allowed:
+        return locked(retry_after)
     user = db.get_user_by_username(username)
-    if not user or not verify_password(password, user["password_hash"]):
-        db.record_login_attempt(ip, success=False, username=username, user_agent=user_agent, reason="bad_password")
+    password_ok = verify_password(password, user["password_hash"] if user else DUMMY_PASSWORD_HASH)
+    account_id = user["id"] if user and password_ok and user["totp_enabled"] else None
+
+    lockout_failures = 0
+
+    def failed(reason: str, error: str, *, totp_required: bool = False) -> Dict[str, Any]:
+        nonlocal lockout_failures
+        db.record_login_attempt(
+            ip, success=False, username=username, user_agent=user_agent,
+            reason=reason, account_id=account_id,
+        )
         failures = db.count_recent_login_failures(ip, int(time.time()) - config.login_window_seconds)
-        if failures == config.login_max_failures and on_lockout is not None:
-            on_lockout(ip, failures)
+        if failures == config.login_max_failures:
+            lockout_failures = failures
         return {
             "ok": False,
             "token": None,
-            "error": "用户名或密码错误",
+            "error": error,
             "status": 401,
-            "totp_required": False,
+            "totp_required": totp_required,
             "is_new_ip": False,
         }
 
-    if user.get("totp_enabled") and user.get("totp_secret"):
-        if not totp_input.strip():
-            return {
-                "ok": False,
-                "token": None,
-                "error": "请输入两步验证码",
-                "status": 200,
-                "totp_required": True,
-                "is_new_ip": False,
-            }
-        if not verify_totp(str(user["totp_secret"]), totp_input):
-            db.record_login_attempt(ip, success=False, username=username, user_agent=user_agent, reason="invalid_2fa")
-            failures = db.count_recent_login_failures(ip, int(time.time()) - config.login_window_seconds)
-            if failures == config.login_max_failures and on_lockout is not None:
-                on_lockout(ip, failures)
-            return {
-                "ok": False,
-                "token": None,
-                "error": "两步验证码错误",
-                "status": 401,
-                "totp_required": True,
-                "is_new_ip": False,
-            }
+    def finish_login() -> Dict[str, Any]:
+        allowed, retry_after = check_login_rate_limit(db, config, ip, account_id)
+        if not allowed:
+            return locked(retry_after)
+        if not user or not password_ok:
+            return failed("bad_password", "用户名或密码错误")
 
-    any_prior, ip_seen = db.has_prior_successful_login(ip)
-    is_new_ip = bool(any_prior and not ip_seen)
-    db.record_login_attempt(ip, success=True, username=username, user_agent=user_agent, reason="ok")
-    token = secrets.token_urlsafe(32)
-    expires_at = int(time.time()) + config.session_ttl_seconds
-    db.create_session(sha256_hex(token), int(user["id"]), ip, user_agent, expires_at)
-    return {
-        "ok": True,
-        "token": token,
-        "error": "",
-        "status": 200,
-        "totp_required": False,
-        "is_new_ip": is_new_ip,
-    }
+        matched_step = None
+        if user["totp_enabled"]:
+            matched_step = match_totp_step(user["totp_secret"], totp_input)
+            if matched_step is None:
+                return failed("invalid_2fa", "请输入有效的两步验证码", totp_required=True)
+
+        any_prior, ip_seen = db.has_prior_successful_login(ip)
+        token = secrets.token_urlsafe(32)
+        expires_at = int(time.time()) + config.session_ttl_seconds
+        if not db.create_session(
+            sha256_hex(token), user["id"], ip, user_agent, expires_at,
+            auth_version=user["auth_version"], matched_step=matched_step,
+        ):
+            if matched_step is not None:
+                return failed("invalid_2fa", "请输入有效的两步验证码", totp_required=True)
+            return {
+                "ok": False,
+                "token": None,
+                "error": "账号认证设置已变更，请重新登录",
+                "status": 401,
+                "totp_required": False,
+                "is_new_ip": False,
+            }
+        db.record_login_attempt(ip, success=True, username=username, user_agent=user_agent, reason="ok")
+
+        return {
+            "ok": True,
+            "token": token,
+            "error": "",
+            "status": 200,
+            "totp_required": False,
+            "is_new_ip": bool(any_prior and not ip_seen),
+        }
+
+    # Serialize account/IP budget checks and the outcome after the expensive password check.
+    with db.tx(immediate=True):
+        result = finish_login()
+    if lockout_failures and on_lockout is not None:
+        on_lockout(ip, lockout_failures)
+    return result
 
 
 def generate_agent_token() -> Tuple[str, str]:

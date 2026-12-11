@@ -2,6 +2,8 @@
 
 from dataclasses import dataclass
 import ipaddress
+import json
+import shlex
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -43,6 +45,43 @@ RULE_CATALOG: Dict[str, RuleMeta] = {
 
 VALID_SEVERITIES = {"critical", "high", "medium", "info"}
 VALID_STATUSES = {"open", "resolved", "ignored"}
+MAX_SAFE_INTEGER = 2**53 - 1
+MAX_EVENT_COUNT = 1_000_000
+MAX_EVENT_RAW_BYTES = 8 * 1024
+
+
+def parse_ip(value: Any) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    if not isinstance(value, str) or len(value) > 64 or "%" in value:
+        return None
+    try:
+        return ipaddress.ip_address(value.strip())
+    except ValueError:
+        return None
+
+
+def is_safe_number(value: Any) -> bool:
+    return type(value) in (int, float) and -MAX_SAFE_INTEGER <= value <= MAX_SAFE_INTEGER
+
+
+def is_valid_metric(key: str, value: Any) -> bool:
+    if key == "net_iface":
+        return isinstance(value, str)
+    if key == "net_boot_id":
+        return isinstance(value, str) and len(value) <= 36
+    if key in ("net_rx_bytes", "net_tx_bytes"):
+        return type(value) is int and 0 <= value <= MAX_SAFE_INTEGER
+    return is_safe_number(value)
+
+
+def is_valid_service_client(client: Any) -> bool:
+    if not isinstance(client, dict) or parse_ip(client.get("ip")) is None:
+        return False
+    port, connections = client.get("port"), client.get("connections")
+    return (
+        type(port) is int and 1 <= port <= 65535
+        and type(connections) is int and 1 <= connections <= MAX_SAFE_INTEGER
+        and isinstance(client.get("service", ""), str)
+    )
 
 
 def list_rules_dict() -> List[Dict[str, str]]:
@@ -69,24 +108,24 @@ def normalize_event(raw: Dict[str, Any]) -> Dict[str, Any]:
         severity = meta.default_severity if meta else "info"
 
     category = str(raw.get("category") or (meta.category if meta else "system")).strip().lower()[:32]
-    src_ip = str(raw.get("src_ip") or "").strip()[:64]
-    if src_ip:
-        try:
-            src_ip = str(ipaddress.ip_address(src_ip))
-        except ValueError:
-            src_ip = ""
+    src_ip = parse_ip(raw.get("src_ip"))
 
     count = raw.get("count", 1)
     try:
-        count = max(1, int(count))
-    except (TypeError, ValueError):
+        count = max(1, min(MAX_EVENT_COUNT, int(count)))
+    except (TypeError, ValueError, OverflowError):
         count = 1
 
     ts = raw.get("ts")
     try:
-        ts_val = int(ts) if ts is not None else None
-    except (TypeError, ValueError):
+        ts_val = max(0, int(ts)) if ts is not None else None
+    except (TypeError, ValueError, OverflowError):
         ts_val = None
+
+    detail = raw.get("raw")
+    event_raw = detail if isinstance(detail, dict) else {"detail": detail}
+    if len(json.dumps(event_raw, ensure_ascii=False).encode("utf-8")) > MAX_EVENT_RAW_BYTES:
+        event_raw = {"truncated": True}
 
     return {
         "rule_id": rule_id,
@@ -94,11 +133,11 @@ def normalize_event(raw: Dict[str, Any]) -> Dict[str, Any]:
         "category": category or "system",
         "title": str(raw.get("title") or (meta.name if meta else rule_id)).strip()[:200],
         "summary": str(raw.get("summary") or "").strip()[:1000],
-        "src_ip": src_ip,
+        "src_ip": str(src_ip) if src_ip else "",
         "target": str(raw.get("target") or "").strip()[:300],
         "count": count,
         "ts": ts_val,
-        "raw": raw.get("raw") if isinstance(raw.get("raw"), dict) else {"detail": raw.get("raw")},
+        "raw": event_raw,
     }
 
 
@@ -158,46 +197,40 @@ def apply_whitelist(
     return severity, status, whitelisted
 
 
-def _validate_public_or_valid_ip(src_ip: str) -> Optional[str]:
-    if not src_ip:
+def _validate_public_or_valid_ip(src_ip: str) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    addr = parse_ip(src_ip)
+    if addr is None or addr.is_loopback or addr.is_unspecified:
         return None
-    try:
-        addr = ipaddress.ip_address(src_ip.strip())
-    except ValueError:
-        return None
-    if addr.is_loopback or addr.is_unspecified:
-        return None
-    return str(addr)
+    return addr
 
 
 def build_remediation_commands(event: Dict[str, Any]) -> List[Dict[str, str]]:
     """Build copy-only CLI commands for manual operator verification/mitigation."""
     commands: List[Dict[str, str]] = []
-    valid_ip = _validate_public_or_valid_ip(event.get("src_ip", ""))
+    addr = _validate_public_or_valid_ip(event.get("src_ip", ""))
     category = event.get("category", "")
     rule_id = event.get("rule_id", "")
 
-    if valid_ip:
+    if addr:
+        quoted_ip = shlex.quote(str(addr))
+        iptables = "ip6tables" if addr.version == 6 else "iptables"
+        nft_family = "ip6" if addr.version == 6 else "ip"
         commands.append({
             "label": "UFW 封禁来源 IP",
-            "command": f"sudo ufw insert 1 deny from {valid_ip}",
+            "command": f"sudo ufw insert 1 deny from {quoted_ip}",
         })
         commands.append({
-            "label": "iptables 立即丢弃来源 IP",
-            "command": f"sudo iptables -I INPUT -s {valid_ip} -j DROP",
+            "label": f"{iptables} 立即丢弃来源 IP",
+            "command": f"sudo {iptables} -I INPUT -s {quoted_ip} -j DROP",
         })
-        if ":" in valid_ip:
-            nft_expr = f"ip6 saddr {valid_ip}"
-        else:
-            nft_expr = f"ip saddr {valid_ip}"
         commands.append({
             "label": "nftables 临时封禁参考",
-            "command": f"sudo nft add rule inet filter input {nft_expr} drop",
+            "command": f"sudo nft add rule inet filter input {nft_family} saddr {quoted_ip} drop",
         })
         if category in {"ssh", "firewall"}:
             commands.append({
                 "label": "Fail2ban 手动封禁 (sshd)",
-                "command": f"sudo fail2ban-client set sshd banip {valid_ip}",
+                "command": f"sudo fail2ban-client set sshd banip {quoted_ip}",
             })
 
     if category == "ssh" or rule_id in {"SSH-101", "SSH-102", "PRIV-103"}:

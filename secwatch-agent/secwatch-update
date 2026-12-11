@@ -1,14 +1,19 @@
 #!/usr/bin/env python3
 """SecWatch Agent manual updater — pulls latest script from Hub, verifies SHA-256 & syntax, and restarts."""
 
-import ast
+import argparse
+import fcntl
 import hashlib
 import os
+import shlex
 import ssl
 import subprocess
 import sys
+import tempfile
+import time
+import urllib.parse
 import urllib.request
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 
 ENV_PATH = "/etc/secwatch-agent/agent.env"
@@ -24,16 +29,40 @@ def parse_env_file(path: str) -> Dict[str, str]:
             if not line or line.startswith("#") or "=" not in line:
                 continue
             k, v = line.split("=", 1)
-            env[k.strip()] = v.strip().strip('"').strip("'")
+            value = v.strip()
+            if len(value) >= 2 and value[0] in ("'", '"') and value[-1] == value[0]:
+                value = shlex.split(value)[0]
+            env[k.strip()] = value
     return env
+
+
+class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Keep Bearer requests on the original scheme, host, and port."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        def origin(url):
+            parsed = urllib.parse.urlsplit(url)
+            default_port = {"http": 80, "https": 443}.get(parsed.scheme)
+            return parsed.scheme, parsed.hostname, parsed.port if parsed.port is not None else default_port
+
+        try:
+            same_origin = origin(req.full_url) == origin(newurl)
+        except ValueError:
+            return None
+        if not same_origin:
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def download_and_verify(
     hub_url: str,
     token: str,
     insecure_tls: bool = False,
+    *,
+    update_self: bool = False,
 ) -> Tuple[bytes, str]:
-    url = f"{hub_url.rstrip('/')}/api/v1/agent/script"
+    asset = "updater" if update_self else "script"
+    url = f"{hub_url.rstrip('/')}/api/v1/agent/{asset}"
     req = urllib.request.Request(
         url,
         headers={
@@ -43,7 +72,8 @@ def download_and_verify(
         method="GET",
     )
     ctx = ssl._create_unverified_context() if insecure_tls else None
-    with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
+    opener = urllib.request.build_opener(SameOriginRedirectHandler(), urllib.request.HTTPSHandler(context=ctx))
+    with opener.open(req, timeout=15) as resp:
         if resp.status != 200:
             raise RuntimeError(f"Hub 返回状态码 {resp.status}")
         raw = resp.read()
@@ -54,17 +84,54 @@ def download_and_verify(
         raise RuntimeError(f"SHA-256 校验失败 (expected={expected_sha}, actual={actual_sha})")
 
     # Syntax check without creating __pycache__
-    ast.parse(raw.decode("utf-8"))
+    compile(raw.decode("utf-8"), url, "exec")
     return raw, actual_sha
+
+
+def _replace_script(target_path: str, raw: bytes) -> None:
+    parent = os.path.dirname(os.path.abspath(target_path))
+    with tempfile.NamedTemporaryFile(mode="wb", dir=parent, prefix=".secwatch-update-", delete=False) as fh:
+        tmp_path = fh.name
+        try:
+            fh.write(raw)
+            fh.flush()
+            os.fchmod(fh.fileno(), 0o755)
+            os.fsync(fh.fileno())
+            os.replace(tmp_path, target_path)
+        finally:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+
+
+def _service_active() -> bool:
+    result = subprocess.run(
+        ["systemctl", "is-active", "--quiet", SERVICE_NAME],
+        timeout=5, check=False,
+    )
+    return result.returncode == 0
+
+
+def _restart_and_check() -> None:
+    subprocess.run(["systemctl", "restart", SERVICE_NAME], timeout=15, check=True)
+    consecutive_active = 0
+    for _ in range(8):
+        consecutive_active = consecutive_active + 1 if _service_active() else 0
+        if consecutive_active == 3:
+            return
+        time.sleep(1)
+    raise RuntimeError("服务重启后未保持 active")
 
 
 def apply_update(
     *,
     env_path: str = ENV_PATH,
-    target_path: str = TARGET_PATH,
+    target_path: Optional[str] = None,
     restart_service: bool = True,
+    update_self: bool = False,
 ) -> Tuple[bool, str]:
-    """Download, verify, and atomically replace agent script. Returns (updated, message)."""
+    """Atomically replace the verified Agent or updater. Return (updated, message)."""
+    if target_path is None:
+        target_path = os.path.realpath(__file__) if update_self else TARGET_PATH
     if not os.path.isfile(env_path):
         raise RuntimeError(f"找不到配置文件: {env_path}")
     env = parse_env_file(env_path)
@@ -74,49 +141,61 @@ def apply_update(
     if not hub_url or not token:
         raise RuntimeError("agent.env 缺少 SECWATCH_HUB_URL 或 SECWATCH_TOKEN")
 
-    raw, new_sha = download_and_verify(hub_url, token, insecure_tls=insecure)
-
-    if os.path.isfile(target_path):
-        with open(target_path, "rb") as fh:
-            old_sha = hashlib.sha256(fh.read()).hexdigest()
-        if old_sha == new_sha:
-            return False, f"已是最新版本 ({new_sha[:12]})，无需更新。"
-
     parent = os.path.dirname(os.path.abspath(target_path))
     os.makedirs(parent, exist_ok=True)
-    tmp_path = f"{target_path}.tmp.{os.getpid()}"
-    with open(tmp_path, "wb") as fh:
-        fh.write(raw)
-    os.chmod(tmp_path, 0o755)
-    os.replace(tmp_path, target_path)
+    lock_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        raw, new_sha = download_and_verify(hub_url, token, insecure_tls=insecure, update_self=update_self)
+        restart_service = restart_service and not update_self
+        old = None
+        if os.path.isfile(target_path):
+            with open(target_path, "rb") as fh:
+                old = fh.read()
+            if hashlib.sha256(old).hexdigest() == new_sha:
+                if restart_service and not _service_active():
+                    _restart_and_check()
+                    return False, f"已是最新版本 ({new_sha[:12]})，已重新启动服务。"
+                return False, f"已是最新版本 ({new_sha[:12]})。"
 
-    if restart_service:
-        proc = subprocess.run(
-            ["systemctl", "restart", SERVICE_NAME],
-            capture_output=True, text=True, timeout=15, check=False,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"文件已更新，但重启服务失败: {proc.stderr.strip()}")
-        active = subprocess.run(
-            ["systemctl", "is-active", SERVICE_NAME],
-            capture_output=True, text=True, timeout=5, check=False,
-        )
-        if active.stdout.strip() != "active":
-            raise RuntimeError(f"服务重启后状态异常: {active.stdout.strip()}")
+        backup_path = target_path + ".bak"
+        if old is not None:
+            _replace_script(backup_path, old)
+        _replace_script(target_path, raw)
 
-    return True, f"已更新到 {new_sha[:12]} 并成功重启 {SERVICE_NAME}"
+        if not restart_service:
+            return True, f"已更新到 {new_sha[:12]}。"
+        try:
+            _restart_and_check()
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            if old is None:
+                os.unlink(target_path)
+                raise RuntimeError(f"新版本启动失败，已撤销安装: {exc}") from exc
+            with open(backup_path, "rb") as backup:
+                _replace_script(target_path, backup.read())
+            try:
+                _restart_and_check()
+            except (RuntimeError, OSError, subprocess.SubprocessError) as rollback_error:
+                raise RuntimeError(f"已还原旧版本文件，但旧服务启动失败: {rollback_error}") from exc
+            raise RuntimeError(f"新版本启动失败，已还原并重启旧版本: {exc}") from exc
+
+        return True, f"已更新到 {new_sha[:12]} 并成功重启 {SERVICE_NAME}。"
+    finally:
+        os.close(lock_fd)
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="更新 SecWatch Agent 或更新器")
+    parser.add_argument("--update-self", action="store_true", help="仅更新 secwatch-update")
+    args = parser.parse_args()
     if os.geteuid() != 0:
         print("请使用 root 或 sudo 运行: sudo secwatch-update", file=sys.stderr)
         sys.exit(1)
     try:
-        updated, msg = apply_update()
+        _, msg = apply_update(update_self=args.update_self)
         print(f"[SecWatch] {msg}")
-        sys.exit(0 if updated or "已是最新版本" in msg else 1)
     except Exception as exc:
-        print(f"[SecWatch] 更新失败（已保留原版本）: {exc}", file=sys.stderr)
+        print(f"[SecWatch] 更新失败: {exc}", file=sys.stderr)
         sys.exit(1)
 
 

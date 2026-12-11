@@ -11,7 +11,10 @@ if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
 fi
 
 HUB_URL=""
-TOKEN=""
+TOKEN="${SECWATCH_TOKEN:-}"
+unset SECWATCH_TOKEN
+TOKEN_ARG="0"
+TOKEN_STDIN="0"
 NODE_NAME="$(hostname)"
 WEB_LOGS=""
 FRP_LOGS=""
@@ -24,12 +27,14 @@ UNINSTALL="0"
 usage() {
   cat <<EOF
 用法:
-  sudo bash install-agent.sh --hub https://sec.example.com --token <TOKEN> [--name my-vps]
+  sudo bash install-agent.sh --hub https://sec.example.com --token-stdin [--name node]
   sudo bash install-agent.sh --uninstall
 
 可选参数:
   --hub <URL>              主控端 Hub 地址 (必填)
-  --token <TOKEN>          节点独立 Bearer Token (必填)
+  --token-stdin           从标准输入读入节点密钥
+  SECWATCH_TOKEN         也可从环境变量传入节点密钥
+  --token <TOKEN>          兼容旧用法，密钥会进入进程参数
   --name <NAME>            节点名称 (默认当前 hostname)
   --web-logs <PATHS>       自定义 Caddy/Nginx 日志路径 (逗号分隔)
   --frp-logs <PATHS>       自定义 frps/frpc 日志路径 (逗号分隔)
@@ -42,19 +47,32 @@ EOF
 }
 
 while [[ $# -gt 0 ]]; do
+  if [[ "$1" =~ [[:cntrl:]] ]]; then
+    echo "安装参数不能包含控制字符。" >&2
+    exit 1
+  fi
   case "$1" in
-    --hub) HUB_URL="${2:-}"; shift 2 ;;
-    --token) TOKEN="${2:-}"; shift 2 ;;
-    --name) NODE_NAME="${2:-}"; shift 2 ;;
-    --web-logs) WEB_LOGS="${2:-}"; shift 2 ;;
-    --frp-logs) FRP_LOGS="${2:-}"; shift 2 ;;
-    --watch-services) WATCH_SERVICES="${2:-}"; shift 2 ;;
-    --watch-ports) WATCH_PORTS="${2:-}"; shift 2 ;;
-    --net-iface) NET_IFACE="${2:-}"; shift 2 ;;
+    --hub|--token|--name|--web-logs|--frp-logs|--watch-services|--watch-ports|--net-iface)
+      if [[ $# -lt 2 || "$2" =~ [[:cntrl:]] ]]; then
+        echo "安装参数缺少值或包含控制字符。" >&2
+        exit 1
+      fi
+      case "$1" in
+        --hub) HUB_URL="$2" ;;
+        --token) TOKEN="$2"; TOKEN_ARG="1" ;;
+        --name) NODE_NAME="$2" ;;
+        --web-logs) WEB_LOGS="$2" ;;
+        --frp-logs) FRP_LOGS="$2" ;;
+        --watch-services) WATCH_SERVICES="$2" ;;
+        --watch-ports) WATCH_PORTS="$2" ;;
+        --net-iface) NET_IFACE="$2" ;;
+      esac
+      shift 2 ;;
+    --token-stdin) TOKEN_STDIN="1"; shift ;;
     --insecure) INSECURE_TLS="1"; shift 1 ;;
     --uninstall) UNINSTALL="1"; shift 1 ;;
     -h|--help) usage; exit 0 ;;
-    *) echo "未知参数: $1" >&2; usage; exit 1 ;;
+    *) echo "未知安装参数。" >&2; usage; exit 1 ;;
   esac
 done
 
@@ -72,6 +90,27 @@ if [[ "$UNINSTALL" == "1" ]]; then
   exit 0
 fi
 
+if [[ "$TOKEN_STDIN" == "1" ]]; then
+  if [[ "$TOKEN_ARG" == "1" ]]; then
+    echo "请使用单一密钥输入方式。" >&2
+    exit 1
+  fi
+  if [[ -t 0 ]]; then
+    IFS= read -r -s -p "节点长期密钥: " TOKEN || exit 1
+    printf '\n' >&2
+  else
+    if IFS= read -r -d '' TOKEN; then
+      echo "密钥不能包含 NUL。" >&2
+      exit 1
+    fi
+    TOKEN="${TOKEN%$'\n'}"
+  fi
+fi
+if [[ "$TOKEN" =~ [[:cntrl:]] || "$NODE_NAME" =~ [[:cntrl:]] ]]; then
+  echo "安装参数不能包含控制字符。" >&2
+  exit 1
+fi
+
 if [[ -z "$HUB_URL" || -z "$TOKEN" ]]; then
   usage
   exit 1
@@ -83,9 +122,13 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 TMP_DL_DIR=""
+TMP_ENV=""
 cleanup_tmp() {
   if [[ -n "$TMP_DL_DIR" && -d "$TMP_DL_DIR" ]]; then
     rm -rf "$TMP_DL_DIR"
+  fi
+  if [[ -n "$TMP_ENV" && -f "$TMP_ENV" ]]; then
+    rm -f "$TMP_ENV"
   fi
 }
 trap cleanup_tmp EXIT
@@ -93,7 +136,7 @@ trap cleanup_tmp EXIT
 fetch_from_hub() {
   local endpoint="$1"
   local dest="$2"
-  local curl_flags=(-fsSL --connect-timeout 10 --max-time 30)
+  local curl_flags=(-fsS --connect-timeout 10 --max-time 30)
   if [[ "$INSECURE_TLS" == "1" ]]; then
     curl_flags+=(-k)
   fi
@@ -101,7 +144,8 @@ fetch_from_hub() {
     echo "在线拉取需要 curl，请先安装 curl (apt-get update && apt-get install -y curl)。" >&2
     exit 1
   fi
-  curl "${curl_flags[@]}" -H "Authorization: Bearer ${TOKEN}" "${HUB_URL%/}${endpoint}" -o "$dest"
+  printf 'Authorization: Bearer %s\n' "$TOKEN" |
+    curl "${curl_flags[@]}" --header @- -o "$dest" -- "${HUB_URL%/}${endpoint}" || return 1
   if [[ ! -s "$dest" ]]; then
     echo "从 Hub 拉取 ${endpoint} 失败或内容为空。" >&2
     exit 1
@@ -115,14 +159,15 @@ resolve_asset() {
     echo "${SCRIPT_DIR}/${filename}"
     return 0
   fi
-  if [[ -z "$TMP_DL_DIR" ]]; then
-    TMP_DL_DIR="$(mktemp -d /tmp/secwatch-install.XXXXXX)"
-  fi
   local dest="${TMP_DL_DIR}/${filename}"
-  fetch_from_hub "$endpoint" "$dest"
+  fetch_from_hub "$endpoint" "$dest" || return 1
   echo "$dest"
 }
 
+if [[ -z "$SCRIPT_DIR" || ! -f "$SCRIPT_DIR/secwatch_agent.py" ||
+      ! -f "$SCRIPT_DIR/secwatch-update" || ! -f "$SCRIPT_DIR/secwatch-agent.service.tmpl" ]]; then
+  TMP_DL_DIR="$(mktemp -d "${TMPDIR:-/tmp}/secwatch-install.XXXXXX")"
+fi
 AGENT_SRC="$(resolve_asset "secwatch_agent.py" "/api/v1/agent/script")"
 UPDATER_SRC="$(resolve_asset "secwatch-update" "/api/v1/agent/updater")"
 TMPL_SRC="$(resolve_asset "secwatch-agent.service.tmpl" "/api/v1/agent/service-tmpl")"
@@ -133,28 +178,39 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
     ast.parse(fh.read())
 PYEOF
 
-mkdir -p "$INSTALL_DIR" "$CONF_DIR" "$STATE_DIR"
+mkdir -p "$INSTALL_DIR"
+if [[ -L "$CONF_DIR" || -L "$STATE_DIR" ]]; then
+  echo "配置与状态目录必须是实际目录。" >&2
+  exit 1
+fi
+install -d -m 0700 -o 0 -g 0 "$CONF_DIR" "$STATE_DIR"
 install -m 0755 "$AGENT_SRC" "${INSTALL_DIR}/secwatch_agent.py"
 install -m 0755 "$UPDATER_SRC" /usr/local/bin/secwatch-update
 
-cat > "${CONF_DIR}/agent.env" <<EOF
-SECWATCH_HUB_URL=${HUB_URL}
-SECWATCH_TOKEN=${TOKEN}
-SECWATCH_NODE_NAME=${NODE_NAME}
-SECWATCH_STATE_DIR=${STATE_DIR}
-SECWATCH_HEARTBEAT_INTERVAL=15
-SECWATCH_SCAN_INTERVAL=30
-SECWATCH_MAX_LINES_PER_TICK=2000
-SECWATCH_WEB_LOGS=${WEB_LOGS}
-SECWATCH_FRP_LOGS=${FRP_LOGS}
-SECWATCH_WATCH_SERVICES=${WATCH_SERVICES}
-SECWATCH_WATCH_PORTS=${WATCH_PORTS}
-SECWATCH_NET_IFACE=${NET_IFACE}
-EOF
-if [[ "$INSECURE_TLS" == "1" ]]; then
-  echo "SECWATCH_INSECURE_TLS=1" >> "${CONF_DIR}/agent.env"
-fi
-chmod 0600 "${CONF_DIR}/agent.env"
+write_env() {
+  local value="$2"
+  value=${value//\\/\\\\}
+  value=${value//\"/\\\"}
+  printf '%s="%s"\n' "$1" "$value"
+}
+
+TMP_ENV="$(umask 077; mktemp "${CONF_DIR}/agent.env.XXXXXX")"
+{
+  write_env SECWATCH_HUB_URL "$HUB_URL"
+  write_env SECWATCH_TOKEN "$TOKEN"
+  write_env SECWATCH_NODE_NAME "$NODE_NAME"
+  write_env SECWATCH_STATE_DIR "$STATE_DIR"
+  write_env SECWATCH_HEARTBEAT_INTERVAL 15
+  write_env SECWATCH_SCAN_INTERVAL 30
+  write_env SECWATCH_MAX_LINES_PER_TICK 2000
+  write_env SECWATCH_WEB_LOGS "$WEB_LOGS"
+  write_env SECWATCH_FRP_LOGS "$FRP_LOGS"
+  write_env SECWATCH_WATCH_SERVICES "$WATCH_SERVICES"
+  write_env SECWATCH_WATCH_PORTS "$WATCH_PORTS"
+  write_env SECWATCH_NET_IFACE "$NET_IFACE"
+  write_env SECWATCH_INSECURE_TLS "$INSECURE_TLS"
+} > "$TMP_ENV"
+mv -f -- "$TMP_ENV" "${CONF_DIR}/agent.env"
 
 # Detect container virtualization (e.g., PVE LXC / OpenVZ) to keep systemd unit compatible
 IS_CONTAINER="0"
@@ -170,7 +226,7 @@ if [[ "$IS_CONTAINER" == "1" ]]; then
   echo "[提示] 检测到容器化环境 (LXC/OpenVZ)，已自动兼容降级 systemd 挂载沙箱。"
 else
   RESOURCE_LIMITS=$'CPUQuota=10%\nMemoryMax=80M'
-  SANDBOX_DIRECTIVES=$'NoNewPrivileges=true\nProtectSystem=strict\nReadWritePaths=/var/lib/secwatch-agent'
+  SANDBOX_DIRECTIVES=$'NoNewPrivileges=true\nProtectSystem=strict\nReadWritePaths=/var/lib/secwatch-agent\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\nPrivateDevices=yes'
 fi
 
 python3 - "$TMPL_SRC" "$SERVICE_FILE" "$RESOURCE_LIMITS" "$SANDBOX_DIRECTIVES" <<'PYEOF'
@@ -184,6 +240,11 @@ with open(out_path, "w", encoding="utf-8") as fh:
 PYEOF
 
 systemctl daemon-reload
-systemctl enable --now secwatch-agent.service
+if systemctl is-active --quiet secwatch-agent.service; then
+  systemctl enable secwatch-agent.service
+  systemctl restart secwatch-agent.service
+else
+  systemctl enable --now secwatch-agent.service
+fi
 systemctl status secwatch-agent.service --no-pager -l || true
 echo "SecWatch Agent 安装完成并已启动。"

@@ -1,15 +1,17 @@
-FROM python:3.11-slim
+# Official Python image, using the Debian Bookworm slim baseline.
+FROM python:3.11-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     SECWATCH_DB_PATH=/data/secwatch.db
 
-RUN useradd --system --uid 10001 --create-home secwatch \
+RUN useradd --system --uid 10001 --user-group --no-create-home secwatch \
     && mkdir -p /app /data \
-    && chown -R secwatch:secwatch /app /data
+    && chown secwatch:secwatch /data
 
 WORKDIR /app
-COPY hub/ /app/hub/
+COPY --chown=root:root hub/ /app/hub/
+RUN chmod -R a-w /app
 
 USER secwatch
 EXPOSE 8780

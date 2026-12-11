@@ -1,10 +1,11 @@
 """Configuration loader for SecWatch Hub."""
 
 from dataclasses import dataclass
+import ipaddress
 import os
 
 
-HUB_VERSION = "1.5.0"
+HUB_VERSION = "2.0.0"
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -53,10 +54,25 @@ class HubConfig:
     login_window_seconds: int = 15 * 60
     login_max_failures: int = 5
     login_lock_seconds: int = 15 * 60
+    trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
+    ingest_requests_per_minute: int = 60
+    ingest_events_per_minute: int = 2000
 
 
 def load_config() -> HubConfig:
     """Load configuration from environment variables with safe defaults."""
+    proxy_entries = os.environ.get("SECWATCH_TRUSTED_PROXIES", "").strip()
+    try:
+        if "%" in proxy_entries:
+            raise ValueError
+        trusted_proxies = tuple(
+            ipaddress.ip_network(entry.strip(), strict=False)
+            for entry in proxy_entries.split(",") if entry.strip()
+        )
+        if proxy_entries and not trusted_proxies:
+            raise ValueError
+    except ValueError:
+        raise ValueError("SECWATCH_TRUSTED_PROXIES 必须为逗号分隔的 IP 或 CIDR") from None
     return HubConfig(
         host=os.environ.get("SECWATCH_HOST", "0.0.0.0").strip() or "0.0.0.0",
         port=_env_int("SECWATCH_PORT", 8780, minimum=1),
@@ -72,11 +88,12 @@ def load_config() -> HubConfig:
         geoip_enabled=_env_bool("SECWATCH_GEOIP_ENABLED", True),
         geoip_endpoint=os.environ.get(
             "SECWATCH_GEOIP_ENDPOINT",
-            "http://ip-api.com/json/{ip}?fields=status,countryCode,country,city,as,org&lang=zh-CN",
+            "https://ipwho.is/{ip}",
         ).strip(),
         telegram_bot_token=os.environ.get("SECWATCH_TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_chat_id=os.environ.get("SECWATCH_TELEGRAM_CHAT_ID", "").strip(),
         webhook_url=os.environ.get("SECWATCH_WEBHOOK_URL", "").strip(),
         notify_cooldown_seconds=_env_int("SECWATCH_NOTIFY_COOLDOWN_SECONDS", 300, minimum=0),
         mask_node_ip=_env_bool("SECWATCH_MASK_NODE_IP", True),
+        trusted_proxies=trusted_proxies,
     )

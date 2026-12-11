@@ -561,6 +561,7 @@
           <div style="font-weight:600">实时风险与行为事件流</div>
           <div style="display:flex;gap:8px;align-items:center">
             <span id="ev-total-badge" class="muted">共 0 条</span>
+            <button id="btn-clear-selection" class="btn btn-sm hidden" type="button">清除选择</button>
             <button id="btn-batch-resolve" class="btn btn-sm" type="button">批量标记已处理</button>
             <button id="btn-refresh" class="btn btn-sm" type="button">刷新</button>
           </div>
@@ -713,7 +714,7 @@
         </form>
         <div id="new-token-box" class="cmd-card hidden" style="border-color:var(--accent);margin-bottom:12px">
           <div class="cmd-top">
-            <strong>一次性节点 Token（仅展示一次 · 无需上传文件或 git，在目标机直接粘贴执行）</strong>
+            <strong>节点长期密钥（仅展示一次，请立即保存）</strong>
             <div style="display:flex;gap:6px">
               <button id="btn-copy-install" class="btn btn-sm" type="button">复制安装命令</button>
               <button id="btn-hide-install" class="btn btn-sm" type="button">收起</button>
@@ -807,10 +808,11 @@
             <div style="font-weight:600;margin-bottom:10px">两步验证（2FA / TOTP）<span id="twofa-badge" class="badge st-ignored" style="margin-left:8px">未开启</span></div>
             <div id="twofa-off-box">
               <div class="muted" style="margin-bottom:10px">开启后登录需额外输入 6 位动态码（兼容苹果密码 App、Google Authenticator、1Password 等）。</div>
-              <button id="btn-2fa-setup" class="btn btn-primary btn-sm" type="button">生成 2FA 二维码</button>
+              <button id="btn-2fa-setup" class="btn btn-primary btn-sm" type="button">生成 2FA 密钥</button>
               <div id="twofa-setup-box" class="cmd-card hidden" style="margin-top:10px">
                 <div class="cmd-top"><strong>第 1 步：用认证器 App 扫码（或手动复制密钥）</strong><button id="btn-copy-2fa-secret" class="btn btn-sm" type="button">复制密钥</button></div>
-                <img id="twofa-qr-img" alt="2FA 二维码" style="width:176px;height:176px;border-radius:8px;border:1px solid var(--border);background:#fff;display:block;margin:8px auto 10px">
+                <img id="twofa-qr-img" alt="2FA 二维码" style="width:176px;height:176px;border-radius:8px;border:1px solid var(--border);background:#fff;display:block;margin:8px auto 10px" class="hidden">
+                <div id="twofa-qr-hint" class="muted hidden" style="text-align:center;margin:8px 0"></div>
                 <div class="muted" style="text-align:center;margin-bottom:6px">手动密钥: <span id="twofa-secret-txt" class="mono"></span></div>
                 <form id="form-2fa-enable" style="display:flex;gap:8px">
                   <input id="twofa-enable-code" class="input mono" type="text" inputmode="numeric" maxlength="6" placeholder="输入 6 位动态码" required>
@@ -847,16 +849,24 @@
     sound: false,
     notifyPerm: false,
     selectedNodeId: "",
-    pendingTokenNodeId: "",
+    pendingToken: null,
     offset: 0,
     limit: 50,
     total: 0,
     currentEvent: null,
     sse: null,
     pollTimer: null,
+    refreshTimer: null,
+    appActive: false,
+    sessionVersion: 0,
+    selectedEventIds: new Set(),
+    batchSaving: false,
     rules: [],
     nodes: [],
     sortMode: false,
+    savingNodeOrder: false,
+    nodeOrderVersion: 0,
+    managedNodes: [],
     draggingNodeId: "",
   };
 
@@ -934,19 +944,28 @@
         headers["Content-Type"] = "application/json";
       }
     }
+    const sessionVersion = state.sessionVersion;
     const resp = await fetch(url, Object.assign({}, opts, { headers, credentials: "same-origin" }));
-    if (resp.status === 401 && !url.startsWith("/api/auth/login")) {
+    if (resp.status === 401 && url !== "/api/auth/login" && sessionVersion === state.sessionVersion) {
       showLogin();
       throw new Error("未登录");
     }
     const data = await resp.json().catch(() => ({}));
     if (!resp.ok) {
-      throw new Error(data.error || `请求失败 (${resp.status})`);
+      const error = new Error(data.error || `请求失败 (${resp.status})`);
+      error.totpRequired = data.totp_required === true;
+      throw error;
     }
     return data;
   }
 
   function showLogin() {
+    state.appActive = false;
+    state.sessionVersion++;
+    clearTimeout(state.refreshTimer);
+    state.refreshTimer = null;
+    state.selectedEventIds.clear();
+    syncEventSelection();
     if (state.sse) { state.sse.close(); state.sse = null; }
     if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
     $("app-screen").classList.add("hidden");
@@ -954,11 +973,13 @@
   }
 
   async function showApp() {
+    state.appActive = true;
+    const sessionVersion = ++state.sessionVersion;
     $("login-screen").classList.add("hidden");
     $("app-screen").classList.remove("hidden");
     await loadRules();
     await refreshAll();
-    connectSSE();
+    if (sessionVersion === state.sessionVersion) connectSSE();
   }
 
   async function loadRules() {
@@ -978,9 +999,67 @@
     await Promise.all([loadSummary(), loadEvents()]);
   }
 
-  async function loadSummary() {
+  function scheduleRefresh() {
+    if (state.refreshTimer !== null) return;
+    state.refreshTimer = setTimeout(() => {
+      state.refreshTimer = null;
+      if (state.appActive) refreshAll().catch(() => {});
+    }, 250);
+  }
+
+  function createRefresher(getUrl, render, getVersion = () => 0) {
+    let inflight = null;
+    let pending = false;
+    let targetUrl;
+    let queryVersion = 0;
+
+    async function drain() {
+      let error = null;
+      try {
+        while (pending && state.appActive) {
+          pending = false;
+          const url = getUrl();
+          const query = queryVersion;
+          const version = getVersion();
+          const session = state.sessionVersion;
+          try {
+            const data = await api(url);
+            if (session === state.sessionVersion && version === getVersion() &&
+                query === queryVersion && url === getUrl()) {
+              render(data);
+            }
+            error = null;
+          } catch (err) {
+            error = err;
+          }
+        }
+        if (error) throw error;
+      } finally {
+        inflight = null;
+      }
+    }
+
+    return function refresh() {
+      if (!state.appActive) return Promise.resolve();
+      const url = getUrl();
+      if (url !== targetUrl) {
+        targetUrl = url;
+        queryVersion++;
+      }
+      pending = true;
+      if (!inflight) inflight = drain();
+      return inflight;
+    };
+  }
+
+  function summaryUrl() {
     const qs = state.selectedNodeId ? `?node_id=${encodeURIComponent(state.selectedNodeId)}` : "";
-    const data = await api(`/api/dashboard/summary${qs}`);
+    return `/api/dashboard/summary${qs}`;
+  }
+
+  const loadSummary = createRefresher(summaryUrl, renderSummary, () => state.nodeOrderVersion);
+
+  function renderSummary(data) {
     if (data.hub_version) {
       $("hub-ver-tag").textContent = `Hub v${data.hub_version}`;
       $("hub-ver-tag").classList.remove("hidden");
@@ -992,10 +1071,12 @@
     $("kpi-attacks").textContent = String(k.attacks_24h || 0);
     $("kpi-ips").textContent = String(k.unique_attack_ips_24h || 0);
 
+    if (state.savingNodeOrder) return;
     state.nodes = data.nodes || [];
-    if (state.pendingTokenNodeId) {
-      const pendingNode = state.nodes.find((n) => n.id === state.pendingTokenNodeId);
-      if (pendingNode && pendingNode.status === "online") {
+    if (state.pendingToken) {
+      const { nodeId, lastSeenAt } = state.pendingToken;
+      const pendingNode = state.nodes.find((n) => n.id === nodeId);
+      if (pendingNode && pendingNode.last_seen_at > lastSeenAt) {
         hideInstallCmd();
       }
     }
@@ -1017,23 +1098,32 @@
   }
 
   async function saveNodeOrder(nodeIds) {
+    if (state.savingNodeOrder) return;
+    state.savingNodeOrder = true;
+    state.nodeOrderVersion++;
+    $("btn-sort-nodes").disabled = true;
+    document.querySelectorAll("[data-move-node], [data-m-move]").forEach((btn) => { btn.disabled = true; });
+    const session = state.sessionVersion;
     try {
       const res = await api("/api/nodes/order", {
         method: "PUT",
         body: JSON.stringify({ node_ids: nodeIds }),
       });
-      if (Array.isArray(res.nodes)) {
-        state.nodes = res.nodes;
-        renderNodes(state.nodes);
-      } else {
-        await loadSummary();
-      }
-      if (!$("modal-backdrop").classList.contains("hidden")) {
-        await loadNodesManage();
-      }
+      if (session !== state.sessionVersion) return;
+      state.nodes = res.nodes;
+      state.managedNodes = res.nodes;
       showToast("节点顺序已保存");
     } catch (err) {
       showToast(err.message);
+    } finally {
+      state.savingNodeOrder = false;
+      state.nodeOrderVersion++;
+      $("btn-sort-nodes").disabled = false;
+      if (session === state.sessionVersion) {
+        renderNodes(state.nodes);
+        if (!$("modal-backdrop").classList.contains("hidden")) renderNodesManage(state.managedNodes);
+        scheduleRefresh();
+      }
     }
   }
 
@@ -1060,6 +1150,7 @@
     container.querySelectorAll(itemSelector).forEach((el) => {
       const nid = el.getAttribute("data-node-id");
       el.addEventListener("dragstart", (e) => {
+        if (state.savingNodeOrder) { e.preventDefault(); return; }
         state.draggingNodeId = nid;
         el.style.opacity = "0.55";
         if (e.dataTransfer) {
@@ -1068,7 +1159,7 @@
         }
       });
       el.addEventListener("dragover", (e) => {
-        if (!state.draggingNodeId || state.draggingNodeId === nid) return;
+        if (state.savingNodeOrder || !state.draggingNodeId || state.draggingNodeId === nid) return;
         e.preventDefault();
         el.classList.add("drag-over");
       });
@@ -1076,6 +1167,7 @@
       el.addEventListener("drop", async (e) => {
         e.preventDefault();
         el.classList.remove("drag-over");
+        if (state.savingNodeOrder) return;
         const fromId = state.draggingNodeId || (e.dataTransfer ? e.dataTransfer.getData("text/plain") : "");
         state.draggingNodeId = "";
         const nextIds = reorderIdList(list, fromId, nid);
@@ -1296,7 +1388,7 @@
     });
   }
 
-  async function loadEvents() {
+  function eventsUrl() {
     const params = new URLSearchParams({
       node_id: $("f-node").value,
       severity: $("f-sev").value,
@@ -1307,7 +1399,12 @@
       limit: String(state.limit),
       offset: String(state.offset),
     });
-    const data = await api(`/api/events?${params.toString()}`);
+    return `/api/events?${params.toString()}`;
+  }
+
+  const loadEvents = createRefresher(eventsUrl, renderEventPage);
+
+  function renderEventPage(data) {
     state.total = data.total || 0;
     $("ev-total-badge").textContent = `共 ${state.total} 条`;
     const curPage = Math.floor(state.offset / state.limit) + 1;
@@ -1320,9 +1417,9 @@
 
   function renderEventsTable(events) {
     const tbody = $("events-tbody");
-    $("chk-all").checked = false;
     if (!events.length) {
       tbody.innerHTML = '<tr><td colspan="10" class="muted" style="text-align:center;padding:24px">当前筛选条件下暂无事件</td></tr>';
+      syncEventSelection();
       return;
     }
     tbody.innerHTML = events.map((ev) => {
@@ -1354,6 +1451,7 @@
       `;
     }).join("");
 
+    syncEventSelection();
     tbody.querySelectorAll(".ev-row").forEach((row) => {
       row.addEventListener("click", () => openDrawer(Number(row.getAttribute("data-ev-id"))));
     });
@@ -1448,33 +1546,35 @@
           }
         }
       } catch (_) {}
-      refreshAll().catch(() => {});
+      scheduleRefresh();
     });
-    es.addEventListener("heartbeat", () => {
-      loadSummary().catch(() => {});
-    });
+    es.addEventListener("heartbeat", scheduleRefresh);
+    es.addEventListener("node_update", scheduleRefresh);
     if (!state.pollTimer) {
-      state.pollTimer = setInterval(() => refreshAll().catch(() => {}), 20000);
+      state.pollTimer = setInterval(scheduleRefresh, 20000);
     }
   }
 
   // Management Modal
   function hideInstallCmd() {
-    state.pendingTokenNodeId = "";
+    state.pendingToken = null;
     $("new-token-cmd").textContent = "";
     $("new-token-box").classList.add("hidden");
   }
 
   async function openManageModal() {
-    hideInstallCmd();
     $("node-traffic-box").classList.add("hidden");
     $("modal-backdrop").classList.remove("hidden");
     await Promise.all([loadNodesManage(), loadWhitelistManage(), loadNotifySettings(), loadAccountSecurity()]);
   }
 
-  async function loadNodesManage() {
-    const data = await api("/api/nodes");
-    const list = data.nodes || [];
+  const loadNodesManage = createRefresher(() => "/api/nodes", (data) => {
+    if (state.savingNodeOrder) return;
+    state.managedNodes = data.nodes || [];
+    renderNodesManage(state.managedNodes);
+  }, () => state.nodeOrderVersion);
+
+  function renderNodesManage(list) {
     const box = $("nodes-manage-list");
     if (!list.length) {
       box.innerHTML = '<div class="muted">暂无节点</div>';
@@ -1535,7 +1635,7 @@
       b.addEventListener("click", async () => {
         const nid = b.getAttribute("data-rotate");
         const res = await api(`/api/nodes/${nid}/rotate-token`, { method: "POST" });
-        showInstallCmd(nid, b.getAttribute("data-name"), res.token);
+        showInstallCmd(nid, b.getAttribute("data-name"), res.token, res.last_seen_at);
       });
     });
     box.querySelectorAll("[data-toggle]").forEach((b) => {
@@ -1557,10 +1657,19 @@
     });
   }
 
-  function showInstallCmd(nodeId, nodeName, token) {
+  function shellQuote(value) {
+    return "'" + String(value).replace(/'/g, "'\"'\"'") + "'";
+  }
+
+  function showInstallCmd(nodeId, nodeName, token, lastSeenAt) {
     const hubOrigin = window.location.origin;
-    const cmd = `curl -fsSL -H "Authorization: Bearer ${token}" "${hubOrigin}/api/v1/agent/install" | sudo bash -s -- --hub "${hubOrigin}" --token "${token}" --name "${nodeName}"`;
-    state.pendingTokenNodeId = nodeId;
+    const installerUrl = shellQuote(hubOrigin + "/api/v1/agent/install");
+    const cmd = [
+      `( secwatch_token=${shellQuote(token)};`,
+      `secwatch_installer=$(printf 'Authorization: Bearer %s\\n' "$secwatch_token" | curl -fsS --header @- ${installerUrl}) &&`,
+      `printf '%s\\n' "$secwatch_token" | sudo bash -c "$secwatch_installer" secwatch-install --hub ${shellQuote(hubOrigin)} --token-stdin --name ${shellQuote(nodeName)} )`,
+    ].join(" ");
+    state.pendingToken = { nodeId, lastSeenAt };
     $("new-token-cmd").textContent = cmd;
     $("new-token-box").classList.remove("hidden");
   }
@@ -1639,7 +1748,7 @@
     e.preventDefault();
     $("login-error").classList.add("hidden");
     try {
-      const res = await api("/api/auth/login", {
+      await api("/api/auth/login", {
         method: "POST",
         body: JSON.stringify({
           username: $("login-user").value.trim(),
@@ -1647,18 +1756,15 @@
           totp_code: $("login-totp").value.trim(),
         }),
       });
-      if (res.totp_required && !res.ok) {
-        $("login-totp-wrap").classList.remove("hidden");
-        $("login-totp").focus();
-        $("login-error").textContent = res.error || "请输入两步验证码";
-        $("login-error").classList.remove("hidden");
-        return;
-      }
       $("login-pass").value = "";
       $("login-totp").value = "";
       $("login-totp-wrap").classList.add("hidden");
       await showApp();
     } catch (err) {
+      if (err.totpRequired) {
+        $("login-totp-wrap").classList.remove("hidden");
+        $("login-totp").focus();
+      }
       $("login-error").textContent = err.message;
       $("login-error").classList.remove("hidden");
     }
@@ -1684,6 +1790,7 @@
   });
 
   $("btn-sort-nodes").addEventListener("click", () => {
+    if (state.savingNodeOrder) return;
     state.sortMode = !state.sortMode;
     $("btn-sort-nodes").textContent = state.sortMode ? "完成排序" : "调整排序";
     $("btn-sort-nodes").classList.toggle("btn-primary", state.sortMode);
@@ -1743,25 +1850,72 @@
   let searchTimer = null;
   $("f-q").addEventListener("input", () => {
     syncTopIpActive();
+    state.offset = 0;
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => { state.offset = 0; loadEvents(); }, 250);
+    searchTimer = setTimeout(() => loadEvents(), 250);
   });
 
   $("btn-refresh").addEventListener("click", () => refreshAll());
   $("btn-prev").addEventListener("click", () => { state.offset = Math.max(0, state.offset - state.limit); loadEvents(); });
   $("btn-next").addEventListener("click", () => { state.offset += state.limit; loadEvents(); });
 
+  function syncEventSelection() {
+    const boxes = [...document.querySelectorAll(".ev-chk")];
+    for (const box of boxes) box.checked = state.selectedEventIds.has(Number(box.value));
+    const checked = boxes.filter((box) => box.checked).length;
+    $("chk-all").checked = checked > 0 && checked === boxes.length;
+    $("chk-all").indeterminate = checked > 0 && checked < boxes.length;
+    const count = state.selectedEventIds.size;
+    $("btn-batch-resolve").textContent = count ? `批量标记已处理（${count}）` : "批量标记已处理";
+    $("btn-batch-resolve").disabled = state.batchSaving || !count;
+    $("btn-clear-selection").classList.toggle("hidden", !count);
+  }
+
+  function selectEvent(id, checked) {
+    if (checked) state.selectedEventIds.add(id);
+    else state.selectedEventIds.delete(id);
+  }
+
+  $("events-tbody").addEventListener("change", (e) => {
+    if (!e.target.classList.contains("ev-chk")) return;
+    selectEvent(Number(e.target.value), e.target.checked);
+    syncEventSelection();
+  });
+
   $("chk-all").addEventListener("change", () => {
     const checked = $("chk-all").checked;
-    document.querySelectorAll(".ev-chk").forEach((c) => { c.checked = checked; });
+    document.querySelectorAll(".ev-chk").forEach((box) => selectEvent(Number(box.value), checked));
+    syncEventSelection();
+  });
+
+  $("btn-clear-selection").addEventListener("click", () => {
+    state.selectedEventIds.clear();
+    syncEventSelection();
   });
 
   $("btn-batch-resolve").addEventListener("click", async () => {
-    const ids = Array.from(document.querySelectorAll(".ev-chk:checked")).map((c) => Number(c.value));
-    if (!ids.length) { showToast("请先勾选要处理的事件"); return; }
-    await api("/api/events/batch-status", { method: "POST", body: JSON.stringify({ ids, status: "resolved" }) });
-    showToast(`已标记 ${ids.length} 条为已处理`);
-    await refreshAll();
+    const ids = [...state.selectedEventIds];
+    if (!ids.length || state.batchSaving) return;
+    state.batchSaving = true;
+    syncEventSelection();
+    let updated = 0;
+    try {
+      for (let start = 0; start < ids.length; start += 500) {
+        const batch = ids.slice(start, start + 500);
+        const res = await api("/api/events/batch-status", {
+          method: "POST", body: JSON.stringify({ ids: batch, status: "resolved" }),
+        });
+        updated += res.updated;
+        for (const id of batch) state.selectedEventIds.delete(id);
+      }
+      showToast(`已标记 ${updated} 条为已处理`);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      state.batchSaving = false;
+      syncEventSelection();
+      scheduleRefresh();
+    }
   });
 
   $("btn-close-drawer").addEventListener("click", () => $("drawer-backdrop").classList.add("hidden"));
@@ -1787,7 +1941,6 @@
 
   $("btn-manage").addEventListener("click", openManageModal);
   $("btn-close-modal").addEventListener("click", () => {
-    hideInstallCmd();
     $("modal-backdrop").classList.add("hidden");
   });
   $("modal-backdrop").querySelectorAll(".tab-btn").forEach((btn) => {
@@ -1806,7 +1959,16 @@
     try {
       const res = await api("/api/auth/2fa/setup", { method: "POST" });
       $("twofa-secret-txt").textContent = res.secret;
-      $("twofa-qr-img").src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(res.qr_svg || "");
+      const img = $("twofa-qr-img");
+      const hint = $("twofa-qr-hint");
+      img.classList.toggle("hidden", !res.qr_svg);
+      if (res.qr_svg) {
+        img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(res.qr_svg);
+      } else {
+        img.removeAttribute("src");
+      }
+      hint.textContent = res.qr_hint || "";
+      hint.classList.toggle("hidden", !res.qr_hint);
       $("twofa-setup-box").classList.remove("hidden");
     } catch (err) {
       showToast(err.message);
@@ -1824,8 +1986,9 @@
         body: JSON.stringify({ code: $("twofa-enable-code").value.trim() }),
       });
       $("twofa-enable-code").value = "";
-      await loadAccountSecurity();
-      showToast("两步验证已开启");
+      $("modal-backdrop").classList.add("hidden");
+      showLogin();
+      showToast("两步验证已开启，请重新登录");
     } catch (err) {
       showToast(err.message);
     }
@@ -1842,8 +2005,9 @@
       });
       $("twofa-dis-pw").value = "";
       $("twofa-dis-code").value = "";
-      await loadAccountSecurity();
-      showToast("两步验证已关闭");
+      $("modal-backdrop").classList.add("hidden");
+      showLogin();
+      showToast("两步验证已关闭，请重新登录");
     } catch (err) {
       showToast(err.message);
     }
@@ -1855,7 +2019,7 @@
     if (!name) return;
     const res = await api("/api/nodes", { method: "POST", body: JSON.stringify({ name }) });
     $("new-node-name").value = "";
-    showInstallCmd(res.node.id, res.node.name, res.token);
+    showInstallCmd(res.node.id, res.node.name, res.token, res.node.last_seen_at);
     await loadNodesManage();
     await loadSummary();
   });

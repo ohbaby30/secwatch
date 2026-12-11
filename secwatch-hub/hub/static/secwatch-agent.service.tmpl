@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
+UMask=0077
 EnvironmentFile=/etc/secwatch-agent/agent.env
 ExecStart=/usr/bin/python3 /opt/secwatch-agent/secwatch_agent.py
 Restart=always

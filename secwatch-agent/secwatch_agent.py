@@ -1,27 +1,38 @@
 #!/usr/bin/env python3
 """SecWatch Agent — Lightweight Debian/Ubuntu security collector (stdlib only)."""
 
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 import glob
 import hashlib
 import ipaddress
+import io
 import json
 import os
 import re
+import selectors
 import shutil
 import socket
 import ssl
 import subprocess
 import sys
+import tempfile
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "1.5.0"
+AGENT_VERSION = "2.0.0"
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
+MAX_EVENTS_PER_REQUEST = 200
+MAX_EVENT_BATCH_BYTES = 1024 * 1024
+MAX_LOG_LINE_BYTES = 64 * 1024
+MAX_LOG_COMMAND_BYTES = 2 * 1024 * 1024
+JOURNAL_FAILURE_LIMIT = 3
+JOURNAL_RECOVERY_SECONDS = 15 * 60
+CURSOR_PRUNE_INTERVAL = 3600
 SVC_COOLDOWN_SECONDS = 6 * 3600
 VIRTUAL_IFACE_PREFIXES = (
     "lo", "docker", "br-", "veth", "virbr", "tailscale",
@@ -37,6 +48,10 @@ RE_SSH_ACCEPT = re.compile(
     r"Accepted\s+(\S+)\s+for\s+(\S+)\s+from\s+([0-9a-fA-F:.]+)(?:\s+port\s+\d+(?:\s+\S+:\s*(.+))?)?"
 )
 RE_SUDO = re.compile(r"sudo:\s+(\S+)\s*:.*(?:COMMAND=(.+)|authentication failure|NOT in sudoers)")
+RE_NODE_SECRET = re.compile(
+    r"(?<![\w-])--token(?=[\s='\"]|$)|\bAuthorization\s*:\s*Bearer\b|\bSECWATCH_TOKEN\s*=",
+    re.IGNORECASE,
+)
 RE_SU_FAIL = re.compile(r"su\[\d+\]:\s+(?:FAILED SU|pam_unix\(su:auth\): authentication failure).*?(?:user=(\S+)|for\s+(\S+))")
 RE_ACCT = re.compile(r"(?:useradd|usermod|userdel|groupadd|passwd)\[\d+\]:\s+(.+)")
 
@@ -79,8 +94,9 @@ DEFAULT_WATCH_SERVICES = (
 
 # Regex for ss -tunap
 RE_SS_LINE = re.compile(
-    r"^(tcp|udp)\s+(LISTEN|ESTAB)\s+\d+\s+\d+\s+(\S+)\s+(\S+)(?:\s+users:\(\(\"([^\"]+)\",pid=(\d+))?"
+    r"^(tcp|udp)\s+(LISTEN|ESTAB|UNCONN)\s+\d+\s+\d+\s+(\S+)\s+(\S+)(?:\s+users:\(\(\"([^\"]+)\",pid=(\d+))?"
 )
+RE_DOCKER_TIMESTAMP = re.compile(rb"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?Z ")
 
 # Regex for FRP (frps / frpc)
 RE_FRP_CLIENT_LOGIN = re.compile(
@@ -180,14 +196,40 @@ def parse_host_port(endpoint: str) -> Tuple[str, int]:
     return ep, 0
 
 
+def _sync_directory(path: str) -> None:
+    fd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _atomic_write(path: str, write: Callable) -> None:
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(path) or ".", delete=False) as fh:
+        try:
+            write(fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+            os.replace(fh.name, path)
+            _sync_directory(path)
+        finally:
+            if os.path.exists(fh.name):
+                os.unlink(fh.name)
+
+
 class StateStore:
     """Persists collector cursors, FIM baselines, and cooldowns."""
 
     def __init__(self, state_dir: str) -> None:
         self.state_dir = state_dir
-        os.makedirs(state_dir, exist_ok=True)
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
         self.path = os.path.join(state_dir, "state.json")
         self.data: Dict[str, Any] = self._load()
+        self._saved = self._serialize()
+        self.journal_failures: Dict[str, int] = {}
+        self._missing: Set[str] = set()
+        self._next_prune = 0.0
+        self._next_docker_prune = 0.0
 
     def _load(self) -> Dict[str, Any]:
         if not os.path.exists(self.path):
@@ -201,11 +243,76 @@ class StateStore:
             pass
         return {"files": {}, "fim": {}, "ports": [], "svc_seen": {}, "docker": {}}
 
+    def _serialize(self) -> bytes:
+        return json.dumps(self.data, ensure_ascii=False, sort_keys=True).encode("utf-8")
+
     def save(self) -> None:
-        tmp = f"{self.path}.tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(self.data, fh, ensure_ascii=False)
-        os.replace(tmp, self.path)
+        current = self._serialize()
+        if current != self._saved:
+            _atomic_write(self.path, lambda fh: fh.write(current))
+            self._saved = current
+
+    def rollback(self) -> None:
+        self.data = json.loads(self._saved)
+
+    def prune(self, units: List[str]) -> None:
+        now = time.monotonic()
+        if now < self._next_prune:
+            return
+        self._next_prune = now + CURSOR_PRUNE_INTERVAL
+        files = self.data.get("files", {})
+        journal_keys = set(self.data) | set(self.journal_failures) | set(self.data.get("journal_positions", {}))
+        active_keys = {f"journal_frp_{unit}_cursor" for unit in units}
+        missing_files = {path for path in files if not os.path.exists(path)}
+        missing_units = {key for key in journal_keys - active_keys if key.startswith("journal_frp_")}
+        for path in missing_files & self._missing:
+            del files[path]
+        for key in missing_units & self._missing:
+            self.data.pop(key, None)
+            self.data.get("journal_positions", {}).pop(key, None)
+            self.journal_failures.pop(key, None)
+        self._missing = missing_files | missing_units
+
+    def prune_docker(self, container_ids: Iterable[str]) -> None:
+        now = time.monotonic()
+        if now < self._next_docker_prune:
+            return
+        self._next_docker_prune = now + CURSOR_PRUNE_INTERVAL
+        present = set(container_ids)
+        for key in ("frp_docker_since", "frp_docker_cursors"):
+            cursors = self.data.get(key, {})
+            for cid in cursors.keys() - present:
+                del cursors[cid]
+
+
+def _file_fingerprint(fh, offset: int) -> str:
+    start = max(0, offset - 64)
+    fh.seek(start)
+    return hashlib.sha256(fh.read(offset - start)).hexdigest()
+
+
+def _complete_log_end(fh, size: int, floor: int = 0) -> int:
+    start = max(floor, size - MAX_LOG_LINE_BYTES)
+    fh.seek(start)
+    newline = fh.read(size - start).rfind(b"\n")
+    return floor if newline < 0 else start + newline + 1
+
+
+def _read_log_batch(fh, size: int, offset: int, max_lines: int) -> Tuple[List[str], int, bool]:
+    lines: List[str] = []
+    start = offset
+    fh.seek(offset)
+    while offset < size and len(lines) < max_lines and offset - start < MAX_LOG_COMMAND_BYTES:
+        raw = fh.readline(min(size - offset, MAX_LOG_LINE_BYTES + 1))
+        if not raw.endswith(b"\n"):
+            if len(raw) > MAX_LOG_LINE_BYTES:
+                end = _complete_log_end(fh, size, offset)
+                return lines, end, end > offset
+            return lines, offset, False
+        offset += len(raw)
+        lines.append(raw.rstrip(b"\r\n").decode("utf-8", errors="replace"))
+    end = _complete_log_end(fh, size, offset) if offset < size else offset
+    return lines, end, end > offset
 
 
 def read_incremental_lines(
@@ -213,51 +320,54 @@ def read_incremental_lines(
     state: StateStore,
     max_lines: int,
 ) -> Tuple[List[str], bool]:
-    """Tail a file by (inode, offset). Returns (lines, truncated_fuse)."""
-    if not os.path.exists(path):
-        return [], False
-    try:
-        st = os.stat(path)
-    except OSError:
-        return [], False
-
+    """Tail complete lines from the open file and detect rotation or truncation."""
     files_state = state.data.setdefault("files", {})
     prev = files_state.get(path)
-    inode = int(st.st_ino)
-    size = int(st.st_size)
-
-    if prev is None:
-        # First time seeing this log: start at EOF so we don't replay gigabytes of history
-        files_state[path] = {"inode": inode, "offset": size}
-        return [], False
-
-    offset = int(prev.get("offset", 0))
-    if prev.get("inode") != inode or size < offset:
-        offset = 0
-
-    lines: List[str] = []
-    truncated = False
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            fh.seek(offset)
-            for _ in range(max_lines):
-                line = fh.readline()
-                if not line:
-                    break
-                lines.append(line.rstrip("\r\n"))
-            new_offset = fh.tell()
-            if len(lines) >= max_lines and new_offset < size:
-                # Fuse triggered: fast-forward to EOF to protect host CPU
-                truncated = True
-                new_offset = size
+        with open(path, "rb") as fh:
+            st = os.fstat(fh.fileno())
+            lines: List[str] = []
+            truncated = False
+            if prev is None:
+                offset = _complete_log_end(fh, st.st_size)
+            else:
+                offset = int(prev.get("offset", 0))
+                same_file = prev.get("inode") == st.st_ino and prev.get("device", st.st_dev) == st.st_dev
+                if not same_file:
+                    # logrotate commonly leaves the previous uncompressed file at .1.
+                    try:
+                        with open(path + ".1", "rb") as rotated:
+                            old = os.fstat(rotated.fileno())
+                            if (prev.get("inode") == old.st_ino and
+                                    prev.get("device", old.st_dev) == old.st_dev and offset <= old.st_size):
+                                lines, _, truncated = _read_log_batch(rotated, old.st_size, offset, max_lines)
+                    except OSError:
+                        pass
+                if (not same_file or offset > st.st_size or
+                        (prev.get("fingerprint") and prev["fingerprint"] != _file_fingerprint(fh, offset))):
+                    offset = 0
+                if len(lines) < max_lines:
+                    fresh, offset, hit_fuse = _read_log_batch(fh, st.st_size, offset, max_lines - len(lines))
+                    lines.extend(fresh)
+                    truncated = truncated or hit_fuse
+            files_state[path] = {
+                "device": st.st_dev, "inode": st.st_ino, "offset": offset,
+                "fingerprint": _file_fingerprint(fh, offset),
+            }
     except OSError:
         return [], False
-
-    files_state[path] = {"inode": inode, "offset": new_offset}
     return lines, truncated
 
 
 # --- Collectors ---
+
+
+def redact_node_secret(text: str) -> str:
+    match = RE_NODE_SECRET.search(text)
+    if match is None:
+        return text
+    # Sudo logs flattened arguments without reliable boundaries around quoted values.
+    return text[:match.end()] + " [已脱敏]"
 
 
 def parse_ssh_auth_lines(lines: Iterable[str], now: Optional[int] = None) -> List[Dict[str, Any]]:
@@ -297,7 +407,7 @@ def parse_ssh_auth_lines(lines: Iterable[str], now: Optional[int] = None) -> Lis
         m_sudo = RE_SUDO.search(line)
         if m_sudo:
             actor = m_sudo.group(1)
-            cmd = (m_sudo.group(2) or "").strip()
+            cmd = redact_node_secret((m_sudo.group(2) or "").strip())
             events.append({
                 "rule_id": "PRIV-103",
                 "ts": ts,
@@ -308,7 +418,7 @@ def parse_ssh_auth_lines(lines: Iterable[str], now: Optional[int] = None) -> Lis
                 "src_ip": "",
                 "target": actor,
                 "count": 1,
-                "raw": {"actor": actor, "command": cmd, "line": line[:400]},
+                "raw": {"actor": actor, "command": cmd, "line": redact_node_secret(line)[:400]},
             })
             continue
 
@@ -325,7 +435,7 @@ def parse_ssh_auth_lines(lines: Iterable[str], now: Optional[int] = None) -> Lis
                 "src_ip": "",
                 "target": target_u,
                 "count": 1,
-                "raw": {"line": line[:400]},
+                "raw": {"line": redact_node_secret(line)[:400]},
             })
             continue
 
@@ -362,96 +472,178 @@ def parse_ssh_auth_lines(lines: Iterable[str], now: Optional[int] = None) -> Lis
     return events
 
 
-def _get_latest_journal_cursor() -> Optional[str]:
-    """Fetch the latest global journald __CURSOR without filters so initialization never stalls."""
+def _stream_log_lines(
+    cmd: List[str], accept: Callable[[bytes], bool], *, timeout: float = 5,
+    max_bytes: int = MAX_LOG_COMMAND_BYTES, merge_stderr: bool = False,
+) -> str:
+    """Read complete records within one wall-clock and byte budget."""
+    deadline = time.monotonic() + timeout
+    stderr = subprocess.STDOUT if merge_stderr else subprocess.PIPE
     try:
-        proc = subprocess.run(
-            ["journalctl", "-n", "1", "-o", "json", "--no-pager"],
-            capture_output=True, text=True, timeout=3, check=False,
-        )
-        if proc.returncode != 0:
-            return None
-        for tl in reversed(proc.stdout.splitlines()):
-            if tl.strip().startswith("{"):
-                cur = json.loads(tl).get("__CURSOR")
-                if cur:
-                    return str(cur)
-    except Exception:
-        pass
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=stderr) as proc:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    if proc.stderr is not None:
+                        selector.register(proc.stderr, selectors.EVENT_READ)
+                    pending = b""
+                    remaining = max_bytes
+                    while selector.get_map():
+                        wait = deadline - time.monotonic()
+                        if wait <= 0:
+                            return "timeout"
+                        for key, _ in selector.select(wait):
+                            chunk = os.read(key.fd, min(16 * 1024, remaining))
+                            if not chunk:
+                                selector.unregister(key.fileobj)
+                                continue
+                            remaining -= len(chunk)
+                            if key.fileobj is proc.stdout:
+                                *records, pending = (pending + chunk).split(b"\n")
+                                for record in records:
+                                    if not accept(record):
+                                        return "limit"
+                            if remaining <= 0:
+                                return "limit"
+                result = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                if result != 0:
+                    return "error"
+                if pending and not accept(pending):
+                    return "limit"
+                return "ok"
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+    except subprocess.TimeoutExpired:
+        return "timeout"
+    except OSError:
+        return "error"
+
+
+def _journal_record(raw: bytes) -> Optional[Dict[str, Any]]:
+    try:
+        item = json.loads(raw)
+    except (ValueError, UnicodeError):
+        return None
+    if isinstance(item, dict) and isinstance(item.get("__CURSOR"), str) and item["__CURSOR"]:
+        return item
     return None
+
+
+def _read_journal(
+    state: StateStore, key: str, filters: List[str], max_lines: int,
+) -> Tuple[Optional[List[Dict[str, Any]]], bool]:
+    cursor = state.data.get(key)
+    positions = state.data.get("journal_positions", {})
+    position = positions.get(key, {})
+    failures = state.journal_failures.get(key, 0)
+    recovering = failures >= JOURNAL_FAILURE_LIMIT
+    since = position.get("since")
+    cmd = [
+        "journalctl", "-o", "json", "--no-pager",
+        "--output-fields=MESSAGE,SYSLOG_IDENTIFIER,_COMM,_UID,_SYSTEMD_UNIT,_EXE,_PID",
+    ]
+    initialize = not cursor and since is None and not recovering
+    if initialize:
+        cmd.extend(["-n", "1"])
+    else:
+        cmd.extend(filters)
+        if recovering or since is not None:
+            floor = (int(time.time()) - JOURNAL_RECOVERY_SECONDS) * 1_000_000
+            since = max(floor, since or position.get("realtime", floor))
+            cmd.extend(["--since", f"@{since // 1_000_000}.{since % 1_000_000:06d}"])
+        else:
+            cmd.extend(["--cursor", cursor])
+
+    records: List[Dict[str, Any]] = []
+    at_start = True
+
+    def accept(raw: bytes) -> bool:
+        nonlocal at_start
+        item = _journal_record(raw)
+        if item is None:
+            return True
+        same_start = item["__CURSOR"] == cursor and (at_start or since is not None)
+        at_start = False
+        if same_start:
+            return True
+        if len(records) >= max_lines:
+            return False
+        records.append(item)
+        return True
+
+    result = _stream_log_lines(cmd, accept, timeout=3 if initialize else 5)
+    if result == "error" or (result != "ok" and not records):
+        state.journal_failures[key] = failures + 1
+        return None, False
+    state.journal_failures.pop(key, None)
+    if initialize and not records:
+        return None, False
+    if records:
+        last = records[-1]
+        state.data[key] = last["__CURSOR"]
+        try:
+            realtime = int(last.get("__REALTIME_TIMESTAMP", 0))
+        except (TypeError, ValueError):
+            realtime = 0
+        new_position = {"realtime": realtime} if realtime > 0 else {}
+        if new_position or key in positions:
+            state.data.setdefault("journal_positions", {})[key] = new_position
+    elif recovering:
+        # A successful empty recovery is a valid position for subsequent rounds.
+        state.data.setdefault("journal_positions", {})[key] = {"since": since}
+
+    return ([] if initialize else records), recovering
+
+
+SSH_JOURNAL_UNITS = {"ssh.service", "sshd.service", "ssh@.service", "sshd@.service", "sshd-session.service"}
+
+
+def _trusted_auth_line(item: Dict[str, Any]) -> Optional[str]:
+    ident = item.get("SYSLOG_IDENTIFIER") or item.get("_COMM")
+    msg = item.get("MESSAGE")
+    if not isinstance(ident, str) or not isinstance(msg, str) or not msg:
+        return None
+    unit = item.get("_SYSTEMD_UNIT")
+    ssh_unit = isinstance(unit, str) and (
+        unit in SSH_JOURNAL_UNITS or
+        (unit.startswith(("ssh@", "sshd@", "sshd-session@")) and unit.endswith(".service"))
+    )
+    # sudo's syslog record can carry the invoking user's real UID.
+    trusted_sudo = ident == "sudo" and item.get("_EXE") in ("/usr/bin/sudo", "/bin/sudo")
+    if item.get("_UID") != "0" and not (ident in {"ssh", "sshd", "sshd-session"} and ssh_unit) and not trusted_sudo:
+        return None
+    pid = item.get("_PID")
+    # The existing text parser expects a PID for su/account-management records.
+    if ident in {"su", "useradd", "usermod", "userdel", "passwd", "groupadd"}:
+        ident = f"{ident}[{pid if isinstance(pid, str) and pid.isdigit() else '0'}]"
+    return f"{ident}: {msg}"
+
+
+def _journal_recovery_event(target: str) -> Dict[str, Any]:
+    return {
+        "rule_id": "AGENT-801", "ts": int(time.time()), "severity": "medium",
+        "category": "system", "title": "journald 游标恢复",
+        "summary": "连续读取失败后从最近 15 分钟内的可信时间续读，较早记录可能缺失",
+        "src_ip": "", "target": target, "count": 1, "raw": {},
+    }
 
 
 def collect_ssh_auth(state: StateStore, max_lines: int) -> List[Dict[str, Any]]:
     """Read SSH/sudo events via journalctl cursor or fallback to /var/log/auth.log."""
     events: List[Dict[str, Any]] = []
     if shutil.which("journalctl"):
-        cursor = state.data.get("journal_auth_cursor")
-        if not cursor:
-            init_cursor = _get_latest_journal_cursor()
-            if init_cursor:
-                state.data["journal_auth_cursor"] = init_cursor
-                return events
-        else:
-            # Pure -t list (OR logic in journalctl; never mix -u and -t which becomes AND)
-            cmd = [
-                "journalctl",
-                "-t", "sshd",
-                "-t", "sshd-session",
-                "-t", "ssh",
-                "-t", "sudo",
-                "-t", "su",
-                "-t", "useradd",
-                "-t", "usermod",
-                "-t", "userdel",
-                "-t", "passwd",
-                "-t", "groupadd",
-                "-o", "json", "--no-pager",
-                "--after-cursor", cursor,
-            ]
-            try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
-                if proc.returncode == 0:
-                    lines: List[str] = []
-                    last_cursor = cursor
-                    raw_lines = proc.stdout.splitlines()
-                    truncated = len(raw_lines) > max_lines
-                    for raw in raw_lines[:max_lines]:
-                        if raw.startswith("-- cursor: "):
-                            last_cursor = raw.split("-- cursor: ", 1)[1].strip()
-                            continue
-                        if not raw.strip().startswith("{"):
-                            continue
-                        try:
-                            obj = json.loads(raw)
-                            last_cursor = obj.get("__CURSOR") or last_cursor
-                            ident = obj.get("SYSLOG_IDENTIFIER") or obj.get("_COMM") or ""
-                            msg = obj.get("MESSAGE") or ""
-                            if msg:
-                                lines.append(f"{ident}: {msg}" if ident else str(msg))
-                        except json.JSONDecodeError:
-                            continue
-                    if truncated and raw_lines:
-                        latest = _get_latest_journal_cursor()
-                        if latest:
-                            last_cursor = latest
-                        events.append({
-                            "rule_id": "AGENT-801",
-                            "ts": int(time.time()),
-                            "severity": "medium",
-                            "category": "system",
-                            "title": "journald 鉴权日志洪峰熔断",
-                            "summary": f"单轮日志超过 {max_lines} 行，已快进游标保护宿主性能",
-                            "src_ip": "",
-                            "target": "journald",
-                            "count": 1,
-                            "raw": {"limit": max_lines},
-                        })
-                    if last_cursor:
-                        state.data["journal_auth_cursor"] = last_cursor
-                    events.extend(parse_ssh_auth_lines(lines))
-                    return events
-            except Exception:
-                pass
+        filters = [
+            "-t", "sshd", "-t", "sshd-session", "-t", "ssh", "-t", "sudo", "-t", "su",
+            "-t", "useradd", "-t", "usermod", "-t", "userdel", "-t", "passwd", "-t", "groupadd",
+        ]
+        records, recovered = _read_journal(state, "journal_auth_cursor", filters, max_lines)
+        if records is not None:
+            if recovered:
+                events.append(_journal_recovery_event("journald"))
+            lines = filter(None, map(_trusted_auth_line, records))
+            events.extend(parse_ssh_auth_lines(lines))
+            return events
 
     # Fallback to /var/log/auth.log
     lines, truncated = read_incremental_lines("/var/log/auth.log", state, max_lines)
@@ -614,56 +806,39 @@ def parse_ss_output(
     ss_stdout: str,
     watch_services: Tuple[str, ...],
     watch_ports: Tuple[int, ...],
-) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Parse `ss -tunap` stdout into (listening_ports, outbound_conns, service_clients)."""
+) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
+    """Parse `ss -tunap` output into listening ports and watched service clients."""
     listening: List[Dict[str, Any]] = []
-    outbound: List[Dict[str, Any]] = []
     client_counter: Dict[Tuple[str, int, str], int] = Counter()
-    watched_listen_ports: Set[int] = set(watch_ports)
-    parsed_rows: List[Tuple[str, str, str, int, str, int, str, str]] = []
+    watched_listen_ports: Set[Tuple[str, int]] = set()
+    established: List[Tuple[str, int, str, str]] = []
 
-    for line in ss_stdout.splitlines():
-        m = RE_SS_LINE.match(line.strip())
-        if not m:
+    for line in io.StringIO(ss_stdout):
+        match = RE_SS_LINE.match(line.lstrip())
+        if not match:
             continue
-        proto, st, local_ep, peer_ep, proc_name, pid = m.groups()
-        l_host, l_port = parse_host_port(local_ep)
-        p_host, p_port = parse_host_port(peer_ep)
-        proc_lower = (proc_name or "").lower()
-        parsed_rows.append((proto, st, l_host, l_port, p_host, p_port, proc_name or "", proc_lower))
-
-        if st == "LISTEN":
+        proto, status, local_ep, peer_ep, proc_name, pid = match.groups()
+        host, port = parse_host_port(local_ep)
+        if status == "LISTEN" or (proto == "udp" and status == "UNCONN"):
             listening.append({
-                "proto": proto,
-                "host": l_host,
-                "port": l_port,
-                "process": proc_name or "",
-                "pid": int(pid) if pid else 0,
+                "proto": proto, "host": host, "port": port,
+                "process": proc_name or "", "pid": int(pid) if pid else 0,
             })
-            if proc_lower in watch_services and l_port > 0:
-                watched_listen_ports.add(l_port)
+            if (proc_name or "").lower() in watch_services and port > 0:
+                watched_listen_ports.add((proto, port))
+        elif status == "ESTAB" and 1 <= port <= 65535:
+            peer, _ = parse_host_port(peer_ep)
+            established.append((proto, port, peer, proc_name or f"port-{port}"))
 
-    for proto, st, _l_host, l_port, p_host, p_port, proc_name, _proc_lower in parsed_rows:
-        if st != "ESTAB":
-            continue
-        is_inbound_watched = l_port in watched_listen_ports
-        if is_inbound_watched and p_host and not is_private_ip(p_host):
-            svc_label = proc_name or f"port-{l_port}"
-            client_counter[(svc_label, l_port, p_host)] += 1
-        elif p_host and not is_private_ip(p_host):
-            outbound.append({
-                "proto": proto,
-                "local_port": l_port,
-                "remote_ip": p_host,
-                "remote_port": p_port,
-                "process": proc_name,
-            })
+    for proto, port, peer, service in established:
+        if ((proto, port) in watched_listen_ports or port in watch_ports) and peer and "%" not in peer and not is_private_ip(peer):
+            client_counter[(service, port, peer)] += 1
 
     service_clients = [
         {"service": svc, "port": port, "ip": ip, "connections": cnt}
         for (svc, port, ip), cnt in sorted(client_counter.items(), key=lambda kv: -kv[1])
     ]
-    return listening, outbound, service_clients
+    return listening, service_clients
 
 
 SYSTEM_BIN_PREFIXES = ("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/lib/", "/lib/")
@@ -690,7 +865,7 @@ def scan_proc_anomalies(
             if os.path.islink(exe_link):
                 exe_path = os.readlink(exe_link)
             with open(os.path.join(pid_dir, "cmdline"), "rb") as fh:
-                cmdline = fh.read().replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+                cmdline = fh.read(4096).replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
         except OSError:
             continue
 
@@ -747,13 +922,18 @@ def collect_network_and_services(
     if ss_stdout is None:
         if not shutil.which("ss"):
             return [], [], []
-        try:
-            proc = subprocess.run(["ss", "-tunap"], capture_output=True, text=True, timeout=5, check=False)
-            ss_stdout = proc.stdout if proc.returncode == 0 else ""
-        except Exception:
-            return [], [], []
+        output = bytearray()
 
-    listening, _outbound, service_clients = parse_ss_output(
+        def accept(raw: bytes) -> bool:
+            output.extend(raw)
+            output.append(10)
+            return True
+
+        if _stream_log_lines(["ss", "-tunap"], accept) != "ok":
+            return [], [], []
+        ss_stdout = output.decode("utf-8", errors="replace")
+
+    listening, service_clients = parse_ss_output(
         ss_stdout, config.watch_services, config.watch_ports
     )
     events: List[Dict[str, Any]] = []
@@ -993,19 +1173,19 @@ def collect_web(state: StateStore, config: AgentConfig) -> Tuple[List[Dict[str, 
     return events, True
 
 
-def collect_docker(state: StateStore) -> Tuple[List[Dict[str, Any]], bool, List[Tuple[str, str]], List[str]]:
+def collect_docker(state: StateStore) -> Tuple[List[Dict[str, Any]], bool, List[Tuple[str, str]], Optional[List[str]]]:
     """Collect Docker container lifecycle & privilege events, FRP containers, and active DOCK-501 targets."""
     if not shutil.which("docker"):
-        return [], False, [], []
+        return [], False, [], None
     try:
         ps = subprocess.run(
             ["docker", "ps", "-a", "--format", "{{.ID}}|{{.Names}}|{{.State}}|{{.Status}}|{{.Image}}"],
             capture_output=True, text=True, timeout=5, check=False,
         )
         if ps.returncode != 0:
-            return [], False, [], []
+            return [], False, [], None
     except Exception:
-        return [], False, [], []
+        return [], False, [], None
 
     ts = int(time.time())
     prev_snap: Dict[str, str] = state.data.setdefault("docker", {})
@@ -1015,9 +1195,11 @@ def collect_docker(state: StateStore) -> Tuple[List[Dict[str, Any]], bool, List[
     frp_containers: List[Tuple[str, str]] = []
 
     running_ids: List[str] = []
+    complete = True
     for line in ps.stdout.splitlines():
         parts = line.split("|", 4)
         if len(parts) < 4:
+            complete = False
             continue
         cid, name, cstate, cstatus = parts[0], parts[1], parts[2], parts[3]
         image = parts[4] if len(parts) > 4 else ""
@@ -1059,43 +1241,57 @@ def collect_docker(state: StateStore) -> Tuple[List[Dict[str, Any]], bool, List[
                     "raw": {"id": cid, "name": name, "status": cstatus},
                 })
 
-    # Inspect running containers for privileged mode or host root mount
-    active_dock501_targets: List[str] = []
-    if running_ids:
+    # A partial inventory cannot confirm that previously open findings have recovered.
+    state.data["docker"] = cur_snap
+    inspected = []
+    if not complete:
+        return events, True, frp_containers, None
+    state.prune_docker(cur_snap)
+    for start in range(0, len(running_ids), 40):
+        batch = running_ids[start:start + 40]
         try:
-            insp = subprocess.run(
-                ["docker", "inspect", *running_ids[:40]],
+            result = subprocess.run(
+                ["docker", "inspect", "--type", "container", *batch],
                 capture_output=True, text=True, timeout=5, check=False,
             )
-            if insp.returncode == 0:
-                items = json.loads(insp.stdout)
-                for obj in items:
-                    cid = str(obj.get("Id", ""))[:12]
-                    name = str(obj.get("Name", "")).lstrip("/")
-                    priv = bool((obj.get("HostConfig") or {}).get("Privileged"))
-                    mounts = obj.get("Mounts") or []
-                    root_mount = any(m.get("Source") == "/" for m in mounts if isinstance(m, dict))
-                    if priv or root_mount:
-                        active_dock501_targets.append(name)
-                    if (priv or root_mount) and (not is_initial or prev_snap.get(f"risk:{cid}") != "1"):
-                        cur_snap[f"risk:{cid}"] = "1"
-                        events.append({
-                            "rule_id": "DOCK-501",
-                            "ts": ts,
-                            "severity": "critical",
-                            "category": "docker",
-                            "title": f"高危特权或根挂载容器: {name}",
-                            "summary": f"Privileged={priv}, HostRootMount={root_mount}",
-                            "src_ip": "",
-                            "target": name,
-                            "count": 1,
-                            "raw": {"id": cid, "name": name, "privileged": priv, "root_mount": root_mount},
-                        })
-        except Exception:
-            pass
+            if result.returncode != 0:
+                return events, True, frp_containers, None
+            items = json.loads(result.stdout)
+            if not isinstance(items, list) or len(items) != len(batch):
+                return events, True, frp_containers, None
+            if {item["Id"][:12] for item in items} != set(batch):
+                return events, True, frp_containers, None
+            for item in items:
+                name = item["Name"].lstrip("/")
+                privileged = bool(item["HostConfig"]["Privileged"])
+                root_mount = any(mount.get("Source") == "/" for mount in (item["Mounts"] or []))
+                if not name:
+                    return events, True, frp_containers, None
+                inspected.append((item["Id"][:12], name, privileged, root_mount))
+        except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, AttributeError):
+            return events, True, frp_containers, None
 
-    state.data["docker"] = cur_snap
-    return events, True, frp_containers, sorted(set(active_dock501_targets))
+    active_targets = set()
+    for cid, name, privileged, root_mount in inspected:
+        if not (privileged or root_mount):
+            continue
+        active_targets.add(name)
+        if not is_initial or prev_snap.get(f"risk:{cid}") != "1":
+            cur_snap[f"risk:{cid}"] = "1"
+            events.append({
+                "rule_id": "DOCK-501",
+                "ts": ts,
+                "severity": "critical",
+                "category": "docker",
+                "title": f"高危特权或根挂载容器: {name}",
+                "summary": f"Privileged={privileged}, HostRootMount={root_mount}",
+                "src_ip": "",
+                "target": name,
+                "count": 1,
+                "raw": {"id": cid, "name": name, "privileged": privileged, "root_mount": root_mount},
+            })
+    return events, True, frp_containers, sorted(active_targets)
+
 
 
 def parse_frp_lines(
@@ -1227,6 +1423,24 @@ def discover_frp_systemd_units() -> List[str]:
         for p in glob.glob(pat):
             if os.path.isfile(p):
                 units.add(os.path.basename(p))
+    if units and shutil.which("systemctl"):
+        properties: Dict[str, str] = {}
+        disabled: Set[str] = set()
+
+        def accept(raw: bytes) -> bool:
+            line = raw.decode("utf-8", errors="replace")
+            if "=" in line:
+                key, value = line.split("=", 1)
+                properties[key] = value
+            if not line or len(properties) == 3:
+                if properties.get("ActiveState") == "inactive" and properties.get("UnitFileState") == "disabled":
+                    disabled.add(properties.get("Id", ""))
+                properties.clear()
+            return True
+
+        cmd = ["systemctl", "show", "--property=Id,ActiveState,UnitFileState", "--", *sorted(units)]
+        if _stream_log_lines(cmd, accept, timeout=2) == "ok":
+            units.difference_update(disabled)
     return sorted(units)
 
 
@@ -1239,6 +1453,47 @@ def discover_frp_logs(custom_paths: Tuple[str, ...]) -> List[str]:
     return sorted(candidates)
 
 
+def _read_docker_logs(cid: str, position: Any, max_lines: int) -> Tuple[List[str], Optional[Dict[str, Any]]]:
+    cmd = ["docker", "logs", "--timestamps"]
+    last_ts, last_count = "", 0
+    if isinstance(position, dict):
+        last_ts, last_count = position["timestamp"], position["count"]
+        cmd.extend(["--since", last_ts])
+    elif isinstance(position, int):
+        # v1.x persisted a coarse query time. Read from it once and upgrade the cursor.
+        cmd.extend(["--since", str(position)])
+    else:
+        cmd.extend(["--tail", "100"])
+    cmd.append(cid)
+    lines: List[str] = []
+    seen_at_boundary = 0
+    timestamp, count = last_ts, last_count
+
+    def accept(raw: bytes) -> bool:
+        nonlocal timestamp, count, seen_at_boundary
+        match = RE_DOCKER_TIMESTAMP.match(raw)
+        if not match:
+            return True
+        stamp = (match[1] + b"." + (match[2] or b"").ljust(9, b"0") + b"Z").decode("ascii")
+        if stamp < timestamp:
+            return True
+        if stamp == last_ts:
+            seen_at_boundary += 1
+            if seen_at_boundary <= last_count:
+                return True
+        if len(lines) >= max_lines:
+            return False
+        count = count + 1 if stamp == timestamp else 1
+        timestamp = stamp
+        lines.append(raw[match.end():].decode("utf-8", errors="replace").rstrip("\r"))
+        return True
+
+    result = _stream_log_lines(cmd, accept, merge_stderr=True)
+    if result == "error" or not lines:
+        return [], None
+    return lines, {"timestamp": timestamp, "count": count}
+
+
 def collect_frp(
     state: StateStore,
     config: AgentConfig,
@@ -1248,45 +1503,19 @@ def collect_frp(
     events: List[Dict[str, Any]] = []
     roles_found: Set[str] = set()
 
-    # 1. Systemd journald (only spawns journalctl if unit file actually exists)
+    # 1. Systemd journald
     units = discover_frp_systemd_units()
+    state.prune(units)
     if units and shutil.which("journalctl"):
         for unit in units:
             role = "frps" if "frps" in unit.lower() else ("frpc" if "frpc" in unit.lower() else "frp")
             roles_found.add(role)
-            cur_key = f"journal_frp_{unit}_cursor"
-            cursor = state.data.get(cur_key)
-            if not cursor:
-                init_cursor = _get_latest_journal_cursor()
-                if init_cursor:
-                    state.data[cur_key] = init_cursor
-                continue
-            cmd = ["journalctl", "-u", unit, "-o", "json", "--no-pager", "--after-cursor", cursor]
-            try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
-                if proc.returncode == 0:
-                    lines: List[str] = []
-                    last_cursor = cursor
-                    raw_lines = proc.stdout.splitlines()
-                    for raw in raw_lines[:config.max_lines_per_tick]:
-                        if raw.startswith("-- cursor: "):
-                            last_cursor = raw.split("-- cursor: ", 1)[1].strip()
-                            continue
-                        if not raw.strip().startswith("{"):
-                            continue
-                        try:
-                            obj = json.loads(raw)
-                            last_cursor = obj.get("__CURSOR") or last_cursor
-                            msg = obj.get("MESSAGE") or ""
-                            if msg:
-                                lines.append(str(msg))
-                        except json.JSONDecodeError:
-                            continue
-                    if last_cursor:
-                        state.data[cur_key] = last_cursor
-                    events.extend(parse_frp_lines(lines, role=role))
-            except Exception:
-                pass
+            records, recovered = _read_journal(state, f"journal_frp_{unit}_cursor", ["-u", unit], config.max_lines_per_tick)
+            if records is not None:
+                messages = (item.get("MESSAGE") for item in records)
+                events.extend(parse_frp_lines((msg for msg in messages if isinstance(msg, str)), role=role))
+            if recovered:
+                events.append(_journal_recovery_event(unit))
 
     # 2. Log files
     for path in discover_frp_logs(config.frp_logs):
@@ -1298,25 +1527,14 @@ def collect_frp(
 
     # 3. Docker containers running frps / frpc
     if docker_frp_containers:
-        now = int(time.time())
-        docker_since: Dict[str, int] = state.data.setdefault("frp_docker_since", {})
+        cursors = state.data.setdefault("frp_docker_cursors", {})
+        legacy = state.data.get("frp_docker_since", {})
         for cid, role in docker_frp_containers:
             roles_found.add(role)
-            last_ts = docker_since.get(cid)
-            if last_ts is None:
-                docker_since[cid] = now
-                continue
-            try:
-                proc = subprocess.run(
-                    ["docker", "logs", "--since", str(last_ts), cid],
-                    capture_output=True, text=True, timeout=5, check=False,
-                )
-                if proc.returncode == 0:
-                    combined_lines = (proc.stdout + "\n" + proc.stderr).splitlines()[:config.max_lines_per_tick]
-                    events.extend(parse_frp_lines(combined_lines, role=role, now=now))
-                    docker_since[cid] = now
-            except Exception:
-                pass
+            lines, position = _read_docker_logs(cid, cursors.get(cid, legacy.get(cid)), config.max_lines_per_tick)
+            if position is not None:
+                events.extend(parse_frp_lines(lines, role=role))
+                cursors[cid] = position
 
     return events, sorted(roles_found)
 
@@ -1417,111 +1635,200 @@ def detect_primary_interface(
 ) -> str:
     """Detect primary public/default-route network interface excluding container/virtual NICs."""
     devs = read_proc_net_dev(dev_path)
-    if not devs:
-        return ""
     pref = preferred.strip()
-    if pref and pref in devs:
-        return pref
+    if pref:
+        return pref if pref in devs else ""
 
-    if os.path.exists(route_path):
-        default_candidates: List[str] = []
-        try:
-            with open(route_path, "r", encoding="utf-8", errors="replace") as fh:
-                lines = fh.readlines()
-            for line in lines[1:]:
+    default_candidates: List[Tuple[int, str]] = []
+    try:
+        with open(route_path, "r", encoding="utf-8", errors="replace") as fh:
+            next(fh, None)
+            for line in fh:
                 cols = line.split()
-                if len(cols) < 4:
+                if len(cols) < 8 or cols[1] != "00000000" or cols[7] != "00000000":
                     continue
-                iface, dest, _, flags_hex = cols[0], cols[1], cols[2], cols[3]
-                if dest != "00000000":
+                iface = cols[0]
+                if iface not in devs or is_virtual_iface(iface):
                     continue
                 try:
-                    if (int(flags_hex, 16) & 0x1) == 0:
-                        continue
+                    flags, metric = int(cols[3], 16), int(cols[6])
                 except ValueError:
                     continue
-                if iface in devs and iface not in default_candidates:
-                    default_candidates.append(iface)
-        except OSError:
-            default_candidates = []
-        for iface in default_candidates:
-            if not is_virtual_iface(iface):
-                return iface
-        if default_candidates:
-            return default_candidates[0]
+                if flags & 1 and metric >= 0:
+                    default_candidates.append((metric, iface))
+    except OSError:
+        pass
+    if default_candidates:
+        return min(default_candidates)[1]
 
-    # Fallback for IPv6-only hosts without IPv4 default route
-    non_virtual = [(iface, rx + tx) for iface, (rx, tx) in devs.items() if not is_virtual_iface(iface)]
-    if non_virtual:
-        non_virtual.sort(key=lambda item: (-item[1], item[0]))
-        return non_virtual[0][0]
-    non_lo = [(iface, rx + tx) for iface, (rx, tx) in devs.items() if iface != "lo"]
-    if non_lo:
-        non_lo.sort(key=lambda item: (-item[1], item[0]))
-        return non_lo[0][0]
-    return ""
+    # Fall back to a physical interface when there is no usable IPv4 default route.
+    candidates = [(-(rx + tx), iface) for iface, (rx, tx) in devs.items() if not is_virtual_iface(iface)]
+    return min(candidates)[1] if candidates else ""
+
+
+def read_boot_id(path: str = "/proc/sys/kernel/random/boot_id") -> str:
+    try:
+        with open(path, "r", encoding="ascii") as fh:
+            return fh.read(64).strip()[:36]
+    except (OSError, UnicodeError):
+        return ""
 
 
 class OfflineQueue:
-    """5MB-capped JSONL queue for buffering events when Hub is unreachable."""
+    """Bounded JSONL queue with a durable read offset tied to the file inode."""
 
     def __init__(self, state_dir: str, max_bytes: int = MAX_QUEUE_BYTES) -> None:
         self.path = os.path.join(state_dir, "queue.jsonl")
+        self.head_path = os.path.join(state_dir, "queue.head")
         self.max_bytes = max_bytes
+        self._head = None
+        try:
+            with open(self.head_path, "r", encoding="ascii") as fh:
+                dev, inode, offset = (int(field) for field in fh.read(128).split())
+                self._head = (dev, inode, offset)
+        except (OSError, ValueError):
+            pass
+
+    def _offset(self, st: os.stat_result) -> int:
+        if self._head is not None:
+            dev, inode, offset = self._head
+            if (dev, inode) == (st.st_dev, st.st_ino) and 0 <= offset <= st.st_size:
+                return offset
+        return 0
 
     def append_events(self, events: List[Dict[str, Any]]) -> None:
-        if not events:
-            return
-        with open(self.path, "a", encoding="utf-8") as fh:
-            for ev in events:
-                fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
-        self._enforce_cap()
-
-    def _enforce_cap(self) -> None:
-        if not os.path.exists(self.path):
-            return
-        size = os.path.getsize(self.path)
-        if size <= self.max_bytes:
-            return
-        with open(self.path, "r", encoding="utf-8", errors="replace") as fh:
-            lines = fh.readlines()
-        # Drop oldest lines until under cap
-        kept: List[str] = []
-        running = 0
-        for line in reversed(lines):
-            b = len(line.encode("utf-8"))
-            if running + b > self.max_bytes:
-                break
-            kept.append(line)
-            running += b
-        kept.reverse()
-        tmp = f"{self.path}.tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            fh.writelines(kept)
-        os.replace(tmp, self.path)
-
-    def drain(self, limit: int = 200) -> List[Dict[str, Any]]:
-        if not os.path.exists(self.path):
-            return []
-        with open(self.path, "r", encoding="utf-8", errors="replace") as fh:
-            lines = fh.readlines()
-        if not lines:
-            return []
-        batch: List[Dict[str, Any]] = []
-        for raw in lines[:limit]:
-            try:
-                batch.append(json.loads(raw))
-            except json.JSONDecodeError:
+        lines = deque()
+        total = 0
+        for event in events:
+            line = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+            if len(line) > min(self.max_bytes, MAX_EVENT_BATCH_BYTES):
+                print("[SecWatch Agent] event exceeds queue record limit", file=sys.stderr, flush=True)
                 continue
-        remaining = lines[limit:]
-        if remaining:
-            tmp = f"{self.path}.tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                fh.writelines(remaining)
-            os.replace(tmp, self.path)
-        else:
-            os.remove(self.path)
-        return batch
+            while total + len(line) > self.max_bytes:
+                total -= len(lines.popleft())
+            lines.append(line)
+            total += len(line)
+        if not lines:
+            return
+
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "r+b") as fh:
+            st = os.fstat(fh.fileno())
+            end = st.st_size
+            while end:
+                # A crash while appending can leave a partial final record.
+                fh.seek(end - 1)
+                if fh.read(1) == b"\n":
+                    break
+                start = max(0, end - 16 * 1024)
+                fh.seek(start)
+                newline = fh.read(end - start).rfind(b"\n")
+                end = start if newline < 0 else start + newline + 1
+
+            if end + total <= self.max_bytes:
+                fh.seek(end)
+                fh.writelines(lines)
+                fh.truncate()
+                fh.flush()
+                os.fsync(fh.fileno())
+                if st.st_size == 0:
+                    _sync_directory(self.path)
+                return
+
+            start = min(self._offset(st), end)
+            if self._head is not None and self._head[:2] != (st.st_dev, st.st_ino):
+                # Bind the head to this inode before another replacement can reuse an older inode.
+                self.confirm((st.st_dev, st.st_ino, 0))
+            fh.seek(start)
+            while end - fh.tell() + total > self.max_bytes:
+                if not self._skip_record(fh):
+                    raise OSError("queue shortened during compaction")
+
+            def compact(out):
+                remaining = end - fh.tell()
+                while remaining > 0:
+                    chunk = fh.read(min(16 * 1024, remaining))
+                    if not chunk:
+                        raise OSError("queue shortened during compaction")
+                    out.write(chunk)
+                    remaining -= len(chunk)
+                out.writelines(lines)
+
+            # After rename an old read offset no longer matches the queue inode.
+            _atomic_write(self.path, compact)
+
+    @staticmethod
+    def _skip_record(fh) -> bool:
+        while True:
+            chunk = fh.readline(16 * 1024)
+            if not chunk:
+                return False
+            if chunk.endswith(b"\n"):
+                return True
+
+    def peek(self, limit: int = MAX_EVENTS_PER_REQUEST) -> Tuple[List[Dict[str, Any]], Optional[Tuple[int, int, int]]]:
+        batch: List[Dict[str, Any]] = []
+        remaining = MAX_EVENT_BATCH_BYTES
+        try:
+            fh = open(self.path, "rb")
+        except FileNotFoundError:
+            return batch, None
+        with fh:
+            st = os.fstat(fh.fileno())
+            head = self._offset(st)
+            fh.seek(head)
+            while len(batch) < limit:
+                offset = fh.tell()
+                raw = fh.readline(MAX_EVENT_BATCH_BYTES + 1)
+                if not raw:
+                    break
+                if not raw.endswith(b"\n"):
+                    if not self._skip_record(fh):
+                        fh.seek(offset)
+                        break
+                    continue
+                if len(raw) > remaining:
+                    if batch:
+                        fh.seek(offset)
+                        break
+                    continue
+                try:
+                    item = json.loads(raw)
+                except (ValueError, UnicodeError):
+                    continue
+                if isinstance(item, dict):
+                    batch.append(item)
+                    remaining -= len(raw)
+            end = fh.tell()
+        return batch, (st.st_dev, st.st_ino, end) if end > head else None
+
+    def confirm(self, head: Optional[Tuple[int, int, int]]) -> None:
+        if head is None:
+            return
+        st = os.stat(self.path)
+        if head[:2] != (st.st_dev, st.st_ino) or not self._offset(st) <= head[2] <= st.st_size:
+            raise RuntimeError("queue changed after peek")
+        data = (" ".join(map(str, head)) + "\n").encode("ascii")
+        _atomic_write(self.head_path, lambda fh: fh.write(data))
+        self._head = head
+
+
+class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Keep Bearer requests on the original scheme, host, and port."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        def origin(url):
+            parsed = urllib.parse.urlsplit(url)
+            default_port = {"http": 80, "https": 443}.get(parsed.scheme)
+            return parsed.scheme, parsed.hostname, parsed.port if parsed.port is not None else default_port
+
+        try:
+            same_origin = origin(req.full_url) == origin(newurl)
+        except ValueError:
+            return None
+        if not same_origin:
+            return None
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def post_ingest(
@@ -1543,7 +1850,8 @@ def post_ingest(
 
     req = urllib.request.Request(url, data=data, headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=8, context=ctx) as resp:
+        opener = urllib.request.build_opener(SameOriginRedirectHandler(), urllib.request.HTTPSHandler(context=ctx))
+        with opener.open(req, timeout=8) as resp:
             return 200 <= resp.status < 300
     except Exception:
         return False
@@ -1563,16 +1871,18 @@ class SecWatchAgent:
         self._scan_tags: List[str] = []
         self._active_findings: Optional[Dict[str, List[str]]] = None
         self._active_collectors: List[str] = ["ssh", "fim", "proc"]
+        self._boot_id = read_boot_id()
         self._last_net_sample: Optional[Tuple[float, str, int, int]] = None
 
     def _collect_net_metrics(self, now_mono: float) -> Dict[str, Any]:
+        metrics = {"net_boot_id": self._boot_id}
         iface = detect_primary_interface(self.config.net_iface)
         if not iface:
-            return {}
+            return metrics
         devs = read_proc_net_dev()
         pair = devs.get(iface)
         if not pair:
-            return {}
+            return metrics
         curr_rx, curr_tx = pair
         rx_bps = 0
         tx_bps = 0
@@ -1587,14 +1897,14 @@ class SecWatchAgent:
         self._last_net_sample = (now_mono, iface, curr_rx, curr_tx)
         return {
             "net_iface": iface,
+            **metrics,
             "net_rx_bytes": curr_rx,
             "net_tx_bytes": curr_tx,
             "net_rx_bps": rx_bps,
             "net_tx_bps": tx_bps,
         }
 
-    def run_tick(self, now_mono: Optional[float] = None) -> None:
-        now = now_mono if now_mono is not None else time.monotonic()
+    def _collect_events(self, now: float) -> List[Dict[str, Any]]:
         events: List[Dict[str, Any]] = []
         collectors: List[str] = ["ssh", "fim", "proc"]
 
@@ -1637,8 +1947,9 @@ class SecWatchAgent:
             self._active_findings = {
                 "PROC-301": sorted({e["target"] for e in proc_events if e["rule_id"] == "PROC-301" and e.get("target")}),
                 "PROC-302": sorted({e["target"] for e in proc_events if e["rule_id"] == "PROC-302" and e.get("target")}),
-                "DOCK-501": active_dock501,
             }
+            if active_dock501 is not None:
+                self._active_findings["DOCK-501"] = active_dock501
 
         frp_events, frp_roles = collect_frp(self.state, self.config, self._docker_frp_containers)
         events.extend(frp_events)
@@ -1648,11 +1959,21 @@ class SecWatchAgent:
                 collectors.append(tag)
 
         self._active_collectors = collectors
-        self.state.save()
+        return events
 
-        # Drain buffered queue first if any
-        queued = self.queue.drain(limit=200)
-        combined = queued + events
+    def run_tick(self, now_mono: Optional[float] = None) -> None:
+        now = now_mono if now_mono is not None else time.monotonic()
+        last_scan = self._last_scan
+        try:
+            self.queue.append_events(self._collect_events(now))
+            self.state.save()
+        except Exception:
+            self.state.rollback()
+            self._last_scan = last_scan
+            raise
+
+        if not self.config.hub_url or not self.config.token:
+            return
 
         os_info, metrics = collect_host_metrics()
         metrics.update(self._collect_net_metrics(now))
@@ -1662,19 +1983,23 @@ class SecWatchAgent:
             "os_info": os_info,
             "metrics": metrics,
             "collectors": self._active_collectors,
-            "listening_ports": self._listening_ports,
-            "service_clients": self._service_clients,
-            "events": combined,
+            "listening_ports": self._listening_ports[:100],
+            "service_clients": self._service_clients[:200],
         }
         if self._active_findings is not None:
             payload["active_findings"] = self._active_findings
-
-        if not self.config.hub_url or not self.config.token:
-            self.queue.append_events(combined)
-            return
-
-        if not post_ingest(self.config, payload):
-            self.queue.append_events(combined)
+        sent = False
+        while True:
+            batch, head = self.queue.peek()
+            if not batch and sent and head is None:
+                break
+            payload["events"] = batch
+            if not post_ingest(self.config, payload):
+                break
+            self.queue.confirm(head)
+            if not batch:
+                break
+            sent = True
 
     def run_forever(self) -> None:
         while True:

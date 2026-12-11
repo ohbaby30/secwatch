@@ -4,60 +4,120 @@ on:
   push:
     branches:
       - main
+    tags:
+      - "v*"
     paths:
       - "secwatch-hub/**"
       - "secwatch-agent/**"
       - ".github/workflows/docker-publish.yml"
   workflow_dispatch:
+    inputs:
+      release:
+        description: Publish the version tag and latest
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   packages: write
+
+concurrency:
+  group: ${{ (github.ref_type == 'tag' || inputs.release == true) && 'secwatch-hub-release' || 'secwatch-hub-edge' }}
+  queue: max
 
 jobs:
   build-and-push:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Extract Hub version and lowercase owner
+      - name: Resolve image tags
         id: meta
+        env:
+          DISPATCH_RELEASE: ${{ inputs.release }}
         run: |
-          HUB_VER=$(python3 -c 'import re; print(re.search(r"^HUB_VERSION\s*=\s*[\x27\"]([^\x27\"]+)", open("secwatch-hub/hub/config.py").read(), re.M).group(1))')
-          OWNER_LOWER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
-          SHORT_SHA=$(echo "${{ github.sha }}" | cut -c1-7)
-          echo "hub_version=${HUB_VER}" >> "$GITHUB_OUTPUT"
-          echo "image=ghcr.io/${OWNER_LOWER}/secwatch-hub" >> "$GITHUB_OUTPUT"
-          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          HUB_VER=$(python3 -c 'import pathlib, re; print(re.search(r"^HUB_VERSION = \"([0-9]+\.[0-9]+\.[0-9]+)\"$", pathlib.Path("secwatch-hub/hub/config.py").read_text(), re.M)[1])')
+          OWNER_LOWER=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          IMAGE="ghcr.io/$OWNER_LOWER/secwatch-hub"
+          RELEASE=false
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ]]; then
+            if [[ "$GITHUB_REF_NAME" != "v$HUB_VER" ]]; then
+              echo "Git tag must be v$HUB_VER to match HUB_VERSION." >&2
+              exit 1
+            fi
+            RELEASE=true
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$DISPATCH_RELEASE" == true ]]; then
+            RELEASE=true
+          fi
+
+          {
+            echo "release=$RELEASE"
+            echo "hub_version=$HUB_VER"
+            echo "image=$IMAGE"
+            echo "release_image=$IMAGE:v$HUB_VER"
+            echo 'tags<<SECWATCH_TAGS'
+            if [[ "$RELEASE" == true ]]; then
+              echo "$IMAGE:v$HUB_VER"
+            else
+              echo "$IMAGE:sha-${GITHUB_SHA:0:7}"
+              if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+                echo "$IMAGE:edge"
+              fi
+            fi
+            echo 'SECWATCH_TAGS'
+          } >> "$GITHUB_OUTPUT"
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
 
       - name: Log in to GitHub Container Registry
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Protect the existing release tag
+        if: steps.meta.outputs.release == 'true'
+        id: release_check
+        env:
+          RELEASE_IMAGE: ${{ steps.meta.outputs.release_image }}
+        run: |
+          if MANIFEST=$(docker buildx imagetools inspect --raw "$RELEASE_IMAGE" 2>&1); then
+            if ! python3 -c 'import json, os, sys; sys.exit(json.load(sys.stdin).get("annotations", {}).get("org.opencontainers.image.revision") != os.environ["GITHUB_SHA"])' <<< "$MANIFEST"; then
+              echo "Refusing to overwrite existing $RELEASE_IMAGE." >&2
+              exit 1
+            fi
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$MANIFEST" != *"$RELEASE_IMAGE: not found"* ]]; then
+            printf '%s\n' "$MANIFEST" >&2
+            exit 1
+          fi
+
       - name: Build and push multi-arch image
-        uses: docker/build-push-action@v6
+        if: steps.release_check.outputs.exists != 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: ./secwatch-hub
           file: ./secwatch-hub/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            ${{ steps.meta.outputs.image }}:latest
-            ${{ steps.meta.outputs.image }}:v${{ steps.meta.outputs.hub_version }}
-            ${{ steps.meta.outputs.image }}:sha-${{ steps.meta.outputs.short_sha }}
+          tags: ${{ steps.meta.outputs.tags }}
+          annotations: index:org.opencontainers.image.revision=${{ github.sha }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.title=SecWatch Hub
             org.opencontainers.image.version=${{ steps.meta.outputs.hub_version }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Publish latest from the fixed version tag
+        if: steps.meta.outputs.release == 'true'
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          RELEASE_IMAGE: ${{ steps.meta.outputs.release_image }}
+        run: docker buildx imagetools create --tag "$IMAGE:latest" "$RELEASE_IMAGE"

@@ -5,6 +5,8 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
     ports:
       - "${SECWATCH_BIND_ADDR:-0.0.0.0}:${SECWATCH_BIND_PORT:-8780}:8780"
     volumes:

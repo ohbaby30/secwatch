@@ -2,11 +2,14 @@
 
 from contextlib import contextmanager
 import json
+import math
 import os
 import sqlite3
 import threading
 import time
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+
+from hub.rules import MAX_EVENT_COUNT, MAX_SAFE_INTEGER, is_valid_metric, is_valid_service_client
 
 
 SCHEMA_SQL = """
@@ -19,6 +22,7 @@ CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
+    auth_version INTEGER NOT NULL DEFAULT 1,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL
 );
@@ -107,10 +111,14 @@ CREATE TABLE IF NOT EXISTS settings (
 );
 
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
+CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at);
+CREATE INDEX IF NOT EXISTS idx_events_severity_created_at ON events(severity, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_filter ON events(status, severity, category, node_id, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_events_rule_ip ON events(rule_id, src_ip, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_login_attempts_ip_ts ON login_attempts(ip, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_geoip_cache_updated_at ON geoip_cache(updated_at);
+CREATE INDEX IF NOT EXISTS idx_login_attempts_ts ON login_attempts(ts);
 """
 
 
@@ -118,9 +126,25 @@ def _safe_json_loads(raw: str, fallback: Any) -> Any:
     if not raw:
         return fallback
     try:
-        return json.loads(raw)
-    except json.JSONDecodeError:
+        return json.loads(raw, parse_constant=lambda _: None, parse_float=_finite_or_none)
+    except (ValueError, RecursionError):
         return fallback
+
+
+def _finite_or_none(raw: str) -> Optional[float]:
+    value = float(raw)
+    return value if math.isfinite(value) else None
+
+
+def _event_count_sql(column: str) -> str:
+    return f"MAX(1, MIN({MAX_EVENT_COUNT}, CAST({column} AS INTEGER)))"
+
+
+def _read_event_count(value: Any) -> int:
+    try:
+        return max(1, min(MAX_EVENT_COUNT, int(value)))
+    except (TypeError, ValueError, OverflowError):
+        return 1
 
 
 VALID_TRAFFIC_MODES = ("both", "out", "in", "max")
@@ -178,6 +202,10 @@ class Database:
             self._conn.execute("ALTER TABLE users ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''")
         if "totp_enabled" not in user_cols:
             self._conn.execute("ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0")
+        if "totp_last_step" not in user_cols:
+            self._conn.execute("ALTER TABLE users ADD COLUMN totp_last_step INTEGER NOT NULL DEFAULT -1")
+        if "auth_version" not in user_cols:
+            self._conn.execute("ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 1")
 
         login_cols = {
             r["name"] for r in self._conn.execute("PRAGMA table_info(login_attempts)").fetchall()
@@ -188,6 +216,12 @@ class Database:
             self._conn.execute("ALTER TABLE login_attempts ADD COLUMN user_agent TEXT NOT NULL DEFAULT ''")
         if "reason" not in login_cols:
             self._conn.execute("ALTER TABLE login_attempts ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
+        if "account_id" not in login_cols:
+            self._conn.execute("ALTER TABLE login_attempts ADD COLUMN account_id INTEGER")
+        self._conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_login_attempts_account_ts
+               ON login_attempts(account_id, ts DESC) WHERE success = 0 AND account_id IS NOT NULL"""
+        )
 
         node_cols = {
             r["name"] for r in self._conn.execute("PRAGMA table_info(nodes)").fetchall()
@@ -207,6 +241,7 @@ class Database:
             ("traffic_last_raw_rx", "INTEGER NOT NULL DEFAULT -1"),
             ("traffic_last_raw_tx", "INTEGER NOT NULL DEFAULT -1"),
             ("traffic_last_iface", "TEXT NOT NULL DEFAULT ''"),
+            ("traffic_last_boot_id", "TEXT NOT NULL DEFAULT ''"),
             ("traffic_alert_level", "INTEGER NOT NULL DEFAULT 0"),
         )
         for col_name, col_def in traffic_cols:
@@ -237,9 +272,14 @@ class Database:
             self._conn.close()
 
     @contextmanager
-    def tx(self) -> Iterator[sqlite3.Connection]:
+    def tx(self, *, immediate: bool = False) -> Iterator[sqlite3.Connection]:
         with self._lock:
+            # Composite writes reuse the outer transaction and leave its commit to the caller.
+            if self._conn.in_transaction:
+                yield self._conn
+                return
             try:
+                self._conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
                 yield self._conn
                 self._conn.commit()
             except Exception:
@@ -251,7 +291,7 @@ class Database:
     def get_user_by_username(self, username: str) -> Optional[Dict[str, Any]]:
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, username, password_hash, totp_secret, totp_enabled, created_at, updated_at FROM users WHERE username = ?",
+                "SELECT * FROM users WHERE username = ?",
                 (username,),
             ).fetchone()
             return dict(row) if row else None
@@ -259,18 +299,38 @@ class Database:
     def get_user_by_id(self, user_id: int) -> Optional[Dict[str, Any]]:
         with self._lock:
             row = self._conn.execute(
-                "SELECT id, username, password_hash, totp_secret, totp_enabled, created_at, updated_at FROM users WHERE id = ?",
+                "SELECT * FROM users WHERE id = ?",
                 (user_id,),
             ).fetchone()
             return dict(row) if row else None
 
-    def set_user_totp(self, user_id: int, secret: str, enabled: bool) -> None:
+    def set_pending_user_totp(self, user_id: int, secret: str, auth_version: int) -> bool:
+        with self.tx() as conn:
+            cur = conn.execute(
+                """UPDATE users SET totp_secret = ?, updated_at = ?
+                   WHERE id = ? AND totp_enabled = 0 AND auth_version = ?""",
+                (secret, int(time.time()), user_id, auth_version),
+            )
+            return cur.rowcount > 0
+
+    def set_user_totp(
+        self, user_id: int, secret: str, enabled: bool, *,
+        auth_version: Optional[int] = None, expected_secret: Optional[str] = None,
+    ) -> bool:
         now = int(time.time())
         with self.tx() as conn:
-            conn.execute(
-                "UPDATE users SET totp_secret = ?, totp_enabled = ?, updated_at = ? WHERE id = ?",
-                (secret, 1 if enabled else 0, now, user_id),
+            cur = conn.execute(
+                """UPDATE users
+                   SET totp_secret = ?, totp_enabled = ?, totp_last_step = -1,
+                       updated_at = ?, auth_version = auth_version + 1
+                   WHERE id = ? AND auth_version = COALESCE(?, auth_version)
+                     AND totp_secret = COALESCE(?, totp_secret)""",
+                (secret, int(enabled), now, user_id, auth_version, expected_secret),
             )
+            if not cur.rowcount:
+                return False
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            return True
 
     def count_users(self) -> int:
         with self._lock:
@@ -286,29 +346,49 @@ class Database:
             )
             return int(cur.lastrowid)
 
-    def update_user_password(self, user_id: int, password_hash: str) -> None:
+    def update_user_password(
+        self, user_id: int, password_hash: str, *, auth_version: Optional[int] = None,
+    ) -> bool:
         now = int(time.time())
         with self.tx() as conn:
-            conn.execute(
-                "UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?",
-                (password_hash, now, user_id),
+            cur = conn.execute(
+                """UPDATE users SET password_hash = ?, updated_at = ?, auth_version = auth_version + 1
+                   WHERE id = ? AND auth_version = COALESCE(?, auth_version)""",
+                (password_hash, now, user_id, auth_version),
             )
+            if not cur.rowcount:
+                return False
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            return True
 
-    def create_session(self, token_hash: str, user_id: int, ip: str, user_agent: str, expires_at: int) -> None:
+    def create_session(
+        self, token_hash: str, user_id: int, ip: str, user_agent: str,
+        expires_at: int, *, auth_version: int, matched_step: Optional[int] = None,
+    ) -> bool:
         now = int(time.time())
         with self.tx() as conn:
-            conn.execute(
-                "INSERT INTO sessions(token_hash, user_id, ip, user_agent, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (token_hash, user_id, ip[:64], user_agent[:256], now, expires_at),
+            if matched_step is not None:
+                consumed = conn.execute(
+                    """UPDATE users SET totp_last_step = ?
+                       WHERE id = ? AND auth_version = ? AND totp_enabled = 1 AND totp_last_step < ?""",
+                    (matched_step, user_id, auth_version, matched_step),
+                )
+                if not consumed.rowcount:
+                    return False
+            cur = conn.execute(
+                """INSERT INTO sessions(token_hash, user_id, ip, user_agent, created_at, expires_at)
+                   SELECT ?, id, ?, ?, ?, ? FROM users WHERE id = ? AND auth_version = ? AND totp_enabled = ?""",
+                (token_hash, ip[:64], user_agent[:256], now, expires_at, user_id, auth_version,
+                 int(matched_step is not None)),
             )
+            return cur.rowcount > 0
 
     def get_session_user(self, token_hash: str) -> Optional[Dict[str, Any]]:
         now = int(time.time())
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT s.id AS session_id, s.expires_at, u.id AS user_id, u.username
+                SELECT s.id AS session_id, s.expires_at, u.id AS user_id, u.username, u.auth_version
                 FROM sessions s
                 JOIN users u ON u.id = s.user_id
                 WHERE s.token_hash = ? AND s.expires_at > ?
@@ -328,12 +408,15 @@ class Database:
         username: str = "",
         user_agent: str = "",
         reason: str = "",
+        *,
+        account_id: Optional[int] = None,
     ) -> None:
         now = int(time.time())
         with self.tx() as conn:
             conn.execute(
-                "INSERT INTO login_attempts(ip, ts, success, username, user_agent, reason) VALUES (?, ?, ?, ?, ?, ?)",
-                (ip[:64], now, 1 if success else 0, username[:80], user_agent[:256], reason[:64]),
+                """INSERT INTO login_attempts(ip, ts, success, username, user_agent, reason, account_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
+                (ip[:64], now, int(success), username[:80], user_agent[:256], reason[:64], account_id),
             )
 
     def has_prior_successful_login(self, ip: str) -> Tuple[bool, bool]:
@@ -386,19 +469,21 @@ class Database:
                 })
             return out
 
-    def count_recent_login_failures(self, ip: str, since_ts: int) -> int:
+    def count_recent_login_failures(self, ip: str, since_ts: int, *, account_id: Optional[int] = None) -> int:
+        field, value = ("ip", ip[:64]) if account_id is None else ("account_id", account_id)
         with self._lock:
             row = self._conn.execute(
-                "SELECT COUNT(*) AS c FROM login_attempts WHERE ip = ? AND ts >= ? AND success = 0",
-                (ip[:64], since_ts),
+                f"SELECT COUNT(*) AS c FROM login_attempts WHERE {field} = ? AND ts >= ? AND success = 0",
+                (value, since_ts),
             ).fetchone()
             return int(row["c"]) if row else 0
 
-    def last_login_failure_ts(self, ip: str) -> int:
+    def last_login_failure_ts(self, ip: str, *, account_id: Optional[int] = None) -> int:
+        field, value = ("ip", ip[:64]) if account_id is None else ("account_id", account_id)
         with self._lock:
             row = self._conn.execute(
-                "SELECT MAX(ts) AS m FROM login_attempts WHERE ip = ? AND success = 0",
-                (ip[:64],),
+                f"SELECT MAX(ts) AS m FROM login_attempts WHERE {field} = ? AND success = 0",
+                (value,),
             ).fetchone()
             return int(row["m"]) if row and row["m"] is not None else 0
 
@@ -417,10 +502,10 @@ class Database:
         assert node is not None
         return node
 
-    def get_node(self, node_id: str) -> Optional[Dict[str, Any]]:
+    def get_node(self, node_id: str, mask_ip: bool = False) -> Optional[Dict[str, Any]]:
         with self._lock:
             row = self._conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
-            return self._serialize_node(row) if row else None
+            return self._serialize_node(row, mask_ip=mask_ip) if row else None
 
     def get_node_by_token_hash(self, token_hash: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -438,18 +523,18 @@ class Database:
             }
             result = []
             for idx, row in enumerate(rows, start=1):
-                item = self._serialize_node(row)
+                item = self._serialize_node(row, mask_ip=mask_ip)
                 item["seq"] = idx
                 item["open_high_count"] = open_counts.get(item["id"], 0)
-                if mask_ip:
-                    item["ip"] = ""
                 result.append(item)
             return result
 
-    def update_node_token(self, node_id: str, token_hash: str) -> bool:
+    def update_node_token(self, node_id: str, token_hash: str) -> Optional[Dict[str, int]]:
         with self.tx() as conn:
-            cur = conn.execute("UPDATE nodes SET token_hash = ? WHERE id = ?", (token_hash, node_id))
-            return cur.rowcount > 0
+            row = conn.execute(
+                "UPDATE nodes SET token_hash = ? WHERE id = ? RETURNING last_seen_at", (token_hash, node_id),
+            ).fetchone()
+            return dict(row) if row else None
 
     def update_node_meta(self, node_id: str, name: Optional[str] = None, enabled: Optional[bool] = None) -> bool:
         fields: List[str] = []
@@ -513,22 +598,30 @@ class Database:
         service_clients: List[Dict[str, Any]],
         agent_version: str = "",
         now_ts: Optional[int] = None,
-    ) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        *,
+        token_hash: Optional[str] = None,
+    ) -> Optional[Tuple[bool, str, Optional[Dict[str, Any]]]]:
         """Update node state and cross-reboot traffic counters on ingest."""
-        now = int(now_ts) if now_ts is not None else int(time.time())
         traffic_alert: Optional[Dict[str, Any]] = None
-        with self.tx() as conn:
+        with self.tx(immediate=True) as conn:
+            now = int(now_ts) if now_ts is not None else int(time.time())
             row = conn.execute(
                 """
-                SELECT name, status, offline_alerted,
+                SELECT name, status, offline_alerted, last_seen_at,
                        traffic_quota_gb, traffic_mode, traffic_reset_day, traffic_period_key,
                        traffic_rx_bytes, traffic_tx_bytes, traffic_offset_bytes,
                        traffic_last_raw_rx, traffic_last_raw_tx, traffic_last_iface,
-                       traffic_alert_level
+                       traffic_last_boot_id, traffic_alert_level, token_hash, enabled
                 FROM nodes WHERE id = ?
                 """,
                 (node_id,),
             ).fetchone()
+            if token_hash is not None and (
+                not row or row["token_hash"] != token_hash or row["enabled"] != 1
+            ):
+                return None
+            if row and now < row["last_seen_at"]:
+                return False, row["name"], None
             was_offline = bool(row and row["status"] == "offline" and row["offline_alerted"] == 1)
             node_name = row["name"] if row else node_id
 
@@ -542,46 +635,42 @@ class Database:
             last_raw_rx = int(row["traffic_last_raw_rx"]) if row and row["traffic_last_raw_rx"] is not None else -1
             last_raw_tx = int(row["traffic_last_raw_tx"]) if row and row["traffic_last_raw_tx"] is not None else -1
             last_iface = str(row["traffic_last_iface"] or "") if row else ""
+            last_boot_id = row["traffic_last_boot_id"] if row else ""
             alert_level = int(row["traffic_alert_level"] or 0) if row else 0
 
             raw_rx_val = metrics.get("net_rx_bytes") if isinstance(metrics, dict) else None
             raw_tx_val = metrics.get("net_tx_bytes") if isinstance(metrics, dict) else None
             curr_iface = str(metrics.get("net_iface") or "").strip()[:32] if isinstance(metrics, dict) else ""
-            if raw_rx_val is not None and raw_tx_val is not None:
+            curr_boot_id = str(metrics.get("net_boot_id") or "").strip()[:36] if isinstance(metrics, dict) else ""
+            curr_period = compute_traffic_period_key(reset_day, now)
+            if raw_rx_val is not None and raw_tx_val is not None and curr_period >= period_key:
                 try:
                     curr_rx = int(raw_rx_val)
                     curr_tx = int(raw_tx_val)
                 except (TypeError, ValueError):
                     curr_rx, curr_tx = -1, -1
                 if curr_rx >= 0 and curr_tx >= 0:
-                    curr_period = compute_traffic_period_key(reset_day, now)
-                    if period_key != curr_period:
+                    if curr_period > period_key:
                         period_key = curr_period
                         rx_total = 0
                         tx_total = 0
                         offset_bytes = 0
                         alert_level = 0
-                        last_raw_rx = curr_rx
-                        last_raw_tx = curr_tx
-                        last_iface = curr_iface
-                    elif last_raw_rx < 0 or (curr_iface and last_iface and curr_iface != last_iface):
-                        last_raw_rx = curr_rx
-                        last_raw_tx = curr_tx
-                        if curr_iface:
-                            last_iface = curr_iface
-                    else:
-                        d_rx = (curr_rx - last_raw_rx) if curr_rx >= last_raw_rx else curr_rx
-                        d_tx = (curr_tx - last_raw_tx) if curr_tx >= last_raw_tx else curr_tx
-                        rx_total += d_rx
-                        tx_total += d_tx
-                        last_raw_rx = curr_rx
-                        last_raw_tx = curr_tx
-                        if curr_iface:
-                            last_iface = curr_iface
+                    iface_changed = curr_iface and last_iface and curr_iface != last_iface
+                    rebooted = curr_boot_id and last_boot_id and curr_boot_id != last_boot_id
+                    # A delta spanning the boundary is assigned to the new period.
+                    if last_raw_rx >= 0 and last_raw_tx >= 0 and (rebooted or not iface_changed):
+                        d_rx = curr_rx if rebooted or curr_rx < last_raw_rx else curr_rx - last_raw_rx
+                        d_tx = curr_tx if rebooted or curr_tx < last_raw_tx else curr_tx - last_raw_tx
+                        rx_total = min(MAX_SAFE_INTEGER, rx_total + d_rx)
+                        tx_total = min(MAX_SAFE_INTEGER, tx_total + d_tx)
+                    last_raw_rx, last_raw_tx = curr_rx, curr_tx
+                    last_iface = curr_iface or last_iface
+                    last_boot_id = curr_boot_id
 
                     if quota_gb > 0:
                         used_bytes = calc_traffic_used_bytes(rx_total, tx_total, offset_bytes, mode)
-                        used_pct = (used_bytes / (quota_gb * BYTES_PER_GB)) * 100.0
+                        used_pct = min(MAX_SAFE_INTEGER, (used_bytes / (quota_gb * BYTES_PER_GB)) * 100.0)
                         hit_threshold = 0
                         for thr in (100, 95, 85):
                             if used_pct >= thr:
@@ -620,6 +709,7 @@ class Database:
                     traffic_last_raw_rx = ?,
                     traffic_last_raw_tx = ?,
                     traffic_last_iface = ?,
+                    traffic_last_boot_id = ?,
                     traffic_alert_level = ?
                 WHERE id = ?
                 """,
@@ -639,6 +729,7 @@ class Database:
                     last_raw_rx,
                     last_raw_tx,
                     last_iface,
+                    last_boot_id,
                     alert_level,
                     node_id,
                 ),
@@ -655,6 +746,7 @@ class Database:
         calibrated_used_gb: Optional[float] = None,
         reset_usage: bool = False,
         now_ts: Optional[int] = None,
+        mask_ip: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Update per-node traffic quota, billing mode, reset day, or calibration offset."""
         q_gb = max(0.0, min(1000000.0, float(quota_gb)))
@@ -662,13 +754,12 @@ class Database:
         if m not in VALID_TRAFFIC_MODES:
             m = "both"
         r_day = max(1, min(28, int(reset_day)))
-        now = int(now_ts) if now_ts is not None else int(time.time())
-
-        with self.tx() as conn:
+        with self.tx(immediate=True) as conn:
+            now = int(now_ts) if now_ts is not None else int(time.time())
             row = conn.execute(
                 """
                 SELECT traffic_rx_bytes, traffic_tx_bytes, traffic_offset_bytes,
-                       traffic_period_key, traffic_alert_level
+                       traffic_period_key, traffic_alert_level, traffic_reset_day, traffic_mode
                 FROM nodes WHERE id = ?
                 """,
                 (node_id,),
@@ -679,15 +770,21 @@ class Database:
             rx_total = int(row["traffic_rx_bytes"] or 0)
             tx_total = int(row["traffic_tx_bytes"] or 0)
             offset_bytes = int(row["traffic_offset_bytes"] or 0)
-            period_key = str(row["traffic_period_key"] or "") or compute_traffic_period_key(r_day, now)
+            period_key = row["traffic_period_key"]
+            current_period = compute_traffic_period_key(r_day, now)
             alert_level = int(row["traffic_alert_level"] or 0)
 
-            if reset_usage:
+            reset_day_changed = r_day != row["traffic_reset_day"]
+            if reset_usage or current_period > period_key or (reset_day_changed and current_period != period_key):
                 rx_total = 0
                 tx_total = 0
                 offset_bytes = 0
                 alert_level = 0
-                period_key = compute_traffic_period_key(r_day, now)
+                period_key = current_period if reset_day_changed else max(period_key, current_period)
+
+            if m != row["traffic_mode"]:
+                offset_bytes = 0
+                alert_level = 0
 
             if calibrated_used_gb is not None:
                 target_bytes = int(max(0.0, float(calibrated_used_gb)) * BYTES_PER_GB)
@@ -717,12 +814,15 @@ class Database:
                     traffic_rx_bytes = ?,
                     traffic_tx_bytes = ?,
                     traffic_offset_bytes = ?,
+                    traffic_last_raw_rx = CASE WHEN ? THEN -1 ELSE traffic_last_raw_rx END,
+                    traffic_last_raw_tx = CASE WHEN ? THEN -1 ELSE traffic_last_raw_tx END,
                     traffic_alert_level = ?
                 WHERE id = ?
                 """,
-                (q_gb, m, r_day, period_key, rx_total, tx_total, offset_bytes, alert_level, node_id),
+                (q_gb, m, r_day, period_key, rx_total, tx_total, offset_bytes,
+                 reset_usage, reset_usage, alert_level, node_id),
             )
-        return self.get_node(node_id)
+        return self.get_node(node_id, mask_ip=mask_ip)
 
     def find_newly_offline_nodes(self, cutoff_ts: int) -> List[Dict[str, Any]]:
         with self.tx() as conn:
@@ -743,10 +843,25 @@ class Database:
             return result
 
     @staticmethod
-    def _serialize_node(row: sqlite3.Row) -> Dict[str, Any]:
+    def _serialize_node(row: sqlite3.Row, mask_ip: bool = False) -> Dict[str, Any]:
         keys = set(row.keys())
-        metrics = _safe_json_loads(row["metrics_json"], {})
-        quota_gb = float(row["traffic_quota_gb"]) if "traffic_quota_gb" in keys and row["traffic_quota_gb"] is not None else 0.0
+        raw_metrics = _safe_json_loads(row["metrics_json"], {})
+        metrics = {
+            k: v for k, v in raw_metrics.items() if is_valid_metric(k, v)
+        } if isinstance(raw_metrics, dict) else {}
+        stored_quota = row["traffic_quota_gb"] if "traffic_quota_gb" in keys else None
+        quota_gb = float(stored_quota) if is_valid_metric("traffic_quota_gb", stored_quota) else 0.0
+        raw_listeners = _safe_json_loads(row["listening_ports_json"], [])
+        listening_ports = [
+            {**item, "host": ""} if mask_ip else item
+            for item in raw_listeners if isinstance(item, dict)
+        ] if isinstance(raw_listeners, list) else []
+        raw_clients = _safe_json_loads(row["service_clients_json"], [])
+        service_clients = [
+            item for item in raw_clients if is_valid_service_client(item)
+        ] if isinstance(raw_clients, list) else []
+        raw_collectors = _safe_json_loads(row["collectors_json"], [])
+        collectors = [item for item in raw_collectors if isinstance(item, str)] if isinstance(raw_collectors, list) else []
         mode = str(row["traffic_mode"] or "both") if "traffic_mode" in keys else "both"
         reset_day = int(row["traffic_reset_day"] or 1) if "traffic_reset_day" in keys else 1
         period_key = str(row["traffic_period_key"] or "") if "traffic_period_key" in keys else ""
@@ -759,9 +874,9 @@ class Database:
         used_bytes = calc_traffic_used_bytes(rx_bytes, tx_bytes, offset_bytes, mode)
         quota_bytes = int(quota_gb * BYTES_PER_GB) if quota_gb > 0 else 0
         used_pct = round((used_bytes / quota_bytes) * 100.0, 1) if quota_bytes > 0 else 0.0
-        rx_bps = int(metrics.get("net_rx_bps") or 0) if isinstance(metrics, dict) else 0
-        tx_bps = int(metrics.get("net_tx_bps") or 0) if isinstance(metrics, dict) else 0
-        iface = str(metrics.get("net_iface") or last_iface or "") if isinstance(metrics, dict) else last_iface
+        rx_bps = int(metrics.get("net_rx_bps", 0))
+        tx_bps = int(metrics.get("net_tx_bps", 0))
+        iface = metrics.get("net_iface") or last_iface
         has_data = (last_raw_rx >= 0) or (used_bytes > 0) or (rx_bps > 0) or (tx_bps > 0)
 
         return {
@@ -770,13 +885,13 @@ class Database:
             "status": row["status"],
             "enabled": bool(row["enabled"]),
             "os_info": row["os_info"],
-            "ip": row["ip"],
+            "ip": "" if mask_ip else row["ip"],
             "agent_version": row["agent_version"] if "agent_version" in keys else "",
             "sort_order": int(row["sort_order"]) if "sort_order" in keys else 0,
             "metrics": metrics,
-            "collectors": _safe_json_loads(row["collectors_json"], []),
-            "listening_ports": _safe_json_loads(row["listening_ports_json"], []),
-            "service_clients": _safe_json_loads(row["service_clients_json"], []),
+            "collectors": collectors,
+            "listening_ports": listening_ports,
+            "service_clients": service_clients,
             "traffic": {
                 "iface": iface,
                 "rx_bps": max(0, rx_bps),
@@ -832,9 +947,9 @@ class Database:
             if existing:
                 eid = int(existing["id"])
                 conn.execute(
-                    """
+                    f"""
                     UPDATE events SET ts = ?, severity = ?, title = ?, summary = ?,
-                        count = count + ?, raw_json = ?
+                        count = MIN({MAX_EVENT_COUNT}, {_event_count_sql("count")} + ?), raw_json = ?
                     WHERE id = ?
                     """,
                     (
@@ -842,7 +957,7 @@ class Database:
                         severity,
                         title[:200],
                         summary[:1000],
-                        max(1, int(count)),
+                        max(1, min(MAX_EVENT_COUNT, int(count))),
                         json.dumps(raw, ensure_ascii=False),
                         eid,
                     ),
@@ -877,7 +992,7 @@ class Database:
                 if rule_id not in active_findings:
                     continue
                 raw_targets = active_findings.get(rule_id)
-                if not isinstance(raw_targets, list):
+                if not isinstance(raw_targets, (list, set)):
                     continue
                 active_set = {str(t)[:300] for t in raw_targets if t}
                 rows = conn.execute(
@@ -949,7 +1064,7 @@ class Database:
                     summary[:1000],
                     src_ip[:64],
                     target[:300],
-                    max(1, int(count)),
+                    max(1, min(MAX_EVENT_COUNT, int(count))),
                     status,
                     whitelisted,
                     json.dumps(raw, ensure_ascii=False),
@@ -1083,7 +1198,7 @@ class Database:
             "summary": row["summary"],
             "src_ip": row["src_ip"],
             "target": row["target"],
-            "count": int(row["count"]),
+            "count": _read_event_count(row["count"]),
             "status": row["status"],
             "whitelisted": bool(row["whitelisted"]),
             "raw": _safe_json_loads(row["raw_json"], {}),
@@ -1202,6 +1317,7 @@ class Database:
     def get_dashboard_summary(self, node_id: str = "", mask_node_ip: bool = False) -> Dict[str, Any]:
         now = int(time.time())
         since_24h = now - 24 * 3600
+        latest_ts = now + 300
         nodes = self.list_nodes(mask_ip=mask_node_ip)
         online_count = sum(1 for n in nodes if n["status"] == "online" and n["enabled"])
         offline_count = sum(1 for n in nodes if n["status"] == "offline" and n["enabled"])
@@ -1222,12 +1338,12 @@ class Database:
                 node_params,
             ).fetchone()
             attacks_24h_row = self._conn.execute(
-                f"SELECT COALESCE(SUM(count), 0) AS s FROM events WHERE ts >= ? AND status != 'ignored' AND severity != 'info' AND NOT (rule_id = 'SSH-102' AND status = 'resolved') AND rule_id IN ({attack_rules}){node_filter_sql}",
-                (since_24h, *node_params),
+                f"SELECT COALESCE(SUM({_event_count_sql('count')}), 0) AS s FROM events WHERE ts BETWEEN ? AND ? AND status != 'ignored' AND severity != 'info' AND NOT (rule_id = 'SSH-102' AND status = 'resolved') AND rule_id IN ({attack_rules}){node_filter_sql}",
+                (since_24h, latest_ts, *node_params),
             ).fetchone()
             unique_ips_row = self._conn.execute(
-                f"SELECT COUNT(DISTINCT src_ip) AS c FROM events WHERE ts >= ? AND src_ip != '' AND status != 'ignored' AND severity != 'info' AND NOT (rule_id = 'SSH-102' AND status = 'resolved') AND rule_id IN ({attack_rules}){node_filter_sql}",
-                (since_24h, *node_params),
+                f"SELECT COUNT(DISTINCT src_ip) AS c FROM events WHERE ts BETWEEN ? AND ? AND src_ip != '' AND status != 'ignored' AND severity != 'info' AND NOT (rule_id = 'SSH-102' AND status = 'resolved') AND rule_id IN ({attack_rules}){node_filter_sql}",
+                (since_24h, latest_ts, *node_params),
             ).fetchone()
 
             # 24-hour trend buckets (24 hourly slots)
@@ -1239,12 +1355,12 @@ class Database:
             }
             bucket_rows = self._conn.execute(
                 f"""
-                SELECT (ts / 3600) * 3600 AS h, severity, COALESCE(SUM(count), 0) AS total
+                SELECT (ts / 3600) * 3600 AS h, severity, COALESCE(SUM({_event_count_sql('count')}), 0) AS total
                 FROM events
-                WHERE ts >= ? AND status != 'ignored'{node_filter_sql}
+                WHERE ts BETWEEN ? AND ? AND status != 'ignored'{node_filter_sql}
                 GROUP BY h, severity
                 """,
-                (start_hour, *node_params),
+                (start_hour, latest_ts, *node_params),
             ).fetchall()
             for r in bucket_rows:
                 h = int(r["h"])
@@ -1257,18 +1373,18 @@ class Database:
             # Top attacking source IPs
             top_ip_rows = self._conn.execute(
                 f"""
-                SELECT e.src_ip, COALESCE(SUM(e.count), 0) AS hits, COUNT(DISTINCT e.node_id) AS node_count,
+                SELECT e.src_ip, COALESCE(SUM({_event_count_sql('e.count')}), 0) AS hits, COUNT(DISTINCT e.node_id) AS node_count,
                        MAX(e.ts) AS last_ts,
                        GROUP_CONCAT(DISTINCT e.rule_id) AS rules,
                        g.country_code, g.country_name, g.asn, g.org, g.is_private
                 FROM events e
                 LEFT JOIN geoip_cache g ON g.ip = e.src_ip
-                WHERE e.ts >= ? AND e.src_ip != '' AND e.status != 'ignored' AND e.severity != 'info' AND NOT (e.rule_id = 'SSH-102' AND e.status = 'resolved') AND e.rule_id IN ({attack_rules}){node_filter_e_sql}
+                WHERE e.ts BETWEEN ? AND ? AND e.src_ip != '' AND e.status != 'ignored' AND e.severity != 'info' AND NOT (e.rule_id = 'SSH-102' AND e.status = 'resolved') AND e.rule_id IN ({attack_rules}){node_filter_e_sql}
                 GROUP BY e.src_ip
                 ORDER BY hits DESC
                 LIMIT 12
                 """,
-                (since_24h, *node_params),
+                (since_24h, latest_ts, *node_params),
             ).fetchall()
 
         top_ips = [
@@ -1354,19 +1470,29 @@ class Database:
         info_cutoff = now - info_days * 86400
         attempt_cutoff = now - 7 * 86400
 
-        with self.tx() as conn:
-            cur = conn.execute(
-                """
-                DELETE FROM events WHERE
-                    (severity IN ('critical', 'high') AND ts < ?)
-                    OR (severity = 'medium' AND ts < ?)
-                    OR (severity = 'info' AND ts < ?)
-                """,
-                (high_cutoff, medium_cutoff, info_cutoff),
-            )
-            deleted = int(cur.rowcount)
-            conn.execute("DELETE FROM sessions WHERE expires_at < ?", (now,))
-            conn.execute("DELETE FROM login_attempts WHERE ts < ?", (attempt_cutoff,))
+        deleted = 0
+        for table, condition, params in (
+            ("events", "severity IN ('critical', 'high') AND created_at < ?", (high_cutoff,)),
+            ("events", "severity = 'medium' AND created_at < ?", (medium_cutoff,)),
+            ("events", "severity = 'info' AND created_at < ?", (info_cutoff,)),
+            ("sessions", "expires_at <= ?", (now,)),
+            ("login_attempts", "ts < ?", (attempt_cutoff,)),
+            ("geoip_cache", "updated_at < ?", (now - 30 * 86400,)),
+        ):
+            while True:
+                with self.tx() as conn:
+                    cur = conn.execute(
+                        f"""DELETE FROM {table} WHERE rowid IN (
+                               SELECT rowid FROM {table} WHERE {condition} LIMIT 2000
+                           )""",
+                        params,
+                    )
+                    batch_size = int(cur.rowcount)
+                if table == "events":
+                    deleted += batch_size
+                if batch_size < 2000:
+                    break
+                time.sleep(0.01)
         with self._lock:
-            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
         return deleted
