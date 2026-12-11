@@ -5,13 +5,15 @@ from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import logging
 import math
 import os
 import queue
 import re
 import secrets
+import signal
+import socket
 import stat
-import sys
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -28,13 +30,14 @@ from hub.auth import (
     verify_password,
     verify_totp,
 )
-from hub.config import HUB_VERSION, HubConfig, load_config
-from hub.db import Database
+from hub.config import HUB_VERSION, TELEGRAM_TOKEN_PATTERN, HubConfig, load_config, parse_telegram_user_ids
+from hub.db import TOTP_SETUP_TTL, Database
 from hub.geoip import GeoIPWorker
 from hub.notifier import Notifier, is_http_url
 from hub.qrcode_svg import make_qr_svg
 from hub.rules import (
     AUTO_RESOLVED_PERIMETER_RULES,
+    HUB_ONLY_RULES,
     MAX_SAFE_INTEGER,
     VALID_STATUSES,
     apply_whitelist,
@@ -44,6 +47,7 @@ from hub.rules import (
     list_rules_dict,
     normalize_event,
     parse_ip,
+    web_probe_succeeded,
 )
 from hub.telegram_bot import TelegramBotWorker
 
@@ -68,9 +72,19 @@ STATIC_ICON_ROUTES = {
 SESSION_COOKIE_NAME = "secwatch_sid"
 NODE_ID = r"(node-[0-9a-f]{8})"
 MAX_SQLITE_ID = 2**63 - 1
-HUB_ONLY_RULES = frozenset(("HUB-900", "HUB-901", "NODE-902", "TRAF-701"))
-HTTP_CONNECTION_TIMEOUT = 15.0
+LOG = logging.getLogger(__name__)
+HTTP_HEADER_SECONDS = 10.0
+HTTP_BODY_SECONDS = 10.0
+INGEST_BODY_SECONDS = 120.0
 MAX_HTTP_CONNECTIONS = 64
+MAX_PENDING_HEADERS = 8
+MAX_HEADER_PARSERS = 8
+MAX_HEADER_BYTES = 64 * 1024
+MAX_UNAUTHENTICATED = 8
+INGEST_RESERVED = 5
+HEALTH_RESERVED = 1
+HEADER_END = re.compile(rb"\r?\n\r?\n")
+HEALTH_REQUEST_LINE = re.compile(rb"GET /healthz(?:\?[^ \r\n]*)? HTTP/1\.[01]\r?\n")
 SSE_WRITE_TIMEOUT = 5.0
 SSE_SESSION_CHECK_INTERVAL = 1.0
 SSE_PING_INTERVAL = 10.0
@@ -103,6 +117,10 @@ def _parse_json_float(raw: str) -> float:
     if not math.isfinite(number):
         _reject_json_constant(raw)
     return number
+
+
+class SessionExpired(Exception):
+    pass
 
 
 class SSEBroker:
@@ -148,23 +166,30 @@ class HubRuntime:
         self.config = config or load_config()
         self.db = Database(self.config.db_path)
         self.generated_password = ensure_initial_admin(self.db, self.config)
-        self.geoip = GeoIPWorker(self.db, self.config)
-        self.notifier = Notifier(self.db, self.config)
+        self._stop = threading.Event()
+        self.geoip = GeoIPWorker(self.db, self.config, stop_event=self._stop)
+        self.notifier = Notifier(self.db, self.config, stop_event=self._stop)
         self.sse = SSEBroker(max_clients=self.config.max_sse_clients)
-        self.telegram_bot = TelegramBotWorker(self.db, self.config, self.notifier, self.sse)
+        self.telegram_bot = TelegramBotWorker(self.db, self.config, self.notifier, self.sse, stop_event=self._stop)
         self._ingest_lock = threading.Lock()
         self._ingest_window = -1
         self._ingest_usage: Dict[str, Tuple[int, int]] = {}
-        self._stop = threading.Event()
         self._bg_threads: List[threading.Thread] = []
+        self.server = None
         with open(STATIC_INDEX_PATH, "r", encoding="utf-8") as fh:
             self.index_html_bytes = fh.read().encode("utf-8")
-        icon_cache: Dict[str, bytes] = {}
+        icon_cache: Dict[str, Optional[bytes]] = {}
         self.icon_assets: Dict[str, Tuple[bytes, str]] = {}
         for route, (asset_path, content_type) in STATIC_ICON_ROUTES.items():
             if asset_path not in icon_cache:
-                icon_cache[asset_path] = _read_static_asset(asset_path)
-            self.icon_assets[route] = (icon_cache[asset_path], content_type)
+                try:
+                    icon_cache[asset_path] = _read_static_asset(asset_path)
+                except OSError:
+                    LOG.warning("Could not load static icon %s", os.path.basename(asset_path))
+                    icon_cache[asset_path] = None
+            asset = icon_cache[asset_path]
+            if asset is not None:
+                self.icon_assets[route] = (asset, content_type)
 
     def reserve_ingest_budget(self, node_id: str, *, requests: int = 0, events: int = 0) -> int:
         """Charge the current minute; return seconds until reset when over budget."""
@@ -194,36 +219,26 @@ class HubRuntime:
 
     def stop(self) -> None:
         self._stop.set()
+        if self.server is not None:
+            self.server.stop_requests()
         self.telegram_bot.stop()
         self.geoip.stop()
         self.notifier.stop()
+        for thread in self._bg_threads:
+            thread.join()
         self.db.close()
 
     def check_offline_nodes_once(self) -> List[Dict[str, Any]]:
-        cutoff = int(time.time()) - self.config.offline_seconds
-        newly_offline = self.db.find_newly_offline_nodes(cutoff)
-        for node in newly_offline:
-            ev = self.db.insert_event(
-                node_id=node["id"],
-                node_name=node["name"],
-                rule_id="NODE-902",
-                ts=int(time.time()),
-                severity="high",
-                category="hub",
-                title=f"节点失联: {node['name']}",
-                summary=f"节点 {node['name']} 超过 {self.config.offline_seconds} 秒未上报心跳",
-                src_ip="",
-                target=node["id"],
-                count=1,
-                status="open",
-                whitelisted=0,
-                raw={"last_seen_at": node["last_seen_at"]},
-            )
-            self.sse.publish("event", ev)
-            self.notifier.notify_event_async(ev)
-        if newly_offline:
-            self.sse.publish("node_update", {"offline": [n["id"] for n in newly_offline]})
-        return newly_offline
+        with self.db.active(self._stop) as active:
+            if not active:
+                return []
+            events = self.db.record_offline_alerts(self.config.offline_seconds)
+        for event in events:
+            self.sse.publish("event", event)
+            self.notifier.notify_event_async(event)
+        if events:
+            self.sse.publish("node_update", {"offline": [ev["node_id"] for ev in events]})
+        return events
 
     def _offline_loop(self) -> None:
         while not self._stop.wait(30.0):
@@ -239,6 +254,7 @@ class HubRuntime:
                     high_days=self.config.retention_high_days,
                     medium_days=self.config.retention_medium_days,
                     info_days=self.config.retention_info_days,
+                    stop_event=self._stop,
                 )
             except Exception:
                 pass
@@ -288,6 +304,19 @@ def make_handler(runtime: HubRuntime):
     class SecWatchHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         _body_length = 0
+        _body_seconds = HTTP_BODY_SECONDS
+
+        def handle(self) -> None:
+            # One request per connection keeps admission tied to the authenticated route.
+            try:
+                self.handle_one_request()
+            except SessionExpired:
+                try:
+                    self._send_json(401, {"error": "会话已过期，请重新登录"})
+                except OSError:
+                    self.close_connection = True
+            except OSError:
+                self.close_connection = True
 
         def log_message(self, format: str, *args: Any) -> None:
             # Keep stdout clean in tests; errors can be traced via stderr if needed
@@ -295,16 +324,56 @@ def make_handler(runtime: HubRuntime):
 
         def parse_request(self) -> bool:
             self._body_length = 0
+            self._body_seconds = HTTP_BODY_SECONDS
             if not super().parse_request():
                 return False
             raw_target = self.requestline.split()[1]
             if raw_target.startswith("//") or "#" in raw_target:
                 self._route_not_found()
                 return False
-            return self._validate_body_length()
+            self.close_connection = True
+            if not self._validate_body_length() or not self._admit_request():
+                return False
+            if self.headers.get("Expect", "").lower() == "100-continue" and self.request_version >= "HTTP/1.1":
+                super().handle_expect_100()
+            return True
 
         def handle_expect_100(self) -> bool:
-            return self._validate_body_length() and super().handle_expect_100()
+            # Send Continue only after validation and admission have succeeded.
+            return True
+
+        def _admit_request(self) -> bool:
+            if runtime._stop.is_set():
+                return False
+            try:
+                path = urllib.parse.urlsplit(self.path).path
+            except ValueError:
+                self._route_not_found()
+                return False
+            kind = "ordinary"
+            if self.command == "GET" and path == "/healthz" and not self._body_length:
+                kind = "health"
+            elif self.command == "POST" and path == "/api/v1/ingest":
+                self._ingest_node = self._authenticated_agent()
+                if self._ingest_node is not None:
+                    kind = "ingest"
+                    self._body_seconds = INGEST_BODY_SECONDS
+            elif path.startswith("/api/") and path != "/api/auth/login":
+                token = self._get_session_token()
+                if token and runtime.db.get_session_user(sha256_hex(token)):
+                    kind = "session"
+            if self.server.admit(self.connection, kind):
+                return True
+            self._send_json(503, {"error": "请求连接数已达上限"})
+            return False
+
+        def _authenticated_agent(self) -> Optional[Dict[str, Any]]:
+            header = self.headers.get("Authorization", "")
+            if header.startswith("Bearer "):
+                node = runtime.db.get_node_by_token_hash(sha256_hex(header[7:].strip()))
+                if node and node["enabled"]:
+                    return node
+            return None
 
         def _validate_body_length(self) -> bool:
             lengths = self.headers.get_all("Content-Length", [])
@@ -363,10 +432,22 @@ def make_handler(runtime: HubRuntime):
             length = self._body_length
             if length == 0:
                 return {}, 200
-            raw = self.rfile.read(length)
-            if len(raw) != length:
-                self.close_connection = True
-                return None, 400
+            deadline = time.monotonic() + self._body_seconds
+            raw = bytearray()
+            try:
+                while len(raw) < length:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        return None, 408
+                    self.connection.settimeout(remaining)
+                    chunk = self.rfile.read1(min(64 * 1024, length - len(raw)))
+                    if not chunk:
+                        return None, 400
+                    raw.extend(chunk)
+            except TimeoutError:
+                return None, 408
+            finally:
+                self.connection.settimeout(HTTP_BODY_SECONDS)
             self._body_length = 0
             try:
                 data = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant, parse_float=_parse_json_float)
@@ -451,6 +532,16 @@ def make_handler(runtime: HubRuntime):
                 self._send_json(403, {"error": "缺少 CSRF 校验头"})
                 return None
             return user
+
+        def _admin_write(self, operation, *args, **kwargs):
+            """Revalidate the browser session in the transaction that performs the write."""
+            token = self._get_session_token()
+            with runtime.db.active(runtime._stop) as active:
+                if active:
+                    with runtime.db.tx(immediate=True):
+                        if token and runtime.db.get_session_user(sha256_hex(token)):
+                            return operation(*args, **kwargs)
+            raise SessionExpired
 
         def _build_session_cookie(self, value: str, max_age: int) -> str:
             parts = [
@@ -567,6 +658,8 @@ def make_handler(runtime: HubRuntime):
                     masked["has_webhook_url"] = False
                 masked.pop("webhook_url", None)
 
+                masked["telegram_polling"] = runtime.telegram_bot.get_health()
+                masked["last_delivery"] = runtime.notifier.get_last_delivery()
                 self._send_json(200, masked)
                 return
             if path == "/api/stream":
@@ -651,6 +744,7 @@ def make_handler(runtime: HubRuntime):
                 return
             if path == "/api/settings/notifications/test":
                 if self._require_user(check_csrf=True):
+                    self.server.mark_network_only(self.connection)
                     res = runtime.notifier.send_test()
                     self._send_json(200 if res.get("ok") else 400, res)
                 return
@@ -695,7 +789,7 @@ def make_handler(runtime: HubRuntime):
             node_match = re.fullmatch(rf"/api/nodes/{NODE_ID}", path)
             if node_match:
                 if self._require_user(check_csrf=True):
-                    if runtime.db.delete_node(node_match[1]):
+                    if self._admin_write(runtime.db.delete_node, node_match[1]):
                         self._send_json(200, {"ok": True})
                     else:
                         self._send_json(404, {"error": "节点不存在"})
@@ -703,7 +797,7 @@ def make_handler(runtime: HubRuntime):
             rule_id = _match_row_id(path, "/api/whitelist")
             if rule_id is not None:
                 if self._require_user(check_csrf=True):
-                    if runtime.db.delete_whitelist(rule_id):
+                    if self._admin_write(runtime.db.delete_whitelist, rule_id):
                         self._send_json(200, {"ok": True})
                     else:
                         self._send_json(404, {"error": "规则不存在"})
@@ -785,12 +879,15 @@ def make_handler(runtime: HubRuntime):
                 return
             secret = generate_totp_secret()
             uri = build_otpauth_uri(db_user["username"], secret, issuer="SecWatch")
-            payload = {"secret": secret, "otpauth_uri": uri, "qr_svg": ""}
+            setup_token = secrets.token_urlsafe(32)
+            payload = {"secret": secret, "otpauth_uri": uri, "qr_svg": "", "setup_token": setup_token}
             try:
                 payload["qr_svg"] = make_qr_svg(uri, module_px=5, quiet=4)
             except ValueError:
                 payload["qr_hint"] = "账号名称过长，无法显示二维码。请在验证器中手动输入密钥。"
-            if not runtime.db.set_pending_user_totp(db_user["id"], secret, user["auth_version"]):
+            if not self._admin_write(
+                runtime.db.set_pending_user_totp, db_user["id"], secret, user["auth_version"], sha256_hex(setup_token),
+            ):
                 self._send_json(409, {"error": "账号认证设置已变更，请刷新后再试"})
                 return
             self._send_json(200, payload)
@@ -802,18 +899,22 @@ def make_handler(runtime: HubRuntime):
                 return
             totp_input = str(body.get("code") or "").strip()
             db_user = runtime.db.get_user_by_id(int(user["user_id"]))
-            if not db_user or not db_user.get("totp_secret"):
-                self._send_json(400, {"error": "请先生成两步验证密钥"})
+            setup_token = body.get("setup_token")
+            setup_hash = sha256_hex(setup_token) if isinstance(setup_token, str) and setup_token else ""
+            if (not db_user or db_user["totp_enabled"] or not db_user.get("totp_secret")
+                    or not setup_hash or not secrets.compare_digest(setup_hash, db_user["totp_setup_token_hash"])
+                    or int(time.time()) - db_user["updated_at"] >= TOTP_SETUP_TTL):
+                self._send_json(409, {"error": "此两步验证设置页已失效，请重新生成密钥和二维码"})
                 return
             if not verify_totp(str(db_user["totp_secret"]), totp_input):
                 self._send_json(400, {"error": "动态验证码错误，请确认设备时间同步后重试"})
                 return
             secret = db_user["totp_secret"]
-            if not runtime.db.set_user_totp(
-                db_user["id"], secret, enabled=True,
-                auth_version=user["auth_version"], expected_secret=secret,
+            if not self._admin_write(
+                runtime.db.set_user_totp, db_user["id"], secret, enabled=True,
+                auth_version=user["auth_version"], expected_secret=secret, expected_setup_token_hash=setup_hash,
             ):
-                self._send_json(409, {"error": "账号认证设置已变更，请刷新后再试"})
+                self._send_json(409, {"error": "此两步验证设置页已失效，请重新生成密钥和二维码"})
                 return
             self._send_json(
                 200, {"ok": True, "enabled": True, "relogin_required": True},
@@ -834,7 +935,7 @@ def make_handler(runtime: HubRuntime):
             if db_user.get("totp_enabled") and not verify_totp(str(db_user.get("totp_secret") or ""), totp_input):
                 self._send_json(400, {"error": "两步验证码错误"})
                 return
-            if not runtime.db.set_user_totp(db_user["id"], "", enabled=False, auth_version=user["auth_version"]):
+            if not self._admin_write(runtime.db.set_user_totp, db_user["id"], "", enabled=False, auth_version=user["auth_version"]):
                 self._send_json(409, {"error": "账号认证设置已变更，请刷新后再试"})
                 return
             self._send_json(
@@ -869,7 +970,7 @@ def make_handler(runtime: HubRuntime):
             if not db_user or not verify_password(old_pw, db_user["password_hash"]):
                 self._send_json(401, {"error": "原密码错误"})
                 return
-            if not runtime.db.update_user_password(db_user["id"], hash_password(new_pw), auth_version=user["auth_version"]):
+            if not self._admin_write(runtime.db.update_user_password, db_user["id"], hash_password(new_pw), auth_version=user["auth_version"]):
                 self._send_json(409, {"error": "账号认证设置已变更，请刷新后再试"})
                 return
             self._send_json(
@@ -913,13 +1014,11 @@ def make_handler(runtime: HubRuntime):
         def _handle_ingest(self) -> None:
             auth_header = self.headers.get("Authorization", "")
             if not auth_header.startswith("Bearer "):
-                self.close_connection = True
                 self._send_json(401, {"error": "缺少 Agent Bearer Token"})
                 return
             token_hash = sha256_hex(auth_header[7:].strip())
-            node = runtime.db.get_node_by_token_hash(token_hash)
-            if not node or not node["enabled"]:
-                self.close_connection = True
+            node = self._ingest_node
+            if node is None:
                 self._send_json(401, {"error": "无效或已禁用的节点 Token"})
                 return
             retry_after = runtime.reserve_ingest_budget(node["id"], requests=1)
@@ -1010,6 +1109,8 @@ def make_handler(runtime: HubRuntime):
             # The heartbeat rechecks the token inside the transaction that writes the entire batch.
             published = []
             with runtime.db.tx(immediate=True):
+                if runtime._stop.is_set():
+                    return None
                 heartbeat = runtime.db.record_node_heartbeat(
                     node_id,
                     os_info=os_info,
@@ -1077,11 +1178,14 @@ def make_handler(runtime: HubRuntime):
                         sev, status, wl_flag = apply_whitelist(norm, node_id, whitelist_rules)
                         active_targets = active_findings.get(norm["rule_id"])
                         recovered = active_targets is not None and norm["target"] not in active_targets
-                        if (
-                            sev == "info"
-                            or recovered
-                            or (sev == "medium" and norm["rule_id"] in AUTO_RESOLVED_PERIMETER_RULES)
-                        ) and status == "open":
+                        rule_id = norm["rule_id"]
+                        raw = dict(norm["raw"])
+                        raw.pop("target_gone_at_ingest", None)
+                        target_gone = recovered and sev in {"critical", "high"}
+                        web_success = rule_id == "WEB-401" and web_probe_succeeded(raw)
+                        perimeter_noise = sev == "medium" and rule_id in AUTO_RESOLVED_PERIMETER_RULES
+                        should_archive = sev == "info" or (recovered and not target_gone) or perimeter_noise
+                        if status == "open" and should_archive and not web_success:
                             status = "resolved"
                         if norm["rule_id"] in runtime.db.STATEFUL_RULES and status == "open":
                             stored, should_notify = runtime.db.upsert_stateful_event(
@@ -1098,7 +1202,8 @@ def make_handler(runtime: HubRuntime):
                                 count=norm["count"],
                                 status=status,
                                 whitelisted=wl_flag,
-                                raw=norm["raw"],
+                                raw=raw,
+                                target_gone=target_gone,
                             )
                         else:
                             stored = runtime.db.insert_event(
@@ -1115,7 +1220,7 @@ def make_handler(runtime: HubRuntime):
                                 count=norm["count"],
                                 status=status,
                                 whitelisted=wl_flag,
-                                raw=norm["raw"],
+                                raw=raw,
                             )
                             should_notify = not recovered
                         published.append((stored, should_notify))
@@ -1167,7 +1272,7 @@ def make_handler(runtime: HubRuntime):
             if status not in VALID_STATUSES:
                 self._send_json(400, {"error": "无效的状态值"})
                 return
-            if not runtime.db.update_event_status(event_id, status):
+            if not self._admin_write(runtime.db.update_event_status, event_id, status):
                 self._send_json(404, {"error": "事件不存在"})
                 return
             self._send_json(200, {"ok": True, "status": status})
@@ -1190,7 +1295,7 @@ def make_handler(runtime: HubRuntime):
                     continue
                 if 1 <= event_id <= MAX_SQLITE_ID:
                     ids.append(event_id)
-            updated = runtime.db.batch_update_event_status(ids, status)
+            updated = self._admin_write(runtime.db.batch_update_event_status, ids, status)
             self._send_json(200, {"ok": True, "updated": updated})
 
         def _handle_create_node(self) -> None:
@@ -1204,7 +1309,7 @@ def make_handler(runtime: HubRuntime):
                 return
             node_id = f"node-{secrets.token_hex(4)}"
             plain_token, token_hash = generate_agent_token()
-            node = runtime.db.create_node(node_id, name, token_hash)
+            node = self._admin_write(runtime.db.create_node, node_id, name, token_hash)
             self._send_json(201, {"node": node, "token": plain_token})
 
         def _handle_patch_node(self, node_id: str) -> None:
@@ -1214,7 +1319,7 @@ def make_handler(runtime: HubRuntime):
                 return
             name = str(body["name"]).strip() if "name" in body else None
             enabled = bool(body["enabled"]) if "enabled" in body else None
-            if not runtime.db.update_node_meta(node_id, name=name, enabled=enabled):
+            if not self._admin_write(runtime.db.update_node_meta, node_id, name=name, enabled=enabled):
                 self._send_json(404, {"error": "节点不存在或无更新项"})
                 return
             self._send_json(200, {"ok": True})
@@ -1228,7 +1333,7 @@ def make_handler(runtime: HubRuntime):
             if not isinstance(raw_ids, list) or not all(isinstance(x, str) for x in raw_ids):
                 self._send_json(400, {"error": "node_ids 必须为字符串列表"})
                 return
-            if not runtime.db.reorder_nodes(raw_ids):
+            if not self._admin_write(runtime.db.reorder_nodes, raw_ids):
                 self._send_json(400, {"error": "没有可排序的有效节点"})
                 return
             latest_ver = get_latest_agent_version()
@@ -1266,8 +1371,8 @@ def make_handler(runtime: HubRuntime):
                     self._send_json(400, {"error": "校准已用流量超出范围"})
                     return
             reset_usage = bool(body.get("reset_usage", False))
-            updated = runtime.db.update_node_traffic_config(
-                node_id,
+            updated = self._admin_write(
+                runtime.db.update_node_traffic_config, node_id,
                 quota_gb=quota_gb,
                 mode=mode,
                 reset_day=reset_day,
@@ -1283,7 +1388,7 @@ def make_handler(runtime: HubRuntime):
 
         def _handle_rotate_token(self, node_id: str) -> None:
             plain_token, token_hash = generate_agent_token()
-            rotation = runtime.db.update_node_token(node_id, token_hash)
+            rotation = self._admin_write(runtime.db.update_node_token, node_id, token_hash)
             if rotation is None:
                 self._send_json(404, {"error": "节点不存在"})
                 return
@@ -1301,7 +1406,8 @@ def make_handler(runtime: HubRuntime):
             if not any([src_ip, rule_id, category, keyword]):
                 self._send_json(400, {"error": "至少填写一项匹配条件（IP/CIDR、规则编号、分类或关键字）"})
                 return
-            created = runtime.db.create_whitelist(
+            created = self._admin_write(
+                runtime.db.create_whitelist,
                 node_id=str(body.get("node_id") or ""),
                 src_ip_or_cidr=src_ip,
                 rule_id=rule_id,
@@ -1319,17 +1425,30 @@ def make_handler(runtime: HubRuntime):
                 return
             updates: Dict[str, str] = {}
             if "telegram_bot_token" in body:
-                tok = str(body["telegram_bot_token"] or "").strip()
+                if not isinstance(body["telegram_bot_token"], str):
+                    self._send_json(400, {"error": "Telegram Bot Token 必须是字符串"})
+                    return
+                tok = body["telegram_bot_token"].strip()
                 if tok != "__KEEP__":
+                    if tok and not TELEGRAM_TOKEN_PATTERN.fullmatch(tok):
+                        self._send_json(400, {"error": "Telegram Bot Token 格式无效"})
+                        return
                     updates["telegram_bot_token"] = tok
             if "telegram_chat_id" in body:
                 updates["telegram_chat_id"] = str(body["telegram_chat_id"] or "").strip()
-            if "telegram_interactive" in body:
-                interactive = body["telegram_interactive"]
-                if type(interactive) is not bool:
-                    self._send_json(400, {"error": "telegram_interactive 必须是布尔值"})
+            for key in ("telegram_interactive", "telegram_group_actions"):
+                if key in body:
+                    if type(body[key]) is not bool:
+                        self._send_json(400, {"error": f"{key} 必须是布尔值"})
+                        return
+                    updates[key] = "1" if body[key] else "0"
+            if "telegram_allowed_user_ids" in body:
+                try:
+                    ids = parse_telegram_user_ids(body["telegram_allowed_user_ids"])
+                except ValueError as exc:
+                    self._send_json(400, {"error": str(exc)})
                     return
-                updates["telegram_interactive"] = "1" if interactive else "0"
+                updates["telegram_allowed_user_ids"] = ",".join(map(str, ids))
             if "webhook_url" in body:
                 wh = str(body["webhook_url"] or "").strip()
                 if wh != "__KEEP__":
@@ -1342,7 +1461,7 @@ def make_handler(runtime: HubRuntime):
                     updates["notify_cooldown_seconds"] = str(max(0, int(body["notify_cooldown_seconds"])))
                 except (TypeError, ValueError):
                     pass
-            runtime.db.set_settings(updates)
+            self._admin_write(runtime.db.set_settings, updates)
             runtime.telegram_bot.wake()
             self._send_json(200, {"ok": True})
 
@@ -1397,41 +1516,142 @@ def create_server(config: Optional[HubConfig] = None) -> Tuple[ThreadingHTTPServ
 
         def __init__(self, address, handler):
             self._slots = threading.BoundedSemaphore(MAX_HTTP_CONNECTIONS)
+            self._pending = {}
+            self._requests = {}
+            self._network_only = set()
+            self._changed = threading.Condition()
             super().__init__(address, handler)
 
-        def get_request(self):
-            conn, addr = super().get_request()
-            conn.settimeout(HTTP_CONNECTION_TIMEOUT)
-            return conn, addr
+        def serve_forever(self, poll_interval=0.05):
+            super().serve_forever(poll_interval)
+
+        def _reject(self, conn, status=b"503 Service Unavailable"):
+            try:
+                conn.setblocking(False)
+                conn.sendall(b"HTTP/1.1 " + status + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            except OSError:
+                pass
+            finally:
+                self.shutdown_request(conn)
 
         def process_request(self, request, client_address):
-            if not self._slots.acquire(blocking=False):
-                try:
-                    request.setblocking(False)
-                    request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                except OSError:
-                    pass
-                finally:
-                    self.shutdown_request(request)
-                return
-            try:
-                super().process_request(request, client_address)
-            except BaseException:
-                self._slots.release()
-                raise
+            # Do not start a thread until the full header is ready. At saturation,
+            # replace the oldest incomplete header so new health/Agent connections get a look.
+            with self._changed:
+                if runtime._stop.is_set():
+                    self._reject(request)
+                    return
+                if len(self._pending) >= MAX_PENDING_HEADERS:
+                    oldest = next(iter(self._pending))
+                    self._pending.pop(oldest)
+                    self._reject(oldest)
+                request.setblocking(False)
+                self._pending[request] = (client_address, time.monotonic() + HTTP_HEADER_SECONDS)
+
+        def service_actions(self):
+            with self._changed:
+                for conn, (addr, deadline) in list(reversed(self._pending.items())):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        self._pending.pop(conn)
+                        self._reject(conn, b"408 Request Timeout")
+                        continue
+                    try:
+                        head = conn.recv(MAX_HEADER_BYTES + 1, socket.MSG_PEEK)
+                    except BlockingIOError:
+                        continue
+                    except OSError:
+                        head = b""
+                    end = HEADER_END.search(head)
+                    if not head or (not end and len(head) > MAX_HEADER_BYTES):
+                        self._pending.pop(conn)
+                        self._reject(conn, b"431 Request Header Fields Too Large" if head else b"400 Bad Request")
+                    elif end:
+                        self._pending.pop(conn)
+                        counts = tuple(self._requests.values())
+                        health_probe = (HEALTH_REQUEST_LINE.match(head)
+                                        and counts.count("health_headers") + counts.count("health") < HEALTH_RESERVED)
+                        if ((not health_probe and counts.count("headers") >= MAX_HEADER_PARSERS)
+                                or not self._slots.acquire(blocking=False)):
+                            self._reject(conn)
+                            continue
+                        conn.settimeout(remaining)
+                        self._requests[conn] = "health_headers" if health_probe else "headers"
+                        try:
+                            super().process_request(conn, addr)
+                        except BaseException:
+                            self._requests.pop(conn)
+                            self._slots.release()
+                            raise
+
+        def admit(self, conn, kind):
+            with self._changed:
+                if runtime._stop.is_set():
+                    return False
+                counts = tuple(self._requests.values())
+                common_limit = MAX_HTTP_CONNECTIONS - MAX_PENDING_HEADERS - MAX_HEADER_PARSERS - INGEST_RESERVED - HEALTH_RESERVED
+                if kind == "health":
+                    admitted = (
+                        self._requests[conn] == "health_headers"
+                        or counts.count("health_headers") + counts.count("health") < HEALTH_RESERVED
+                    )
+                elif kind == "ingest" and counts.count("ingest") < INGEST_RESERVED:
+                    admitted = True
+                else:
+                    admitted = counts.count("session") + counts.count("ordinary") < common_limit
+                    if kind == "ordinary":
+                        admitted = admitted and counts.count("ordinary") < MAX_UNAUTHENTICATED
+                    elif kind == "ingest":
+                        kind = "session"  # Borrow an available slot from the shared pool.
+                if admitted:
+                    self._requests[conn] = kind
+                return admitted
+
+        def mark_network_only(self, conn):
+            # The notifier guards its remaining settings reads with the stop flag.
+            with self._changed:
+                self._network_only.add(conn)
+                self._changed.notify_all()
 
         def process_request_thread(self, request, client_address):
             try:
                 super().process_request_thread(request, client_address)
             finally:
-                self._slots.release()
+                with self._changed:
+                    self._slots.release()
+                    self._requests.pop(request)
+                    self._network_only.discard(request)
+                    self._changed.notify_all()
+
+        def stop_requests(self):
+            with self._changed:
+                for conn in self._pending:
+                    self.shutdown_request(conn)
+                self._pending.clear()
+                for conn in self._requests:
+                    try:
+                        conn.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                self._changed.wait_for(lambda: self._network_only.issuperset(self._requests))
 
     server = ReusableThreadingHTTPServer((runtime.config.host, runtime.config.port), handler_cls)
+    runtime.server = server
     return server, runtime
 
 
 def main() -> None:
     server, runtime = create_server()
+    shutting_down = False
+
+    def request_shutdown(signum, frame):
+        nonlocal shutting_down
+        if not shutting_down:
+            shutting_down = True
+            threading.Thread(target=server.shutdown, name="http-shutdown", daemon=True).start()
+
+    signal.signal(signal.SIGTERM, request_shutdown)
+    signal.signal(signal.SIGINT, request_shutdown)
     runtime.start_background()
     print(f"[SecWatch Hub] Listening on http://{runtime.config.host}:{runtime.config.port}", flush=True)
     if runtime.generated_password:
@@ -1442,13 +1662,9 @@ def main() -> None:
         )
     try:
         server.serve_forever()
-    except KeyboardInterrupt:
-        pass
     finally:
-        server.shutdown()
         server.server_close()
         runtime.stop()
-        sys.exit(0)
 
 
 if __name__ == "__main__":

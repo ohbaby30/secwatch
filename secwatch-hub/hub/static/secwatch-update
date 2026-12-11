@@ -2,11 +2,17 @@
 """SecWatch Agent manual updater — pulls latest script from Hub, verifies SHA-256 & syntax, and restarts."""
 
 import argparse
+import ast
+from contextlib import contextmanager
 import fcntl
 import hashlib
+import json
 import os
+import re
 import shlex
+import signal
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -19,6 +25,13 @@ from typing import Dict, Optional, Tuple
 ENV_PATH = "/etc/secwatch-agent/agent.env"
 TARGET_PATH = "/opt/secwatch-agent/secwatch_agent.py"
 SERVICE_NAME = "secwatch-agent.service"
+STATE_DIR = "/var/lib/secwatch-agent"
+PENDING_FILE = "update-pending.json"
+AGENT_BACKUP = "secwatch_agent.py.bak"
+UPDATER_BACKUP = "secwatch-update.bak"
+MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024
+DOWNLOAD_TIMEOUT = 30
+READY_TIMEOUT = 90
 
 
 def parse_env_file(path: str) -> Dict[str, str]:
@@ -51,7 +64,35 @@ class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
             return None
         if not same_origin:
             return None
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        redirect = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirect is not None and fp is not None:
+            # urllib would otherwise drain the redirect body without a size limit.
+            fp.close()
+        return redirect
+
+
+def _validate_hub_url(url: str, allow_http: bool) -> None:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme == "http" and not allow_http:
+        raise RuntimeError("Hub 必须使用 HTTPS，HTTP 仅供显式开启的本地测试")
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise RuntimeError("Hub 地址必须是有效的 HTTPS URL")
+
+
+@contextmanager
+def _download_deadline():
+    # The CLI runs this on its main thread. Bound slow headers, redirects and
+    # bodies even when each individual network read makes progress.
+    def expired(_signum, _frame):
+        raise TimeoutError("Hub 下载超过总时限")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, DOWNLOAD_TIMEOUT)
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
 
 
 def download_and_verify(
@@ -60,7 +101,9 @@ def download_and_verify(
     insecure_tls: bool = False,
     *,
     update_self: bool = False,
+    allow_http: bool = False,
 ) -> Tuple[bytes, str]:
+    _validate_hub_url(hub_url, allow_http or os.environ.get("SECWATCH_ALLOW_HTTP") == "1")
     asset = "updater" if update_self else "script"
     url = f"{hub_url.rstrip('/')}/api/v1/agent/{asset}"
     req = urllib.request.Request(
@@ -73,10 +116,21 @@ def download_and_verify(
     )
     ctx = ssl._create_unverified_context() if insecure_tls else None
     opener = urllib.request.build_opener(SameOriginRedirectHandler(), urllib.request.HTTPSHandler(context=ctx))
-    with opener.open(req, timeout=15) as resp:
+    with _download_deadline(), opener.open(req, timeout=10) as resp:
         if resp.status != 200:
             raise RuntimeError(f"Hub 返回状态码 {resp.status}")
-        raw = resp.read()
+        length = resp.headers.get("Content-Length")
+        if length is not None and int(length) > MAX_DOWNLOAD_BYTES:
+            raise RuntimeError(f"Hub 下载超过 {MAX_DOWNLOAD_BYTES} 字节")
+        body = bytearray()
+        while True:
+            chunk = resp.read(min(65536, MAX_DOWNLOAD_BYTES - len(body) + 1))
+            if not chunk:
+                break
+            body.extend(chunk)
+            if len(body) > MAX_DOWNLOAD_BYTES:
+                raise RuntimeError(f"Hub 下载超过 {MAX_DOWNLOAD_BYTES} 字节")
+        raw = bytes(body)
         expected_sha = (resp.headers.get("X-SecWatch-SHA256") or "").strip().lower()
 
     actual_sha = hashlib.sha256(raw).hexdigest()
@@ -88,38 +142,203 @@ def download_and_verify(
     return raw, actual_sha
 
 
-def _replace_script(target_path: str, raw: bytes) -> None:
-    parent = os.path.dirname(os.path.abspath(target_path))
-    with tempfile.NamedTemporaryFile(mode="wb", dir=parent, prefix=".secwatch-update-", delete=False) as fh:
-        tmp_path = fh.name
+def _sync_directory(path: str) -> None:
+    fd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _replace_file(path: str, raw: bytes, mode: int = 0o600) -> None:
+    with tempfile.NamedTemporaryFile(dir=os.path.dirname(os.path.abspath(path)),
+                                     prefix=".secwatch-update-", delete=False) as fh:
         try:
             fh.write(raw)
             fh.flush()
-            os.fchmod(fh.fileno(), 0o755)
+            os.fchmod(fh.fileno(), mode)
             os.fsync(fh.fileno())
-            os.replace(tmp_path, target_path)
+            os.replace(fh.name, path)
+            _sync_directory(path)
         finally:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
+            if os.path.exists(fh.name):
+                os.unlink(fh.name)
+
+
+def _read_file(path: str) -> Optional[bytes]:
+    try:
+        with open(path, "rb") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+
+
+def _digest(raw: Optional[bytes]) -> Optional[str]:
+    return hashlib.sha256(raw).hexdigest() if raw is not None else None
+
+
+def _migrate_legacy_backup(target_path: str, state_dir: str, backup_name: str) -> None:
+    source = target_path + ".bak"
+    try:
+        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return
+    with os.fdopen(fd, "rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid():
+            raise RuntimeError(f"旧备份不是当前用户的普通文件: {source}")
+        destination = os.path.join(state_dir, backup_name)
+        if os.path.exists(destination):
+            destination = os.path.join(state_dir, "legacy-" + backup_name)
+        _replace_file(destination, fh.read())
+    os.unlink(source)
+    _sync_directory(source)
+
+
+def _agent_version(raw: bytes) -> Optional[str]:
+    for node in ast.parse(raw).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "AGENT_VERSION" for target in node.targets
+        ):
+            value = node.value
+            if isinstance(value, ast.Constant) and isinstance(value.value, str):
+                return value.value
+    return None
 
 
 def _service_active() -> bool:
-    result = subprocess.run(
-        ["systemctl", "is-active", "--quiet", SERVICE_NAME],
-        timeout=5, check=False,
-    )
+    result = subprocess.run(["systemctl", "is-active", "--quiet", SERVICE_NAME], timeout=5, check=False)
     return result.returncode == 0
 
 
-def _restart_and_check() -> None:
-    subprocess.run(["systemctl", "restart", SERVICE_NAME], timeout=15, check=True)
-    consecutive_active = 0
-    for _ in range(8):
-        consecutive_active = consecutive_active + 1 if _service_active() else 0
-        if consecutive_active == 3:
-            return
-        time.sleep(1)
-    raise RuntimeError("服务重启后未保持 active")
+def _active_main_pid() -> int:
+    result = subprocess.run(
+        ["systemctl", "show", "--property=ActiveState", "--property=MainPID", SERVICE_NAME],
+        timeout=5, check=True, capture_output=True, text=True,
+    )
+    fields = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    return int(fields.get("MainPID", "0")) if fields.get("ActiveState") == "active" else 0
+
+
+def _read_health(state_dir: str) -> dict:
+    try:
+        with open(os.path.join(state_dir, "health.json"), "rb") as fh:
+            health = json.load(fh)
+            if isinstance(health, dict):
+                return health
+    except (OSError, ValueError):
+        pass
+    return {}
+
+
+def _restart_and_check(state_dir: str, version: Optional[str]) -> bool:
+    started_at = time.time()
+    subprocess.run(["systemctl", "restart", SERVICE_NAME], timeout=30, check=True)
+    if version is None:
+        # Older Agent releases had no readiness record. This fallback is for rollback.
+        consecutive_active = 0
+        for _ in range(8):
+            consecutive_active = consecutive_active + 1 if _service_active() else 0
+            if consecutive_active == 3:
+                return False
+            time.sleep(1)
+        raise RuntimeError("旧版服务重启后未保持 active")
+
+    deadline = time.monotonic() + READY_TIMEOUT
+    pending_report_until = None
+    ready_pid = 0
+    while True:
+        main_pid = _active_main_pid()
+        health = _read_health(state_dir)
+        ready = (main_pid > 0 and health.get("pid") == main_pid and health.get("version") == version
+                 and type(health.get("ts")) in (int, float) and started_at <= health["ts"] <= time.time())
+        now = time.monotonic()
+        if ready:
+            if health.get("reported") is True:
+                return True
+            if main_pid != ready_pid:
+                ready_pid = main_pid
+                pending_report_until = min(deadline, now + 3)
+            if now >= pending_report_until:
+                return False
+        else:
+            ready_pid = 0
+        if now >= deadline:
+            raise RuntimeError("服务重启后未完成首轮本地采集与状态落盘")
+        time.sleep(min(1, deadline - now))
+
+
+def _save_pending(path: str, pending: dict) -> None:
+    _replace_file(path, json.dumps(pending).encode("utf-8"))
+
+
+def _clear_pending(path: str) -> None:
+    os.unlink(path)
+    _sync_directory(path)
+
+
+def _readiness_message(reported: bool) -> str:
+    return "已启动，上报已确认" if reported else "已启动，上报待验证"
+
+
+def _recover_pending(state_dir: str, target_path: str) -> Optional[str]:
+    path = os.path.join(state_dir, PENDING_FILE)
+    raw = _read_file(path)
+    if raw is None:
+        return None
+    pending = json.loads(raw)
+    expected, previous = pending["new_sha"], pending["old_sha"]
+    installed = _digest(_read_file(target_path))
+    if installed not in (expected, previous):
+        raise RuntimeError("待验证更新与当前脚本不一致，请核对安装文件")
+
+    if not pending["rollback"]:
+        if installed == previous:
+            _clear_pending(path)  # Interrupted before replacement.
+            return None
+        try:
+            reported = _restart_and_check(state_dir, pending["version"])
+        except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
+            pending["rollback"] = True
+            _save_pending(path, pending)
+            failure = exc
+        else:
+            _clear_pending(path)
+            return _readiness_message(reported)
+    else:
+        failure = RuntimeError("继续上次中断的更新回退")
+
+    if previous is None:
+        if installed is not None:
+            subprocess.run(["systemctl", "stop", SERVICE_NAME], timeout=30, check=True)
+            os.unlink(target_path)
+            _sync_directory(target_path)
+        _clear_pending(path)
+        raise RuntimeError(f"新版本启动失败，已撤销安装: {failure}") from failure
+
+    backup = _read_file(os.path.join(state_dir, AGENT_BACKUP))
+    if backup is None or _digest(backup) != previous:
+        raise RuntimeError("更新备份缺失或校验失败") from failure
+    if installed != previous:
+        _replace_file(target_path, backup, 0o755)
+    try:
+        _restart_and_check(state_dir, pending["old_version"])
+    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise RuntimeError(f"已还原旧版本文件，但旧服务启动失败: {exc}") from failure
+    _clear_pending(path)
+    raise RuntimeError(f"新版本启动失败，已还原并重启旧版本: {failure}") from failure
+
+
+def _health_version(raw: Optional[bytes]) -> Optional[str]:
+    if raw is not None:
+        try:
+            version = _agent_version(raw)
+        except SyntaxError:
+            return None
+        if version and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+            if tuple(map(int, version.split("."))) >= (2, 2, 0):
+                return version
+    return None
 
 
 def apply_update(
@@ -128,58 +347,79 @@ def apply_update(
     target_path: Optional[str] = None,
     restart_service: bool = True,
     update_self: bool = False,
+    allow_http: bool = False,
 ) -> Tuple[bool, str]:
     """Atomically replace the verified Agent or updater. Return (updated, message)."""
     if target_path is None:
         target_path = os.path.realpath(__file__) if update_self else TARGET_PATH
-    if not os.path.isfile(env_path):
-        raise RuntimeError(f"找不到配置文件: {env_path}")
     env = parse_env_file(env_path)
-    hub_url = env.get("SECWATCH_HUB_URL", "")
-    token = env.get("SECWATCH_TOKEN", "")
-    insecure = env.get("SECWATCH_INSECURE_TLS", "").lower() in {"1", "true", "yes"}
-    if not hub_url or not token:
-        raise RuntimeError("agent.env 缺少 SECWATCH_HUB_URL 或 SECWATCH_TOKEN")
+    state_dir = env.get("SECWATCH_STATE_DIR") or STATE_DIR
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    st = os.stat(state_dir, follow_symlinks=False)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise RuntimeError("更新状态目录必须由当前用户独占")
 
-    parent = os.path.dirname(os.path.abspath(target_path))
-    os.makedirs(parent, exist_ok=True)
-    lock_fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    lock_fd = os.open(os.path.join(state_dir, "update.lock"),
+                      os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        raw, new_sha = download_and_verify(hub_url, token, insecure_tls=insecure, update_self=update_self)
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError("已有 SecWatch 安装或更新正在运行") from exc
+
+        env = parse_env_file(env_path)
+        hub_url = env.get("SECWATCH_HUB_URL", "")
+        token = env.get("SECWATCH_TOKEN", "")
+        insecure = env.get("SECWATCH_INSECURE_TLS", "").lower() in {"1", "true", "yes"}
+        allow_http = allow_http or env.get("SECWATCH_ALLOW_HTTP") == "1" or os.environ.get("SECWATCH_ALLOW_HTTP") == "1"
+        if not hub_url or not token:
+            raise RuntimeError("agent.env 缺少 SECWATCH_HUB_URL 或 SECWATCH_TOKEN")
+        _validate_hub_url(hub_url, allow_http)
+        pending_path = os.path.join(state_dir, PENDING_FILE)
         restart_service = restart_service and not update_self
-        old = None
-        if os.path.isfile(target_path):
-            with open(target_path, "rb") as fh:
-                old = fh.read()
-            if hashlib.sha256(old).hexdigest() == new_sha:
-                if restart_service and not _service_active():
-                    _restart_and_check()
-                    return False, f"已是最新版本 ({new_sha[:12]})，已重新启动服务。"
-                return False, f"已是最新版本 ({new_sha[:12]})。"
+        recovered = _recover_pending(state_dir, TARGET_PATH if update_self else target_path)
+        if recovered is not None:
+            # Complete the interrupted Agent update even if the Hub is offline.
+            if not update_self:
+                return True, f"已完成待验证更新，{recovered}。"
+            print(f"[SecWatch] 已完成待验证 Agent 更新，{recovered}。")
 
-        backup_path = target_path + ".bak"
+        # An older updater creates executable backups beside the installed programs.
+        if update_self:
+            _migrate_legacy_backup(target_path, state_dir, UPDATER_BACKUP)
+        else:
+            _migrate_legacy_backup(target_path, state_dir, AGENT_BACKUP)
+            if target_path == TARGET_PATH:
+                _migrate_legacy_backup(os.path.realpath(__file__), state_dir, UPDATER_BACKUP)
+
+        raw, new_sha = download_and_verify(hub_url, token, insecure_tls=insecure,
+                                           update_self=update_self, allow_http=allow_http)
+        old = _read_file(target_path)
+        old_sha = _digest(old)
+        if old_sha == new_sha:
+            if restart_service and not _service_active():
+                reported = _restart_and_check(state_dir, _health_version(raw))
+                return False, f"已是最新版本 ({new_sha[:12]})，已重新启动服务，{_readiness_message(reported)}。"
+            return False, f"已是最新版本 ({new_sha[:12]})。"
+
+        version = _health_version(raw) if restart_service else None
+        if restart_service and version is None:
+            raise RuntimeError("下载的 Agent 版本缺少本地就绪协议，请先升级 Hub")
+        os.makedirs(os.path.dirname(os.path.abspath(target_path)), exist_ok=True)
         if old is not None:
-            _replace_script(backup_path, old)
-        _replace_script(target_path, raw)
+            backup = UPDATER_BACKUP if update_self else AGENT_BACKUP
+            _replace_file(os.path.join(state_dir, backup), old)
 
+        if restart_service:
+            _save_pending(pending_path, {
+                "new_sha": new_sha, "old_sha": old_sha, "version": version,
+                "old_version": _health_version(old), "rollback": False,
+            })
+        _replace_file(target_path, raw, 0o755)
         if not restart_service:
             return True, f"已更新到 {new_sha[:12]}。"
-        try:
-            _restart_and_check()
-        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
-            if old is None:
-                os.unlink(target_path)
-                raise RuntimeError(f"新版本启动失败，已撤销安装: {exc}") from exc
-            with open(backup_path, "rb") as backup:
-                _replace_script(target_path, backup.read())
-            try:
-                _restart_and_check()
-            except (RuntimeError, OSError, subprocess.SubprocessError) as rollback_error:
-                raise RuntimeError(f"已还原旧版本文件，但旧服务启动失败: {rollback_error}") from exc
-            raise RuntimeError(f"新版本启动失败，已还原并重启旧版本: {exc}") from exc
-
-        return True, f"已更新到 {new_sha[:12]} 并成功重启 {SERVICE_NAME}。"
+        result = _recover_pending(state_dir, target_path)
+        return True, f"已更新到 {new_sha[:12]}，{result}。"
     finally:
         os.close(lock_fd)
 
@@ -187,12 +427,13 @@ def apply_update(
 def main() -> None:
     parser = argparse.ArgumentParser(description="更新 SecWatch Agent 或更新器")
     parser.add_argument("--update-self", action="store_true", help="仅更新 secwatch-update")
+    parser.add_argument("--allow-http", action="store_true", help="允许明文 HTTP，仅供本地测试")
     args = parser.parse_args()
     if os.geteuid() != 0:
         print("请使用 root 或 sudo 运行: sudo secwatch-update", file=sys.stderr)
         sys.exit(1)
     try:
-        _, msg = apply_update(update_self=args.update_self)
+        _, msg = apply_update(update_self=args.update_self, allow_http=args.allow_http)
         print(f"[SecWatch] {msg}")
     except Exception as exc:
         print(f"[SecWatch] 更新失败: {exc}", file=sys.stderr)

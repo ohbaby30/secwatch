@@ -745,7 +745,7 @@
               </div>
               <div style="display:flex;gap:6px">
                 <button id="btn-cancel-traffic" class="btn btn-sm" type="button">取消</button>
-                <button class="btn btn-sm btn-primary" type="submit">保存配额</button>
+                <button id="btn-save-traffic" class="btn btn-sm btn-primary" type="submit">保存配额</button>
               </div>
             </div>
           </form>
@@ -773,7 +773,7 @@
       <div id="tab-notify" class="hidden">
         <form id="form-notify">
           <div class="field">
-            <label>Telegram Bot Token（留空不改或清空以关闭）</label>
+            <label>Telegram Bot Token（清空可关闭）</label>
             <input id="n-tg-token" class="input" type="password" placeholder="123456:ABC-DEF...">
             <div id="n-tg-hint" class="muted" style="margin-top:4px"></div>
           </div>
@@ -784,6 +784,14 @@
           <div class="field">
             <label><input id="n-tg-interactive" type="checkbox"> 启用 Telegram 交互按钮和命令</label>
           </div>
+          <div class="field">
+            <label><input id="n-tg-group-actions" type="checkbox"> 允许在 Telegram 群聊中处理告警和加白</label>
+          </div>
+          <div class="field">
+            <label for="n-tg-users">允许操作的 Telegram 用户 ID（逗号分隔，留空不限制）</label>
+            <input id="n-tg-users" class="input" type="text">
+          </div>
+          <div id="n-tg-polling" class="muted" role="status"></div>
           <div class="field">
             <label>通用 Webhook URL（可选，已脱敏只写不回显）</label>
             <input id="n-webhook" class="input" type="password" placeholder="https://...">
@@ -797,6 +805,7 @@
             <button class="btn btn-primary" type="submit">保存推送配置</button>
             <button id="btn-test-notify" class="btn" type="button">发送测试告警</button>
           </div>
+          <div id="notify-last-result" class="muted" style="margin-top:8px"></div>
           <div id="notify-test-result" class="muted" style="margin-top:8px"></div>
         </form>
       </div>
@@ -876,6 +885,8 @@
     managedNodes: [],
     draggingNodeId: "",
     editingTrafficNodeId: null,
+    trafficEditorVersion: 0,
+    totpSetupToken: "",
   };
 
   const $ = (id) => document.getElementById(id);
@@ -959,8 +970,10 @@
       throw new Error("未登录");
     }
     const data = await resp.json().catch(() => ({}));
+    if (sessionVersion !== state.sessionVersion) throw new Error("会话已变更");
     if (!resp.ok) {
       const error = new Error(data.error || `请求失败 (${resp.status})`);
+      error.status = resp.status;
       error.totpRequired = data.totp_required === true;
       throw error;
     }
@@ -976,6 +989,15 @@
     syncEventSelection();
     if (state.sse) { state.sse.close(); state.sse = null; }
     if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    $("drawer-backdrop").classList.add("hidden");
+    $("modal-backdrop").classList.add("hidden");
+    state.currentEvent = null;
+    parkTrafficBox(true);
+    hideInstallCmd();
+    clearTotpSetup();
+    for (const id of ["twofa-dis-pw", "twofa-dis-code", "login-totp", "n-tg-token", "n-webhook", "pw-old", "pw-new"]) {
+      $(id).value = "";
+    }
     $("app-screen").classList.add("hidden");
     $("login-screen").classList.remove("hidden");
   }
@@ -1580,6 +1602,9 @@
     if (hide && trafficBox) {
       trafficBox.classList.add("hidden");
       state.editingTrafficNodeId = null;
+      state.trafficEditorVersion++;
+      $("nt-node-id").value = "";
+      $("btn-save-traffic").disabled = false;
     }
   }
 
@@ -1673,6 +1698,8 @@
         $("nt-cal-gb").value = "";
         $("nt-reset-now").checked = false;
         state.editingTrafficNodeId = node.id;
+        state.trafficEditorVersion++;
+        $("btn-save-traffic").disabled = false;
         mountTrafficBoxUnder(node.id, true);
       });
     });
@@ -1721,7 +1748,7 @@
     const installerUrl = shellQuote(hubOrigin + "/api/v1/agent/install");
     const cmd = [
       `( secwatch_token=${shellQuote(token)};`,
-      `secwatch_installer=$(printf 'Authorization: Bearer %s\\n' "$secwatch_token" | curl -fsS --header @- ${installerUrl}) &&`,
+      `secwatch_installer=$(printf 'Authorization: Bearer %s\\n' "$secwatch_token" | curl -q -fsS --proto '=https' --header @- -- ${installerUrl}) &&`,
       `printf '%s\\n' "$secwatch_token" | sudo bash -c "$secwatch_installer" secwatch-install --hub ${shellQuote(hubOrigin)} --token-stdin --name ${shellQuote(nodeName)} )`,
     ].join(" ");
     state.pendingToken = { nodeId, lastSeenAt };
@@ -1763,9 +1790,35 @@
     $("n-tg-hint").textContent = data.has_telegram_token ? `当前已配置 (${data.telegram_bot_token_masked})` : "未配置";
     $("n-tg-chat").value = data.telegram_chat_id || "";
     $("n-tg-interactive").checked = data.telegram_interactive;
+    $("n-tg-group-actions").checked = data.telegram_group_actions;
+    $("n-tg-users").value = data.telegram_allowed_user_ids || "";
+    const polling = data.telegram_polling || {};
+    const pollingLabel = {
+      idle: "等待轮询",
+      disabled: "未启用或尚未配置",
+      ok: "连接正常",
+      conflict: "HTTP 409，检查是否有其他实例或已配置 Telegram webhook",
+      error: "轮询或处理失败，正在重试",
+    }[polling.status] || "等待轮询";
+    $("n-tg-polling").textContent = "Telegram 轮询 · " + pollingLabel;
+    const lastDelivery = data.last_delivery || {};
+    $("notify-last-result").textContent = lastDelivery.at
+      ? "最近投递 · " + fmtTime(lastDelivery.at) + " · " + Object.entries(lastDelivery.channels)
+          .map(([channel, status]) => `${channel} ${status === "ok" ? "成功" : "失败 (" + status + ")"}`).join(" / ")
+      : "";
     $("n-webhook").value = data.has_webhook_url ? "__KEEP__" : "";
     $("n-webhook-hint").textContent = data.has_webhook_url ? `当前已配置 (${data.webhook_url_masked})` : "未配置";
     $("n-cooldown").value = String(data.notify_cooldown_seconds ?? 300);
+  }
+
+  function clearTotpSetup() {
+    state.totpSetupToken = "";
+    $("twofa-setup-box").classList.add("hidden");
+    $("twofa-secret-txt").textContent = "";
+    $("twofa-enable-code").value = "";
+    $("twofa-qr-img").removeAttribute("src");
+    $("twofa-qr-img").classList.add("hidden");
+    $("twofa-qr-hint").textContent = "";
   }
 
   async function loadAccountSecurity() {
@@ -1778,7 +1831,7 @@
     $("twofa-badge").className = `badge ${enabled ? "st-resolved" : "st-ignored"}`;
     $("twofa-off-box").classList.toggle("hidden", enabled);
     $("twofa-on-box").classList.toggle("hidden", !enabled);
-    $("twofa-setup-box").classList.add("hidden");
+    clearTotpSetup();
 
     const rows = hist.history || [];
     const box = $("login-history-list");
@@ -2012,8 +2065,13 @@
   });
 
   $("btn-2fa-setup").addEventListener("click", async () => {
+    const setupButton = $("btn-2fa-setup");
+    if (setupButton.disabled) return;
+    setupButton.disabled = true;
+    clearTotpSetup();
     try {
       const res = await api("/api/auth/2fa/setup", { method: "POST" });
+      state.totpSetupToken = res.setup_token;
       $("twofa-secret-txt").textContent = res.secret;
       const img = $("twofa-qr-img");
       const hint = $("twofa-qr-hint");
@@ -2028,6 +2086,8 @@
       $("twofa-setup-box").classList.remove("hidden");
     } catch (err) {
       showToast(err.message);
+    } finally {
+      setupButton.disabled = false;
     }
   });
   $("btn-copy-2fa-secret").addEventListener("click", async () => {
@@ -2039,13 +2099,17 @@
     try {
       await api("/api/auth/2fa/enable", {
         method: "POST",
-        body: JSON.stringify({ code: $("twofa-enable-code").value.trim() }),
+        body: JSON.stringify({
+          code: $("twofa-enable-code").value.trim(),
+          setup_token: state.totpSetupToken,
+        }),
       });
       $("twofa-enable-code").value = "";
       $("modal-backdrop").classList.add("hidden");
       showLogin();
       showToast("两步验证已开启，请重新登录");
     } catch (err) {
+      if (err.status === 409) clearTotpSetup();
       showToast(err.message);
     }
   });
@@ -2092,7 +2156,10 @@
   $("form-node-traffic").addEventListener("submit", async (e) => {
     e.preventDefault();
     const nid = $("nt-node-id").value;
-    if (!nid) return;
+    const button = $("btn-save-traffic");
+    if (!nid || button.disabled) return;
+    const editorVersion = state.trafficEditorVersion;
+    button.disabled = true;
     try {
       await api(`/api/nodes/${nid}/traffic`, {
         method: "PUT",
@@ -2104,11 +2171,15 @@
           reset_usage: $("nt-reset-now").checked,
         }),
       });
-      parkTrafficBox(true);
-      showToast("流量配额设置已保存");
+      if (editorVersion === state.trafficEditorVersion) {
+        parkTrafficBox(true);
+        showToast("流量配额设置已保存");
+      }
       await Promise.all([loadNodesManage(), loadSummary()]);
     } catch (err) {
-      showToast(err.message);
+      if (editorVersion === state.trafficEditorVersion) showToast(err.message);
+    } finally {
+      if (editorVersion === state.trafficEditorVersion) button.disabled = false;
     }
   });
 
@@ -2135,18 +2206,24 @@
 
   $("form-notify").addEventListener("submit", async (e) => {
     e.preventDefault();
-    await api("/api/settings/notifications", {
-      method: "PUT",
-      body: JSON.stringify({
-        telegram_bot_token: $("n-tg-token").value.trim(),
-        telegram_chat_id: $("n-tg-chat").value.trim(),
-        telegram_interactive: $("n-tg-interactive").checked,
-        webhook_url: $("n-webhook").value.trim(),
-        notify_cooldown_seconds: Number($("n-cooldown").value || 300),
-      }),
-    });
-    await loadNotifySettings();
-    showToast("推送设置已保存");
+    try {
+      await api("/api/settings/notifications", {
+        method: "PUT",
+        body: JSON.stringify({
+          telegram_bot_token: $("n-tg-token").value.trim(),
+          telegram_chat_id: $("n-tg-chat").value.trim(),
+          telegram_interactive: $("n-tg-interactive").checked,
+          telegram_group_actions: $("n-tg-group-actions").checked,
+          telegram_allowed_user_ids: $("n-tg-users").value.trim(),
+          webhook_url: $("n-webhook").value.trim(),
+          notify_cooldown_seconds: Number($("n-cooldown").value || 300),
+        }),
+      });
+      await loadNotifySettings();
+      showToast("推送设置已保存");
+    } catch (err) {
+      showToast(err.message);
+    }
   });
 
   $("btn-test-notify").addEventListener("click", async () => {

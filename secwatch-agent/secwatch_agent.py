@@ -3,6 +3,7 @@
 
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
+import fcntl
 import glob
 import hashlib
 import ipaddress
@@ -14,6 +15,7 @@ import selectors
 import shutil
 import socket
 import ssl
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,8 +26,10 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "2.0.1"
+AGENT_VERSION = "2.2.0"
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
+MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
+MAX_FIM_SCAN_BYTES = 8 * 1024 * 1024
 MAX_EVENTS_PER_REQUEST = 200
 MAX_EVENT_BATCH_BYTES = 1024 * 1024
 MAX_LOG_LINE_BYTES = 64 * 1024
@@ -196,6 +200,32 @@ def parse_host_port(endpoint: str) -> Tuple[str, int]:
     return ep, 0
 
 
+def _safe_utf8(text: str) -> str:
+    try:
+        return text.encode("utf-8", errors="surrogateescape").decode("utf-8", errors="replace")
+    except UnicodeEncodeError:
+        return re.sub(r"[\ud800-\udfff]", "\ufffd", text)
+
+
+_PATH_BYTES_PREFIX = "fs-bytes:"
+
+
+def _state_path(path: str) -> str:
+    # Keep distinct filenames distinct even if their display names use U+FFFD.
+    if path != _safe_utf8(path) or path.startswith(_PATH_BYTES_PREFIX):
+        return _PATH_BYTES_PREFIX + os.fsencode(path).hex()
+    return path
+
+
+def _original_path(key: str) -> str:
+    if key.startswith(_PATH_BYTES_PREFIX):
+        try:
+            return os.fsdecode(bytes.fromhex(key[len(_PATH_BYTES_PREFIX):]))
+        except ValueError:
+            pass
+    return key
+
+
 def _sync_directory(path: str) -> None:
     fd = os.open(os.path.dirname(os.path.abspath(path)), os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -248,7 +278,7 @@ class StateStore:
 
     def save(self) -> None:
         current = self._serialize()
-        if current != self._saved:
+        if current != self._saved or not os.path.isfile(self.path):
             _atomic_write(self.path, lambda fh: fh.write(current))
             self._saved = current
 
@@ -262,8 +292,8 @@ class StateStore:
         self._next_prune = now + CURSOR_PRUNE_INTERVAL
         files = self.data.get("files", {})
         journal_keys = set(self.data) | set(self.journal_failures) | set(self.data.get("journal_positions", {}))
-        active_keys = {f"journal_frp_{unit}_cursor" for unit in units}
-        missing_files = {path for path in files if not os.path.exists(path)}
+        active_keys = {f"journal_frp_{_state_path(unit)}_cursor" for unit in units}
+        missing_files = {key for key in files if not os.path.exists(_original_path(key))}
         missing_units = {key for key in journal_keys - active_keys if key.startswith("journal_frp_")}
         for path in missing_files & self._missing:
             del files[path]
@@ -322,7 +352,8 @@ def read_incremental_lines(
 ) -> Tuple[List[str], bool]:
     """Tail complete lines from the open file and detect rotation or truncation."""
     files_state = state.data.setdefault("files", {})
-    prev = files_state.get(path)
+    key = _state_path(path)
+    prev = files_state.get(key)
     try:
         with open(path, "rb") as fh:
             st = os.fstat(fh.fileno())
@@ -333,24 +364,34 @@ def read_incremental_lines(
             else:
                 offset = int(prev.get("offset", 0))
                 same_file = prev.get("inode") == st.st_ino and prev.get("device", st.st_dev) == st.st_dev
-                if not same_file:
+                fingerprint = prev.get("fingerprint")
+                reset = (not same_file or offset > st.st_size or
+                         (fingerprint and fingerprint != _file_fingerprint(fh, offset)))
+                if reset:
                     # logrotate commonly leaves the previous uncompressed file at .1.
                     try:
                         with open(path + ".1", "rb") as rotated:
                             old = os.fstat(rotated.fileno())
-                            if (prev.get("inode") == old.st_ino and
-                                    prev.get("device", old.st_dev) == old.st_dev and offset <= old.st_size):
+                            old_inode = (prev.get("inode") == old.st_ino and
+                                         prev.get("device", old.st_dev) == old.st_dev)
+                            if offset <= old.st_size and (
+                                (same_file and fingerprint and fingerprint == _file_fingerprint(rotated, offset))
+                                or (not same_file and old_inode)
+                            ):
                                 lines, _, truncated = _read_log_batch(rotated, old.st_size, offset, max_lines)
+                            elif same_file:
+                                print(f"[SecWatch Agent] 无法验证轮转副本，可能有日志缺口: {_safe_utf8(path)}",
+                                      file=sys.stderr, flush=True)
                     except OSError:
-                        pass
-                if (not same_file or offset > st.st_size or
-                        (prev.get("fingerprint") and prev["fingerprint"] != _file_fingerprint(fh, offset))):
+                        if same_file:
+                            print(f"[SecWatch Agent] 无法读取轮转副本，可能有日志缺口: {_safe_utf8(path)}",
+                                  file=sys.stderr, flush=True)
                     offset = 0
                 if len(lines) < max_lines:
                     fresh, offset, hit_fuse = _read_log_batch(fh, st.st_size, offset, max_lines - len(lines))
                     lines.extend(fresh)
                     truncated = truncated or hit_fuse
-            files_state[path] = {
+            files_state[key] = {
                 "device": st.st_dev, "inode": st.st_ino, "offset": offset,
                 "fingerprint": _file_fingerprint(fh, offset),
             }
@@ -581,7 +622,7 @@ def _read_journal(
         return None, False
     if records:
         last = records[-1]
-        state.data[key] = last["__CURSOR"]
+        state.data[key] = _safe_utf8(last["__CURSOR"])
         try:
             realtime = int(last.get("__REALTIME_TIMESTAMP", 0))
         except (TypeError, ValueError):
@@ -664,6 +705,7 @@ def collect_ssh_auth(state: StateStore, max_lines: int) -> List[Dict[str, Any]]:
     return events
 
 
+HOME_AUTHORIZED_KEYS_PATTERN = "/home/*/.ssh/authorized_keys"
 DEFAULT_FIM_PATTERNS = (
     "/etc/passwd",
     "/etc/group",
@@ -673,7 +715,7 @@ DEFAULT_FIM_PATTERNS = (
     "/etc/ssh/sshd_config",
     "/etc/ssh/sshd_config.d/*.conf",
     "/root/.ssh/authorized_keys",
-    "/home/*/.ssh/authorized_keys",
+    HOME_AUTHORIZED_KEYS_PATTERN,
     "/etc/crontab",
     "/etc/cron.d/*",
     "/var/spool/cron/crontabs/*",
@@ -682,123 +724,153 @@ DEFAULT_FIM_PATTERNS = (
 )
 
 
-def _sha256_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        while True:
-            chunk = fh.read(65536)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
+def _open_fim_file(path: str) -> int:
+    if not os.path.isabs(path):
+        path = os.path.join(os.getcwd(), path)
+    parts = [part for part in path.split("/") if part and part != "."]
+    if not parts or ".." in parts:
+        raise OSError("invalid FIM path")
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open("/", dir_flags)
+    try:
+        for part in parts[:-1]:
+            child = os.open(part, dir_flags, dir_fd=parent)
+            os.close(parent)
+            parent = child
+        return os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY,
+                       dir_fd=parent)
+    finally:
+        os.close(parent)
+
+
+def _fim_candidates(pattern: str) -> Iterable[str]:
+    if pattern != HOME_AUTHORIZED_KEYS_PATTERN:
+        yield from glob.iglob(pattern)
+        return
+    try:
+        fd = os.open("/home", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            users = os.listdir(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        return
+    for user in users:
+        if not user.startswith("."):
+            yield os.path.join("/home", user, ".ssh", "authorized_keys")
+
+
+def _sha256_fd(fd: int, size: int) -> str:
+    digest = hashlib.sha256()
+    remaining = size
+    while remaining:
+        chunk = os.read(fd, min(65536, remaining))
+        if not chunk:
+            return ""
+        digest.update(chunk)
+        remaining -= len(chunk)
+    return digest.hexdigest()
+
+
+def _fim_event(ts: int, path: str, title: str, summary: str, raw: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "rule_id": "FIM-201", "ts": ts, "severity": "high", "category": "fim",
+        "title": f"{title}: {path}", "summary": summary, "src_ip": "",
+        "target": path, "count": 1, "raw": {"path": path, **raw},
+    }
 
 
 def collect_fim(
     state: StateStore,
     patterns: Iterable[str] = DEFAULT_FIM_PATTERNS,
 ) -> List[Dict[str, Any]]:
-    """Fast stat-first FIM check. Never reads or leaks sensitive file contents."""
+    """Track file metadata and bounded hashes without following symbolic links."""
     ts = int(time.time())
     baseline: Dict[str, Dict[str, Any]] = state.data.setdefault("fim", {})
-    is_initial = len(baseline) == 0
-
-    current_paths: Set[str] = set()
-    for pat in patterns:
-        for p in glob.glob(pat):
-            if os.path.isfile(p):
-                current_paths.add(p)
-
+    is_initial = not state.data.get("fim_initialized", bool(baseline))
+    candidates = {path for pattern in patterns for path in _fim_candidates(pattern)}
     events: List[Dict[str, Any]] = []
     new_baseline: Dict[str, Dict[str, Any]] = {}
+    remaining = MAX_FIM_SCAN_BYTES
 
-    for path in sorted(current_paths):
+    for path in sorted(candidates):
+        key = _state_path(path)
+        display = _safe_utf8(path)
+        prev = baseline.get(key)
         try:
-            st = os.stat(path)
+            fd = _open_fim_file(path)
         except OSError:
             continue
-        mtime_ns = int(st.st_mtime_ns)
-        size = int(st.st_size)
-        mode = oct(st.st_mode & 0o777)
-        prev = baseline.get(path)
-
-        # Fast-path: if mtime & size unchanged, skip hashing
-        if prev and prev.get("mtime_ns") == mtime_ns and prev.get("size") == size:
-            file_hash = prev.get("sha256", "")
-            if prev.get("mode") != mode and not is_initial:
-                events.append({
-                    "rule_id": "FIM-201",
-                    "ts": ts,
-                    "severity": "high",
-                    "category": "fim",
-                    "title": f"关键文件权限变更: {path}",
-                    "summary": f"权限从 {prev.get('mode')} 变更为 {mode}",
-                    "src_ip": "",
-                    "target": path,
-                    "count": 1,
-                    "raw": {"path": path, "change": "chmod", "old_mode": prev.get("mode"), "new_mode": mode},
-                })
-        else:
-            try:
-                file_hash = _sha256_file(path)
-            except OSError:
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
                 continue
-            if not is_initial:
-                if prev is None:
-                    events.append({
-                        "rule_id": "FIM-201",
-                        "ts": ts,
-                        "severity": "high",
-                        "category": "fim",
-                        "title": f"新增关键持久化/配置文件: {path}",
-                        "summary": f"检测到新文件 {path} (mode={mode}, size={size})",
-                        "src_ip": "",
-                        "target": path,
-                        "count": 1,
-                        "raw": {"path": path, "change": "created", "sha256": file_hash[:16], "mode": mode},
-                    })
-                elif prev.get("sha256") != file_hash:
-                    events.append({
-                        "rule_id": "FIM-201",
-                        "ts": ts,
-                        "severity": "high",
-                        "category": "fim",
-                        "title": f"关键文件被修改: {path}",
-                        "summary": f"文件 {path} 校验和已变化 ({prev.get('sha256', '')[:12]} -> {file_hash[:12]})",
-                        "src_ip": "",
-                        "target": path,
-                        "count": 1,
-                        "raw": {
-                            "path": path,
-                            "change": "modified",
-                            "old_sha256": prev.get("sha256", "")[:16],
-                            "new_sha256": file_hash[:16],
-                            "mode": mode,
-                        },
-                    })
+            size = st.st_size
+            mode = oct(st.st_mode & 0o777)
+            record = {"mtime_ns": st.st_mtime_ns, "size": size, "mode": mode,
+                      "ctime_ns": st.st_ctime_ns, "inode": st.st_ino, "device": st.st_dev}
+            unchanged = prev and prev.get("mtime_ns") == st.st_mtime_ns and prev.get("size") == size
+            oversized = size > MAX_FIM_FILE_BYTES
+            old_hash = prev.get("sha256", "") if prev else ""
+            if oversized:
+                file_hash = ""
+                if not unchanged or old_hash:
+                    print(f"[SecWatch Agent] FIM 文件超过 {MAX_FIM_FILE_BYTES} 字节，跳过哈希: {display}",
+                          file=sys.stderr, flush=True)
+            elif unchanged and old_hash and all(prev.get(field, record[field]) == record[field]
+                                               for field in ("ctime_ns", "inode", "device")):
+                file_hash = old_hash
+            elif size <= remaining:
+                remaining -= size
+                file_hash = _sha256_fd(fd, size)
+                after = os.fstat(fd)
+                if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (size, st.st_mtime_ns, st.st_ctime_ns):
+                    file_hash = ""
+            else:
+                file_hash = ""
+            if not file_hash and not oversized:
+                # Retain the last verified baseline until a later scan can hash this file.
+                if prev is not None:
+                    new_baseline[key] = prev
+                elif is_initial:
+                    new_baseline[key] = {**record, "sha256": "", "hash_pending": True}
+                continue
+        except OSError:
+            if prev is not None:
+                new_baseline[key] = prev
+            continue
+        finally:
+            os.close(fd)
 
-        new_baseline[path] = {
-            "mtime_ns": mtime_ns,
-            "size": size,
-            "mode": mode,
-            "sha256": file_hash,
-        }
+        if not is_initial:
+            limit_note = "，文件超限，未计算哈希" if oversized else ""
+            if prev is None:
+                events.append(_fim_event(ts, display, "新增关键持久化/配置文件",
+                                         f"检测到新文件 (mode={mode}, size={size}){limit_note}",
+                                         {"change": "created", "sha256": file_hash[:16], "mode": mode}))
+            elif ((file_hash != old_hash and not (prev.get("hash_pending") and unchanged))
+                  or (oversized and not unchanged)):
+                summary = (f"文件元数据变化{limit_note}" if oversized else
+                           f"文件校验和已变化 ({old_hash[:12]} -> {file_hash[:12]})")
+                events.append(_fim_event(ts, display, "关键文件被修改", summary, {
+                    "change": "modified", "old_sha256": old_hash[:16],
+                    "new_sha256": file_hash[:16], "mode": mode,
+                }))
+            elif prev.get("mode") != mode:
+                events.append(_fim_event(ts, display, "关键文件权限变更",
+                                         f"权限从 {prev.get('mode')} 变更为 {mode}{limit_note}",
+                                         {"change": "chmod", "old_mode": prev.get("mode"), "new_mode": mode}))
+
+        new_baseline[key] = {**record, "sha256": file_hash}
 
     if not is_initial:
-        for old_path in sorted(set(baseline.keys()) - set(new_baseline.keys())):
-            events.append({
-                "rule_id": "FIM-201",
-                "ts": ts,
-                "severity": "high",
-                "category": "fim",
-                "title": f"关键文件被删除: {old_path}",
-                "summary": f"受监控文件 {old_path} 已不存在",
-                "src_ip": "",
-                "target": old_path,
-                "count": 1,
-                "raw": {"path": old_path, "change": "deleted"},
-            })
+        for key in sorted(baseline.keys() - new_baseline.keys()):
+            display = _safe_utf8(_original_path(key))
+            events.append(_fim_event(ts, display, "关键文件被删除", "受监控的普通文件已不存在或无法安全打开",
+                                     {"change": "deleted"}))
 
     state.data["fim"] = new_baseline
+    state.data["fim_initialized"] = True
     return events
 
 
@@ -812,8 +884,8 @@ def _read_ephemeral_port_range(
         if len(parts) >= 2:
             low = int(parts[0])
             high = int(parts[1])
-            if 1024 <= low < high <= 65535:
-                return low, max(high, 65535)
+            if 1 <= low <= high <= 65535:
+                return low, high
     except (OSError, ValueError):
         pass
     return 32768, 65535
@@ -837,29 +909,31 @@ def parse_ss_output(
         if not match:
             continue
         proto, status, local_ep, peer_ep, proc_name, pid = match.groups()
-        host, port = parse_host_port(local_ep)
+        host, port = parse_host_port(_safe_utf8(local_ep))
+        proc_name = _safe_utf8(proc_name or "")
+        watched_service = proc_name.lower() in watch_services
         if status == "LISTEN":
             listening.append({
                 "proto": proto, "host": host, "port": port,
                 "process": proc_name or "", "pid": int(pid) if pid else 0,
             })
-            if (proc_name or "").lower() in watch_services and port > 0:
+            if watched_service and port > 0:
                 watched_listen_ports.add((proto, port))
         elif proto == "udp" and status == "UNCONN":
             _, peer_port = parse_host_port(peer_ep)
             is_wildcard_peer = peer_port == 0 and (peer_ep.endswith(":*") or peer_ep in {"*", "*:*"})
             if port <= 0 or not is_wildcard_peer:
                 continue
-            if port not in watch_ports and ephem_low <= port <= ephem_high:
+            if not watched_service and port not in watch_ports and ephem_low <= port <= ephem_high:
                 continue
             listening.append({
                 "proto": proto, "host": host, "port": port,
                 "process": proc_name or "", "pid": int(pid) if pid else 0,
             })
-            if (proc_name or "").lower() in watch_services:
+            if watched_service:
                 watched_listen_ports.add((proto, port))
         elif status == "ESTAB" and 1 <= port <= 65535:
-            peer, _ = parse_host_port(peer_ep)
+            peer, _ = parse_host_port(_safe_utf8(peer_ep))
             established.append((proto, port, peer, proc_name or f"port-{port}"))
 
     for proto, port, peer, service in established:
@@ -887,7 +961,7 @@ def scan_proc_anomalies(
         return events
 
     for entry in os.listdir(proc_root):
-        if not entry.isdigit():
+        if not entry.isascii() or not entry.isdigit():
             continue
         pid_dir = os.path.join(proc_root, entry)
         exe_path = ""
@@ -909,6 +983,7 @@ def scan_proc_anomalies(
             if orig_path.startswith(system_prefixes) and os.path.exists(orig_path):
                 is_deleted = False
 
+        exe_path = _safe_utf8(exe_path)
         if is_tmp_exec or is_deleted:
             events.append({
                 "rule_id": "PROC-301",
@@ -1093,9 +1168,9 @@ def parse_web_lines(lines: Iterable[str], now: Optional[int] = None) -> List[Dic
             try:
                 obj = json.loads(line_s)
                 req = obj.get("request") if isinstance(obj.get("request"), dict) else {}
-                remote = str(req.get("remote_ip") or req.get("client_ip") or "")
+                remote = _safe_utf8(str(req.get("client_ip") or req.get("remote_ip") or ""))
                 src_ip, _ = parse_host_port(remote) if ":" in remote and not remote.count(":") > 1 else (remote, 0)
-                uri = str(req.get("uri") or "")
+                uri = _safe_utf8(str(req.get("uri") or ""))
                 status = int(obj.get("status") or 0)
             except Exception:
                 continue
@@ -1117,8 +1192,10 @@ def parse_web_lines(lines: Iterable[str], now: Optional[int] = None) -> List[Dic
             if len(b["uris"]) < 5:
                 b["uris"].append(uri[:120])
         elif any(pat in uri_lower for pat in WEB_SENSITIVE_PATHS):
-            b = sensitive_agg.setdefault(src_ip, {"count": 0, "uris": []})
+            b = sensitive_agg.setdefault(src_ip, {"count": 0, "uris": [], "statuses": set()})
             b["count"] += 1
+            if 100 <= status <= 599:
+                b["statuses"].add(status)
             if len(b["uris"]) < 5:
                 b["uris"].append(uri[:120])
 
@@ -1151,7 +1228,11 @@ def parse_web_lines(lines: Iterable[str], now: Optional[int] = None) -> List[Dic
             "src_ip": src_ip,
             "target": info["uris"][0],
             "count": info["count"],
-            "raw": {"uris": info["uris"]},
+            "raw": {
+                "uris": info["uris"],
+                "statuses": sorted(info["statuses"]),
+                "has_success": any(200 <= status < 400 for status in info["statuses"]),
+            },
         })
 
     for src_ip, cnt in err_agg.items():
@@ -1189,6 +1270,7 @@ def collect_web(state: StateStore, config: AgentConfig) -> Tuple[List[Dict[str, 
     for path in logs:
         lines, truncated = read_incremental_lines(path, state, config.max_lines_per_tick)
         if truncated:
+            path = _safe_utf8(path)
             events.append({
                 "rule_id": "AGENT-801",
                 "ts": int(time.time()),
@@ -1542,12 +1624,12 @@ def collect_frp(
         for unit in units:
             role = "frps" if "frps" in unit.lower() else ("frpc" if "frpc" in unit.lower() else "frp")
             roles_found.add(role)
-            records, recovered = _read_journal(state, f"journal_frp_{unit}_cursor", ["-u", unit], config.max_lines_per_tick)
+            records, recovered = _read_journal(state, f"journal_frp_{_state_path(unit)}_cursor", ["-u", unit], config.max_lines_per_tick)
             if records is not None:
                 messages = (item.get("MESSAGE") for item in records)
                 events.extend(parse_frp_lines((msg for msg in messages if isinstance(msg, str)), role=role))
             if recovered:
-                events.append(_journal_recovery_event(unit))
+                events.append(_journal_recovery_event(_safe_utf8(unit)))
 
     # 2. Log files
     for path in discover_frp_logs(config.frp_logs):
@@ -1579,7 +1661,7 @@ def collect_host_metrics() -> Tuple[str, Dict[str, Any]]:
     os_info = "Linux"
     if os.path.exists("/etc/os-release"):
         try:
-            with open("/etc/os-release", "r", encoding="utf-8") as fh:
+            with open("/etc/os-release", "r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
                     if line.startswith("PRETTY_NAME="):
                         os_info = line.split("=", 1)[1].strip().strip('"')
@@ -1713,6 +1795,7 @@ class OfflineQueue:
         self.path = os.path.join(state_dir, "queue.jsonl")
         self.head_path = os.path.join(state_dir, "queue.head")
         self.max_bytes = max_bytes
+        self.serialization_errors = 0
         self._head = None
         try:
             with open(self.head_path, "r", encoding="ascii") as fh:
@@ -1731,8 +1814,14 @@ class OfflineQueue:
     def append_events(self, events: List[Dict[str, Any]]) -> None:
         lines = deque()
         total = 0
+        rejected = 0
         for event in events:
-            line = json.dumps(event, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+            try:
+                line = json.dumps(event, ensure_ascii=False, allow_nan=False,
+                                  separators=(",", ":")).encode("utf-8") + b"\n"
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                rejected += 1
+                continue
             if len(line) > min(self.max_bytes, MAX_EVENT_BATCH_BYTES):
                 print("[SecWatch Agent] event exceeds queue record limit", file=sys.stderr, flush=True)
                 continue
@@ -1740,6 +1829,10 @@ class OfflineQueue:
                 total -= len(lines.popleft())
             lines.append(line)
             total += len(line)
+        if rejected:
+            self.serialization_errors += rejected
+            print(f"[SecWatch Agent] skipped {rejected} event(s) with JSON/UTF-8 serialization errors "
+                  f"(total={self.serialization_errors})", file=sys.stderr, flush=True)
         if not lines:
             return
 
@@ -1894,8 +1987,22 @@ class SecWatchAgent:
 
     def __init__(self, config: AgentConfig) -> None:
         self.config = config
-        self.state = StateStore(config.state_dir)
-        self.queue = OfflineQueue(config.state_dir)
+        os.makedirs(config.state_dir, mode=0o700, exist_ok=True)
+        lock_path = os.path.join(config.state_dir, "agent.lock")
+        lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        self._instance_lock = os.fdopen(lock_fd, "rb+")
+        try:
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise RuntimeError("SecWatch Agent 已有实例使用此状态目录") from exc
+            self.state = StateStore(config.state_dir)
+            self.queue = OfflineQueue(config.state_dir)
+        except BaseException:
+            self.close()
+            raise
+        self._ready_at: Optional[float] = None
+        self._reported = False
         self._last_scan = 0.0
         self._listening_ports: List[Dict[str, Any]] = []
         self._service_clients: List[Dict[str, Any]] = []
@@ -1905,6 +2012,14 @@ class SecWatchAgent:
         self._active_collectors: List[str] = ["ssh", "fim", "proc"]
         self._boot_id = read_boot_id()
         self._last_net_sample: Optional[Tuple[float, str, int, int]] = None
+
+    def close(self) -> None:
+        self._instance_lock.close()
+
+    def _write_health(self, ready_at: float, reported: bool) -> None:
+        path = os.path.join(self.config.state_dir, "health.json")
+        health = {"pid": os.getpid(), "version": AGENT_VERSION, "ts": ready_at, "reported": reported}
+        _atomic_write(path, lambda fh: fh.write(json.dumps(health).encode("utf-8")))
 
     def _collect_net_metrics(self, now_mono: float) -> Dict[str, Any]:
         metrics = {"net_boot_id": self._boot_id}
@@ -1928,7 +2043,7 @@ class SecWatchAgent:
                 tx_bps = int(d_tx / dt)
         self._last_net_sample = (now_mono, iface, curr_rx, curr_tx)
         return {
-            "net_iface": iface,
+            "net_iface": _safe_utf8(iface),
             **metrics,
             "net_rx_bytes": curr_rx,
             "net_tx_bytes": curr_tx,
@@ -2004,13 +2119,17 @@ class SecWatchAgent:
             self._last_scan = last_scan
             raise
 
+        os_info, metrics = collect_host_metrics()
+        metrics.update(self._collect_net_metrics(now))
+        if self._ready_at is None:
+            ready_at = time.time()
+            self._write_health(ready_at, reported=False)
+            self._ready_at = ready_at
         if not self.config.hub_url or not self.config.token:
             return
 
-        os_info, metrics = collect_host_metrics()
-        metrics.update(self._collect_net_metrics(now))
         payload: Dict[str, Any] = {
-            "node_name": self.config.node_name,
+            "node_name": _safe_utf8(self.config.node_name),
             "agent_version": AGENT_VERSION,
             "os_info": os_info,
             "metrics": metrics,
@@ -2029,6 +2148,12 @@ class SecWatchAgent:
             if not post_ingest(self.config, payload):
                 break
             self.queue.confirm(head)
+            if not self._reported:
+                try:
+                    self._write_health(self._ready_at, reported=True)
+                    self._reported = True
+                except OSError as exc:
+                    print(f"[SecWatch Agent] health report status write failed: {exc}", file=sys.stderr, flush=True)
             if not batch:
                 break
             sent = True
@@ -2049,11 +2174,17 @@ def main() -> None:
     if not cfg.hub_url or not cfg.token:
         print("Error: SECWATCH_HUB_URL and SECWATCH_TOKEN must be set.", file=sys.stderr)
         sys.exit(2)
-    agent = SecWatchAgent(cfg)
+    try:
+        agent = SecWatchAgent(cfg)
+    except RuntimeError as exc:
+        print(f"[SecWatch Agent] {exc}", file=sys.stderr, flush=True)
+        sys.exit(1)
     try:
         agent.run_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        agent.close()
 
 
 if __name__ == "__main__":

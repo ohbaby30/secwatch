@@ -3,6 +3,7 @@ services:
     image: ghcr.io/ohbaby30/secwatch-hub:latest
     container_name: secwatch-hub
     restart: unless-stopped
+    stop_grace_period: 15s
     env_file:
       - .env
     environment:

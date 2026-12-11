@@ -107,7 +107,9 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
-          annotations: index:org.opencontainers.image.revision=${{ github.sha }}
+          annotations: |
+            index:org.opencontainers.image.revision=${{ github.sha }}
+            index:org.opencontainers.image.version=${{ steps.meta.outputs.hub_version }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.title=SecWatch Hub
@@ -120,4 +122,55 @@ jobs:
         env:
           IMAGE: ${{ steps.meta.outputs.image }}
           RELEASE_IMAGE: ${{ steps.meta.outputs.release_image }}
-        run: docker buildx imagetools create --tag "$IMAGE:latest" "$RELEASE_IMAGE"
+          HUB_VERSION: ${{ steps.meta.outputs.hub_version }}
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          import re
+          import subprocess
+
+          version_pattern = r"[0-9]+\.[0-9]+\.[0-9]+"
+
+          def version(v):
+              if not isinstance(v, str) or not re.fullmatch(version_pattern, v):
+                  raise SystemExit("Could not determine the version of the existing latest image.")
+              return tuple(map(int, v.split('.')))
+
+          candidate = version(os.environ["HUB_VERSION"])
+          refs = subprocess.check_output(["git", "ls-remote", "--tags", "--refs", "origin", "v*"], text=True)
+          tags = re.findall(r"\trefs/tags/v(" + version_pattern + r")$", refs, re.M)
+          if any(version(tag) > candidate for tag in tags):
+              print("Skipping latest promotion because a newer repository tag exists.")
+              raise SystemExit(0)
+          image = os.environ["IMAGE"]
+          latest = image + ":latest"
+          docker = ["docker", "buildx", "imagetools"]
+          result = subprocess.run(
+              [*docker, "inspect", "--raw", latest], capture_output=True, text=True, check=False,
+          )
+          if result.returncode == 0:
+              manifest = json.loads(result.stdout)
+              key = "org.opencontainers.image.version"
+              published = manifest.get("annotations", {}).get(key)
+              if published is None:
+                  images = [entry["digest"] for entry in manifest.get("manifests", [])
+                            if entry.get("platform", {}).get("os") == "linux"]
+                  refs = [f"{image}@{digest}" for digest in images] or [latest]
+                  published_versions = []
+                  for ref in refs:
+                      metadata = json.loads(subprocess.check_output(
+                          [*docker, "inspect", "--format", "{{json .Image}}", ref], text=True,
+                      ))
+                      published_versions.append(version(metadata.get("config", {}).get("Labels", {}).get(key)))
+                  latest_version = max(published_versions)
+              else:
+                  latest_version = version(published)
+              if latest_version >= candidate:
+                  print("Skipping latest promotion because the registry already has this or a newer version.")
+                  raise SystemExit(0)
+          elif f"{latest}: not found" not in result.stderr:
+              raise SystemExit("Could not determine whether latest exists in the registry.")
+
+          subprocess.run([*docker, "create", "--tag", latest, os.environ["RELEASE_IMAGE"]], check=True)
+          PYTHON

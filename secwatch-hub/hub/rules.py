@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import ipaddress
 import json
+import re
 import shlex
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -46,6 +47,27 @@ RULE_CATALOG: Dict[str, RuleMeta] = {
 VALID_SEVERITIES = {"critical", "high", "medium", "info"}
 VALID_STATUSES = {"open", "resolved", "ignored"}
 AUTO_RESOLVED_PERIMETER_RULES = frozenset({"SSH-101", "FW-401", "FW-402", "WEB-401", "WEB-403"})
+
+HUB_ONLY_RULES = frozenset({"HUB-900", "HUB-901", "NODE-902", "TRAF-701"})
+TARGET_GONE_HINT = "（最新扫描目标已消失，请复核）"
+
+
+def web_probe_succeeded(raw: Any) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    if raw.get("has_success") is True:
+        return True
+    codes = [raw.get(key) for key in ("status", "status_code", "http_status", "http_status_code")]
+    for key in ("statuses", "status_codes", "status_counts", "http_statuses", "http_status_codes"):
+        value = raw.get(key)
+        if isinstance(value, (list, dict)):
+            codes.extend(value)
+    return any(
+        (type(code) is int and 200 <= code < 400)
+        or (isinstance(code, str) and re.fullmatch(r"[23][0-9]{2}", code))
+        for code in codes
+    )
+
 MAX_SAFE_INTEGER = 2**53 - 1
 MAX_EVENT_COUNT = 1_000_000
 MAX_EVENT_RAW_BYTES = 8 * 1024
@@ -205,14 +227,14 @@ def _validate_public_or_valid_ip(src_ip: str) -> Optional[ipaddress.IPv4Address 
     return addr
 
 
-def build_remediation_commands(event: Dict[str, Any]) -> List[Dict[str, str]]:
+def build_remediation_commands(event: Dict[str, Any], *, include_mutations: bool = True) -> List[Dict[str, str]]:
     """Build copy-only CLI commands for manual operator verification/mitigation."""
     commands: List[Dict[str, str]] = []
     addr = _validate_public_or_valid_ip(event.get("src_ip", ""))
     category = event.get("category", "")
     rule_id = event.get("rule_id", "")
 
-    if addr:
+    if addr and include_mutations:
         quoted_ip = shlex.quote(str(addr))
         iptables = "ip6tables" if addr.version == 6 else "iptables"
         nft_family = "ip6" if addr.version == 6 else "ip"

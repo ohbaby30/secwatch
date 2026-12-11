@@ -5,6 +5,7 @@ INSTALL_DIR="/opt/secwatch-agent"
 CONF_DIR="/etc/secwatch-agent"
 STATE_DIR="/var/lib/secwatch-agent"
 SERVICE_FILE="/etc/systemd/system/secwatch-agent.service"
+UPDATER_PATH="/usr/local/bin/secwatch-update"
 SCRIPT_DIR=""
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -22,6 +23,7 @@ WATCH_SERVICES=""
 WATCH_PORTS=""
 NET_IFACE=""
 INSECURE_TLS="0"
+ALLOW_HTTP="${SECWATCH_ALLOW_HTTP:-0}"
 UNINSTALL="0"
 
 usage() {
@@ -42,6 +44,7 @@ usage() {
   --watch-ports <PORTS>    额外监控活跃访客的本地端口 (逗号分隔)
   --net-iface <IFACE>      手动指定流量统计主网卡 (默认自动识别公网默认路由网卡)
   --insecure               允许自签名 HTTPS 证书 (仅测试用途)
+  --allow-http             允许明文 HTTP (仅本地测试)
   --uninstall              卸载服务与程序文件
 EOF
 }
@@ -70,6 +73,7 @@ while [[ $# -gt 0 ]]; do
       shift 2 ;;
     --token-stdin) TOKEN_STDIN="1"; shift ;;
     --insecure) INSECURE_TLS="1"; shift 1 ;;
+    --allow-http) ALLOW_HTTP="1"; shift ;;
     --uninstall) UNINSTALL="1"; shift 1 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "未知安装参数。" >&2; usage; exit 1 ;;
@@ -81,9 +85,25 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+lock_update() {
+  if [[ -L "$STATE_DIR" || -L "$STATE_DIR/update.lock" ]]; then
+    echo "状态目录与更新锁不能是符号链接。" >&2
+    exit 1
+  fi
+  (umask 077; touch -- "$STATE_DIR/update.lock")
+  exec 9>>"$STATE_DIR/update.lock"
+  if ! flock -n 9; then
+    echo "已有 SecWatch 安装或更新正在运行。" >&2
+    exit 1
+  fi
+}
+
 if [[ "$UNINSTALL" == "1" ]]; then
+  if [[ -d "$STATE_DIR" || -L "$STATE_DIR" ]]; then
+    lock_update
+  fi
   systemctl disable --now secwatch-agent.service 2>/dev/null || true
-  rm -f "$SERVICE_FILE" /usr/local/bin/secwatch-update
+  rm -f "$SERVICE_FILE" "$UPDATER_PATH" "$UPDATER_PATH.bak"
   rm -rf "$INSTALL_DIR" "$CONF_DIR" "$STATE_DIR"
   systemctl daemon-reload
   echo "SecWatch Agent 已卸载。"
@@ -115,6 +135,15 @@ if [[ -z "$HUB_URL" || -z "$TOKEN" ]]; then
   usage
   exit 1
 fi
+case "$HUB_URL" in
+  https://?*) ;;
+  http://?*)
+    if [[ "$ALLOW_HTTP" != "1" ]]; then
+      echo "Hub 必须使用 HTTPS，HTTP 仅供显式开启的本地测试。" >&2
+      exit 1
+    fi ;;
+  *) echo "Hub 地址必须是有效的 HTTPS URL。" >&2; exit 1 ;;
+esac
 
 if ! command -v python3 >/dev/null 2>&1; then
   echo "未检测到 python3，请先安装 python3 (apt-get update && apt-get install -y python3)。" >&2
@@ -136,7 +165,11 @@ trap cleanup_tmp EXIT
 fetch_from_hub() {
   local endpoint="$1"
   local dest="$2"
-  local curl_flags=(-fsS --connect-timeout 10 --max-time 30)
+  local protocols="=https"
+  if [[ "$ALLOW_HTTP" == "1" ]]; then
+    protocols="=http,https"
+  fi
+  local curl_flags=(-q -fsS --proto "$protocols" --connect-timeout 10 --max-time 30)
   if [[ "$INSECURE_TLS" == "1" ]]; then
     curl_flags+=(-k)
   fi
@@ -178,14 +211,15 @@ with open(sys.argv[1], "r", encoding="utf-8") as fh:
     ast.parse(fh.read())
 PYEOF
 
-mkdir -p "$INSTALL_DIR"
 if [[ -L "$CONF_DIR" || -L "$STATE_DIR" ]]; then
   echo "配置与状态目录必须是实际目录。" >&2
   exit 1
 fi
 install -d -m 0700 -o 0 -g 0 "$CONF_DIR" "$STATE_DIR"
+lock_update
+mkdir -p "$INSTALL_DIR"
 install -m 0755 "$AGENT_SRC" "${INSTALL_DIR}/secwatch_agent.py"
-install -m 0755 "$UPDATER_SRC" /usr/local/bin/secwatch-update
+install -m 0755 "$UPDATER_SRC" "$UPDATER_PATH"
 
 write_env() {
   local value="$2"
@@ -209,6 +243,9 @@ TMP_ENV="$(umask 077; mktemp "${CONF_DIR}/agent.env.XXXXXX")"
   write_env SECWATCH_WATCH_PORTS "$WATCH_PORTS"
   write_env SECWATCH_NET_IFACE "$NET_IFACE"
   write_env SECWATCH_INSECURE_TLS "$INSECURE_TLS"
+  if [[ "$ALLOW_HTTP" == "1" ]]; then
+    write_env SECWATCH_ALLOW_HTTP 1
+  fi
 } > "$TMP_ENV"
 mv -f -- "$TMP_ENV" "${CONF_DIR}/agent.env"
 
@@ -246,5 +283,6 @@ if systemctl is-active --quiet secwatch-agent.service; then
 else
   systemctl enable --now secwatch-agent.service
 fi
+rm -f "$STATE_DIR/update-pending.json"
 systemctl status secwatch-agent.service --no-pager -l || true
 echo "SecWatch Agent 安装完成并已启动。"

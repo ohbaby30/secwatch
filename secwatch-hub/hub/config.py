@@ -3,9 +3,21 @@
 from dataclasses import dataclass
 import ipaddress
 import os
+import re
 
 
-HUB_VERSION = "2.1.1"
+HUB_VERSION = "2.2.0"
+TELEGRAM_TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]{20,}")
+
+
+def parse_telegram_user_ids(value: str) -> tuple[int, ...]:
+    if isinstance(value, str):
+        if not value.strip():
+            return ()
+        ids = [part.strip() for part in value.split(",")]
+        if len(ids) <= 256 and all(re.fullmatch(r"[0-9]{1,16}", part) and int(part) > 0 for part in ids):
+            return tuple(dict.fromkeys(map(int, ids)))
+    raise ValueError("Telegram 用户 ID 必须是逗号分隔的正整数，最多填写 256 个")
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -58,6 +70,8 @@ class HubConfig:
     ingest_requests_per_minute: int = 60
     ingest_events_per_minute: int = 2000
     telegram_interactive: bool = True
+    telegram_group_actions: bool = False
+    telegram_allowed_user_ids: tuple[int, ...] = ()
 
 
 def load_config() -> HubConfig:
@@ -94,6 +108,8 @@ def load_config() -> HubConfig:
         telegram_bot_token=os.environ.get("SECWATCH_TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_chat_id=os.environ.get("SECWATCH_TELEGRAM_CHAT_ID", "").strip(),
         telegram_interactive=_env_bool("SECWATCH_TELEGRAM_INTERACTIVE", True),
+        telegram_group_actions=_env_bool("SECWATCH_TELEGRAM_GROUP_ACTIONS", False),
+        telegram_allowed_user_ids=parse_telegram_user_ids(os.environ.get("SECWATCH_TELEGRAM_ALLOWED_USER_IDS", "")),
         webhook_url=os.environ.get("SECWATCH_WEBHOOK_URL", "").strip(),
         notify_cooldown_seconds=_env_int("SECWATCH_NOTIFY_COOLDOWN_SECONDS", 300, minimum=0),
         mask_node_ip=_env_bool("SECWATCH_MASK_NODE_IP", True),

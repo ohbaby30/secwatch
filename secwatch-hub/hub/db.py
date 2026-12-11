@@ -1,6 +1,6 @@
 """SQLite WAL data layer for SecWatch Hub."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import calendar
 import json
 import math
@@ -10,7 +10,10 @@ import threading
 import time
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
-from hub.rules import MAX_EVENT_COUNT, MAX_SAFE_INTEGER, is_valid_metric, is_valid_service_client
+from hub.rules import (
+    AUTO_RESOLVED_PERIMETER_RULES, MAX_EVENT_COUNT, MAX_SAFE_INTEGER, TARGET_GONE_HINT,
+    is_valid_metric, is_valid_service_client, web_probe_succeeded,
+)
 
 
 SCHEMA_SQL = """
@@ -111,6 +114,20 @@ CREATE TABLE IF NOT EXISTS settings (
     updated_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS telegram_cursors (
+    bot_key TEXT PRIMARY KEY,
+    update_id INTEGER NOT NULL,
+    processed_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS telegram_callbacks (
+    bot_key TEXT NOT NULL,
+    callback_id TEXT NOT NULL,
+    processed_at INTEGER NOT NULL,
+    PRIMARY KEY (bot_key, callback_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_telegram_callbacks_time ON telegram_callbacks(processed_at);
 CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at);
 CREATE INDEX IF NOT EXISTS idx_events_severity_created_at ON events(severity, created_at);
@@ -150,6 +167,7 @@ def _read_event_count(value: Any) -> int:
 
 VALID_TRAFFIC_MODES = ("both", "out", "in", "max")
 BYTES_PER_GB = 1024 ** 3
+TOTP_SETUP_TTL = 600
 
 
 def compute_traffic_period_key(reset_day: int, now_ts: Optional[int] = None) -> str:
@@ -207,6 +225,8 @@ class Database:
             self._conn.execute("ALTER TABLE users ADD COLUMN totp_enabled INTEGER NOT NULL DEFAULT 0")
         if "totp_last_step" not in user_cols:
             self._conn.execute("ALTER TABLE users ADD COLUMN totp_last_step INTEGER NOT NULL DEFAULT -1")
+        if "totp_setup_token_hash" not in user_cols:
+            self._conn.execute("ALTER TABLE users ADD COLUMN totp_setup_token_hash TEXT NOT NULL DEFAULT ''")
         if "auth_version" not in user_cols:
             self._conn.execute("ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 1")
 
@@ -268,21 +288,28 @@ class Database:
         self._conn.execute(
             "UPDATE events SET severity = 'info', status = 'resolved' WHERE rule_id = 'DOCK-502' AND title LIKE '新容器出现:%' AND severity = 'medium'"
         )
-        migrated_udp = self._conn.execute(
-            "SELECT 1 FROM settings WHERE key = 'migration_v201_udp_ephemeral'"
-        ).fetchone()
-        if not migrated_udp:
-            self._conn.execute(
-                "DELETE FROM events WHERE rule_id = 'NET-303' AND target LIKE 'udp/%' AND CAST(SUBSTR(target, 5) AS INTEGER) >= 32768"
-            )
-            self._conn.execute(
-                "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES ('migration_v201_udp_ephemeral', '1', ?)",
-                (int(time.time()),),
-            )
-        self._conn.execute(
-            "UPDATE events SET status = 'resolved' WHERE rule_id IN ('SSH-101', 'FW-401', 'FW-402', 'WEB-401', 'WEB-403') AND status = 'open'"
-        )
         self._conn.commit()
+        with self.tx(immediate=True) as conn:
+            key = "migration_v201_perimeter_resolve"
+            if not conn.execute("SELECT 1 FROM settings WHERE key = ?", (key,)).fetchone():
+                rules = sorted(AUTO_RESOLVED_PERIMETER_RULES)
+                markers = ",".join("?" for _ in rules)
+                rows = conn.execute(
+                    f"""SELECT id, rule_id, raw_json FROM events WHERE rule_id IN ({markers})
+                        AND status = 'open' AND severity IN ('info', 'medium')""", rules,
+                ).fetchall()
+                conn.executemany(
+                    "UPDATE events SET status = 'resolved' WHERE id = ?",
+                    ((r["id"],) for r in rows
+                     if r["rule_id"] != "WEB-401" or not web_probe_succeeded(_safe_json_loads(r["raw_json"], {}))),
+                )
+                conn.execute("INSERT INTO settings VALUES (?, '1', ?)", (key, int(time.time())))
+
+    @contextmanager
+    def active(self, stop: threading.Event) -> Iterator[bool]:
+        """Gate background DB work and let close wait for an admitted operation."""
+        with self._lock:
+            yield not stop.is_set()
 
     def close(self) -> None:
         with self._lock:
@@ -321,28 +348,31 @@ class Database:
             ).fetchone()
             return dict(row) if row else None
 
-    def set_pending_user_totp(self, user_id: int, secret: str, auth_version: int) -> bool:
+    def set_pending_user_totp(self, user_id: int, secret: str, auth_version: int, setup_token_hash: str) -> bool:
         with self.tx() as conn:
             cur = conn.execute(
-                """UPDATE users SET totp_secret = ?, updated_at = ?
+                """UPDATE users SET totp_secret = ?, totp_setup_token_hash = ?, updated_at = ?
                    WHERE id = ? AND totp_enabled = 0 AND auth_version = ?""",
-                (secret, int(time.time()), user_id, auth_version),
+                (secret, setup_token_hash, int(time.time()), user_id, auth_version),
             )
             return cur.rowcount > 0
 
     def set_user_totp(
         self, user_id: int, secret: str, enabled: bool, *,
         auth_version: Optional[int] = None, expected_secret: Optional[str] = None,
+        expected_setup_token_hash: Optional[str] = None,
     ) -> bool:
         now = int(time.time())
         with self.tx() as conn:
             cur = conn.execute(
                 """UPDATE users
-                   SET totp_secret = ?, totp_enabled = ?, totp_last_step = -1,
+                   SET totp_secret = ?, totp_enabled = ?, totp_last_step = -1, totp_setup_token_hash = '',
                        updated_at = ?, auth_version = auth_version + 1
                    WHERE id = ? AND auth_version = COALESCE(?, auth_version)
-                     AND totp_secret = COALESCE(?, totp_secret)""",
-                (secret, int(enabled), now, user_id, auth_version, expected_secret),
+                     AND totp_secret = COALESCE(?, totp_secret)
+                     AND (? IS NULL OR (totp_setup_token_hash = ? AND updated_at > ?))""",
+                (secret, int(enabled), now, user_id, auth_version, expected_secret,
+                 expected_setup_token_hash, expected_setup_token_hash, now - TOTP_SETUP_TTL),
             )
             if not cur.rowcount:
                 return False
@@ -369,7 +399,8 @@ class Database:
         now = int(time.time())
         with self.tx() as conn:
             cur = conn.execute(
-                """UPDATE users SET password_hash = ?, updated_at = ?, auth_version = auth_version + 1
+                """UPDATE users SET password_hash = ?, updated_at = ?, auth_version = auth_version + 1,
+                                    totp_setup_token_hash = ''
                    WHERE id = ? AND auth_version = COALESCE(?, auth_version)""",
                 (password_hash, now, user_id, auth_version),
             )
@@ -776,7 +807,7 @@ class Database:
             row = conn.execute(
                 """
                 SELECT traffic_rx_bytes, traffic_tx_bytes, traffic_offset_bytes,
-                       traffic_period_key, traffic_alert_level, traffic_reset_day, traffic_mode
+                       traffic_period_key, traffic_alert_level, traffic_reset_day, traffic_mode, traffic_quota_gb
                 FROM nodes WHERE id = ?
                 """,
                 (node_id,),
@@ -792,14 +823,19 @@ class Database:
             alert_level = int(row["traffic_alert_level"] or 0)
 
             reset_day_changed = r_day != row["traffic_reset_day"]
-            if reset_usage or current_period > period_key or (reset_day_changed and current_period != period_key):
+            old_schedule_period = compute_traffic_period_key(row["traffic_reset_day"], now)
+            if reset_usage or (period_key and old_schedule_period > period_key):
                 rx_total = 0
                 tx_total = 0
                 offset_bytes = 0
                 alert_level = 0
-                period_key = current_period if reset_day_changed else max(period_key, current_period)
+            if reset_day_changed:
+                period_key = current_period
+            else:
+                period_key = max(period_key, current_period)
 
-            if m != row["traffic_mode"]:
+            mode_changed = m != row["traffic_mode"]
+            if mode_changed:
                 offset_bytes = 0
                 alert_level = 0
 
@@ -808,9 +844,10 @@ class Database:
                 base_bytes = calc_traffic_used_bytes(rx_total, tx_total, 0, m)
                 offset_bytes = target_bytes - base_bytes
 
-            if q_gb <= 0:
+            usage_adjusted = mode_changed or calibrated_used_gb is not None or q_gb != row["traffic_quota_gb"]
+            if q_gb <= 0 and (not reset_day_changed or usage_adjusted):
                 alert_level = 0
-            else:
+            elif q_gb > 0 and (not reset_day_changed or usage_adjusted):
                 used_bytes = calc_traffic_used_bytes(rx_total, tx_total, offset_bytes, m)
                 used_pct = (used_bytes / (q_gb * BYTES_PER_GB)) * 100.0
                 current_tier = 0
@@ -841,23 +878,25 @@ class Database:
             )
         return self.get_node(node_id, mask_ip=mask_ip)
 
-    def find_newly_offline_nodes(self, cutoff_ts: int) -> List[Dict[str, Any]]:
-        with self.tx() as conn:
-            rows = conn.execute(
-                """
-                SELECT id, name, last_seen_at FROM nodes
-                WHERE enabled = 1 AND last_seen_at > 0 AND last_seen_at < ? AND offline_alerted = 0
-                """,
-                (cutoff_ts,),
+    def record_offline_alerts(self, offline_seconds: int) -> List[Dict[str, Any]]:
+        with self.tx(immediate=True) as conn:
+            now = int(time.time())
+            nodes = conn.execute(
+                """SELECT id, name, last_seen_at FROM nodes
+                   WHERE enabled = 1 AND last_seen_at > 0 AND last_seen_at < ? AND offline_alerted = 0""",
+                (now - offline_seconds,),
             ).fetchall()
-            result = [dict(r) for r in rows]
-            if result:
-                ids = [(r["id"],) for r in result]
-                conn.executemany(
-                    "UPDATE nodes SET status = 'offline', offline_alerted = 1 WHERE id = ?",
-                    ids,
-                )
-            return result
+            events = []
+            for node in nodes:
+                conn.execute("UPDATE nodes SET status = 'offline', offline_alerted = 1 WHERE id = ?", (node["id"],))
+                events.append(self.insert_event(
+                    node_id=node["id"], node_name=node["name"], rule_id="NODE-902", ts=now,
+                    severity="high", category="hub", title=f"节点失联: {node['name']}",
+                    summary=f"节点 {node['name']} 超过 {offline_seconds} 秒未上报心跳",
+                    src_ip="", target=node["id"], count=1, status="open", whitelisted=0,
+                    raw={"last_seen_at": node["last_seen_at"]},
+                ))
+            return events
 
     @staticmethod
     def _serialize_node(row: sqlite3.Row, mask_ip: bool = False) -> Dict[str, Any]:
@@ -950,12 +989,13 @@ class Database:
         status: str,
         whitelisted: int,
         raw: Dict[str, Any],
+        target_gone: bool = False,
     ) -> Tuple[Dict[str, Any], bool]:
         """Deduplicate active stateful findings by (node_id, rule_id, target). Returns (event, is_new)."""
         with self.tx() as conn:
             existing = conn.execute(
                 """
-                SELECT id FROM events
+                SELECT id, raw_json, summary, severity, title FROM events
                 WHERE node_id = ? AND rule_id = ? AND target = ? AND status = 'open'
                 ORDER BY id DESC LIMIT 1
                 """,
@@ -963,6 +1003,16 @@ class Database:
             ).fetchone()
             if existing:
                 eid = int(existing["id"])
+                previous_raw = _safe_json_loads(existing["raw_json"], {})
+                if target_gone:
+                    ev = self.get_event(eid)
+                    assert ev is not None
+                    return ev, False
+                if isinstance(previous_raw, dict) and previous_raw.get("target_gone_at_ingest") is True:
+                    raw = previous_raw
+                    summary = existing["summary"]
+                    severity = existing["severity"]
+                    title = existing["title"]
                 conn.execute(
                     f"""
                     UPDATE events SET ts = ?, severity = ?, title = ?, summary = ?,
@@ -983,23 +1033,26 @@ class Database:
                 assert ev is not None
                 return ev, False
 
-        ev = self.insert_event(
-            node_id=node_id,
-            node_name=node_name,
-            rule_id=rule_id,
-            ts=ts,
-            severity=severity,
-            category=category,
-            title=title,
-            summary=summary,
-            src_ip=src_ip,
-            target=target,
-            count=count,
-            status=status,
-            whitelisted=whitelisted,
-            raw=raw,
-        )
-        return ev, True
+            if target_gone:
+                raw = {**raw, "target_gone_at_ingest": True}
+                summary = summary[:1000 - len(TARGET_GONE_HINT)] + TARGET_GONE_HINT
+            ev = self.insert_event(
+                node_id=node_id,
+                node_name=node_name,
+                rule_id=rule_id,
+                ts=ts,
+                severity=severity,
+                category=category,
+                title=title,
+                summary=summary,
+                src_ip=src_ip,
+                target=target,
+                count=count,
+                status=status,
+                whitelisted=whitelisted,
+                raw=raw,
+            )
+            return ev, True
 
     def reconcile_stateful_events(self, node_id: str, active_findings: Dict[str, Any]) -> int:
         """Auto-resolve open stateful events when the agent confirms those targets are gone."""
@@ -1013,10 +1066,13 @@ class Database:
                     continue
                 active_set = {str(t)[:300] for t in raw_targets if t}
                 rows = conn.execute(
-                    "SELECT id, target, summary FROM events WHERE node_id = ? AND rule_id = ? AND status = 'open'",
+                    "SELECT id, target, summary, raw_json FROM events WHERE node_id = ? AND rule_id = ? AND status = 'open'",
                     (node_id, rule_id),
                 ).fetchall()
                 for r in rows:
+                    raw = _safe_json_loads(r["raw_json"], {})
+                    if isinstance(raw, dict) and raw.get("target_gone_at_ingest") is True:
+                        continue
                     if r["target"] not in active_set:
                         old_sum = r["summary"] or ""
                         new_sum = old_sum if "[已自动复核恢复]" in old_sum else f"{old_sum} [已自动复核恢复]".strip()
@@ -1180,6 +1236,11 @@ class Database:
             cur = conn.execute("UPDATE events SET status = ? WHERE id = ?", (status, event_id))
             return cur.rowcount > 0
 
+    def update_event_status_if_open(self, event_id: int, status: str) -> bool:
+        with self.tx() as conn:
+            cur = conn.execute("UPDATE events SET status = ? WHERE id = ? AND status = 'open'", (status, event_id))
+            return cur.rowcount > 0
+
     def batch_update_event_status(self, event_ids: List[int], status: str) -> int:
         if not event_ids:
             return 0
@@ -1310,6 +1371,35 @@ class Database:
                 (ip, country_code, country_name, city, asn, org, 1 if is_private else 0, now),
             )
 
+    def get_telegram_cursor(self, bot_key: str) -> Optional[Tuple[int, int]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT update_id, processed_at FROM telegram_cursors WHERE bot_key = ?", (bot_key,),
+            ).fetchone()
+            return (row["update_id"], row["processed_at"]) if row else None
+
+    def record_telegram_update(self, bot_key: str, update_id: int, now: int) -> None:
+        with self.tx() as conn:
+            conn.execute(
+                """INSERT INTO telegram_cursors VALUES (?, ?, ?) ON CONFLICT(bot_key)
+                   DO UPDATE SET update_id = excluded.update_id, processed_at = excluded.processed_at""",
+                (bot_key, update_id, now),
+            )
+
+    def record_telegram_callback(self, bot_key: str, callback_id: str, now: int) -> bool:
+        with self.tx() as conn:
+            conn.execute("DELETE FROM telegram_callbacks WHERE processed_at <= ?", (now - 7 * 86400,))
+            inserted = conn.execute(
+                "INSERT OR IGNORE INTO telegram_callbacks VALUES (?, ?, ?)", (bot_key, callback_id, now),
+            ).rowcount
+            if inserted:
+                conn.execute(
+                    """DELETE FROM telegram_callbacks WHERE rowid IN (
+                         SELECT rowid FROM telegram_callbacks WHERE bot_key = ?
+                         ORDER BY processed_at DESC, rowid DESC LIMIT -1 OFFSET 512)""", (bot_key,),
+                )
+            return bool(inserted)
+
     # --- Settings ---
 
     def get_settings(self) -> Dict[str, str]:
@@ -1320,13 +1410,26 @@ class Database:
     def set_settings(self, items: Dict[str, str]) -> None:
         now = int(time.time())
         with self.tx() as conn:
+            changed = False
             for k, v in items.items():
-                conn.execute(
+                updated = conn.execute(
                     """
                     INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?)
                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                    WHERE settings.value != excluded.value
                     """,
                     (k, str(v), now),
+                )
+                if updated.rowcount and k in {
+                    "telegram_bot_token", "telegram_chat_id", "telegram_interactive", "telegram_group_actions",
+                    "telegram_allowed_user_ids", "webhook_url", "notify_cooldown_seconds",
+                }:
+                    changed = True
+            if changed:
+                conn.execute(
+                    """INSERT INTO settings VALUES ('notification_settings_version', '1', ?)
+                       ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1,
+                       updated_at = excluded.updated_at""", (now,),
                 )
 
     # --- Dashboard & Retention ---
@@ -1480,6 +1583,7 @@ class Database:
         high_days: int,
         medium_days: int,
         info_days: int,
+        stop_event: Optional[threading.Event] = None,
     ) -> int:
         now = int(time.time())
         high_cutoff = now - high_days * 86400
@@ -1497,19 +1601,25 @@ class Database:
             ("geoip_cache", "updated_at < ?", (now - 30 * 86400,)),
         ):
             while True:
-                with self.tx() as conn:
-                    cur = conn.execute(
-                        f"""DELETE FROM {table} WHERE rowid IN (
-                               SELECT rowid FROM {table} WHERE {condition} LIMIT 2000
-                           )""",
-                        params,
-                    )
-                    batch_size = int(cur.rowcount)
+                guard = self.active(stop_event) if stop_event is not None else nullcontext(True)
+                with guard as active:
+                    if not active:
+                        return deleted
+                    with self.tx() as conn:
+                        cur = conn.execute(
+                            f"""DELETE FROM {table} WHERE rowid IN (
+                                   SELECT rowid FROM {table} WHERE {condition} LIMIT 2000
+                               )""",
+                            params,
+                        )
+                        batch_size = int(cur.rowcount)
                 if table == "events":
                     deleted += batch_size
                 if batch_size < 2000:
                     break
                 time.sleep(0.01)
-        with self._lock:
-            self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        guard = self.active(stop_event) if stop_event is not None else nullcontext(True)
+        with guard as active, self._lock:
+            if active:
+                self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
         return deleted

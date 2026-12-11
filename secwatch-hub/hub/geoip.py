@@ -2,15 +2,19 @@
 
 import ipaddress
 import json
+import logging
 import queue
 import threading
 import time
 from typing import Any, Callable, Dict, Optional
 import urllib.request
+from urllib.parse import urlsplit
 
 from hub.config import HubConfig
 from hub.db import Database
+from hub.notifier import NoRedirectHandler, is_http_url
 
+LOG = logging.getLogger(__name__)
 MAX_RESPONSE_BYTES = 64 * 1024
 GEOIP_PENDING_PER_NODE = 16
 GEOIP_LOOKUPS_PER_NODE_PER_MINUTE = 32
@@ -38,7 +42,7 @@ def is_private_or_special_ip(ip_str: str) -> bool:
 def default_http_fetcher(url: str, timeout: float = 4.0) -> Dict[str, Any]:
     req = urllib.request.Request(url, headers={"User-Agent": "SecWatch-Hub/1.0"})
     deadline = time.monotonic() + timeout
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with urllib.request.build_opener(NoRedirectHandler()).open(req, timeout=timeout) as resp:
         raw = bytearray()
         while True:
             if time.monotonic() >= deadline:
@@ -60,9 +64,22 @@ class GeoIPWorker:
         db: Database,
         config: HubConfig,
         fetcher: Optional[Callable[[str], Dict[str, Any]]] = None,
+        *, stop_event: Optional[threading.Event] = None,
     ) -> None:
         self.db = db
         self.config = config
+        endpoint = config.geoip_endpoint
+        self._endpoint = ""
+        if config.geoip_enabled and endpoint:
+            try:
+                url = urlsplit(endpoint)
+                if (url.scheme == "https" and is_http_url(endpoint) and not url.username
+                        and url.password is None and "{" not in url.netloc):
+                    self._endpoint = endpoint
+                else:
+                    LOG.warning("GeoIP disabled: endpoint must use HTTPS with a fixed host")
+            except ValueError:
+                LOG.warning("GeoIP disabled: invalid endpoint")
         self.fetcher = fetcher or default_http_fetcher
         self._q: "queue.Queue[Optional[tuple[str, str]]]" = queue.Queue(maxsize=1024)
         self._inflight: set[str] = set()
@@ -70,7 +87,7 @@ class GeoIPWorker:
         self._node_usage: Dict[str, int] = {}
         self._minute = -1
         self._lock = threading.Lock()
-        self._stop = threading.Event()
+        self._stop = stop_event or threading.Event()
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
@@ -98,11 +115,12 @@ class GeoIPWorker:
             return
 
         private = is_private_or_special_ip(normalized)
-        if not private and (not self.config.geoip_enabled or not self.config.geoip_endpoint):
+        if not private and not self._endpoint:
             return
 
-        if self.db.get_geoip(normalized) is not None:
-            return
+        with self.db.active(self._stop) as active:
+            if not active or self.db.get_geoip(normalized) is not None:
+                return
 
         with self._lock:
             minute = int(time.monotonic()) // 60
@@ -126,7 +144,9 @@ class GeoIPWorker:
             self._node_usage[node_id] = count + 1
         if private:
             try:
-                self.db.upsert_geoip(normalized, country_code="LAN", country_name="内网 / 保留地址", is_private=True)
+                with self.db.active(self._stop) as active:
+                    if active:
+                        self.db.upsert_geoip(normalized, country_code="LAN", country_name="内网 / 保留地址", is_private=True)
             finally:
                 self._finish(normalized, node_id)
 
@@ -140,23 +160,28 @@ class GeoIPWorker:
 
     def resolve_one(self, ip_str: str) -> bool:
         """Synchronously resolve and cache one public IP."""
+        if self._stop.is_set() or not self._endpoint:
+            return False
         try:
-            url = self.config.geoip_endpoint.format(ip=ip_str)
+            url = self._endpoint.format(ip=ip_str)
             data = self.fetcher(url)
             if not isinstance(data, dict) or data.get("success") is False or data.get("status", "success") != "success":
                 return False
             connection = data.get("connection")
             if not isinstance(connection, dict):
                 connection = {}
-            self.db.upsert_geoip(
-                ip_str,
-                country_code=str(data.get("country_code") or data.get("countryCode") or "")[:8],
-                country_name=str(data.get("country") or "")[:64],
-                city=str(data.get("city") or "")[:64],
-                asn=str(connection.get("asn") or data.get("as") or "")[:120],
-                org=str(connection.get("org") or data.get("org") or "")[:120],
-                is_private=False,
-            )
+            with self.db.active(self._stop) as active:
+                if not active:
+                    return False
+                self.db.upsert_geoip(
+                    ip_str,
+                    country_code=str(data.get("country_code") or data.get("countryCode") or "")[:8],
+                    country_name=str(data.get("country") or "")[:64],
+                    city=str(data.get("city") or "")[:64],
+                    asn=str(connection.get("asn") or data.get("as") or "")[:120],
+                    org=str(connection.get("org") or data.get("org") or "")[:120],
+                    is_private=False,
+                )
             return True
         except Exception:
             return False
