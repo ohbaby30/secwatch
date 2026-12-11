@@ -20,7 +20,17 @@
 
 ## 1. 主控端部署（Docker Compose + 跨机 NPM / Caddy 反代）
 
-将 `secwatch-hub/` 目录上传至主控服务器（或 `git clone` 后进入 `./secwatch-hub/` 目录），执行：
+推荐通过 Git 稀疏检出（仅下载 `secwatch-hub/`，不检出 `secwatch-agent/`），也可手动上传 `secwatch-hub/` 目录：
+
+```bash
+git clone --filter=blob:none --no-checkout --depth 1 https://github.com/ohbaby30/secwatch.git
+cd secwatch
+git sparse-checkout set --no-cone '/secwatch-hub/**'
+git checkout
+cd secwatch-hub
+```
+
+进入 `secwatch-hub/` 后初始化配置并启动：
 
 ```bash
 cp .env.example .env
@@ -38,10 +48,14 @@ docker compose logs -f secwatch-hub
 ## 2. 被控端接入（Debian / Ubuntu）
 
 1. 登录看板，点击右上角 **「节点与系统设置」→「服务器节点」**，输入名称创建节点，复制生成的一键安装命令。
-2. 将 `secwatch-agent/` 目录下的 **4 个文件**（`secwatch_agent.py`、`install-agent.sh`、`secwatch-agent.service.tmpl`、`secwatch-update`）上传到目标 Debian/Ubuntu 的同一目录后执行：
+2. 在目标 Debian/Ubuntu 服务器浅克隆仓库到临时目录后安装，完成后清理临时目录（若未安装 `git`，可先执行 `sudo apt update && sudo apt install -y git`，或手动上传 `secwatch-agent/` 下的 4 个文件到同一目录）：
 
 ```bash
+git clone --depth 1 https://github.com/ohbaby30/secwatch.git /tmp/secwatch
+cd /tmp/secwatch/secwatch-agent
 sudo bash ./install-agent.sh --hub "https://sec.example.com" --token "<节点Token>" --name "debian-hk-01"
+# 运行文件已自动安装至 /opt/secwatch-agent/，完成后可清理临时目录
+rm -rf /tmp/secwatch
 ```
 
 可选参数：
@@ -52,8 +66,8 @@ sudo bash ./install-agent.sh --hub "https://sec.example.com" --token "<节点Tok
 ## 3. 日常运维、升级、停用与回退
 
 - **主控端状态**：`docker compose ps`、`docker compose logs --tail=100 secwatch-hub`
-- **主控端升级**：替换最新代码后执行 `docker compose up -d --build`
+- **主控端升级**：在 `secwatch-hub/` 目录执行 `git pull && docker compose up -d --build`（若已有完整仓库希望改为仅保留 `secwatch-hub/`，可在仓库根目录执行 `git sparse-checkout set --no-cone '/secwatch-hub/**'`，不影响已有 `.env` 与 `./data/`）
 - **主控端停用与回退**：`docker compose down`（保留 `./data/secwatch.db`）；如需回退，切回旧版代码后重建启动即可（或停用后用备份恢复 `./data/secwatch.db`）
 - **被控端状态**：`sudo systemctl status secwatch-agent`、`sudo journalctl -u secwatch-agent -n 50 --no-pager`
-- **被控端一键升级**（主控端更新重建后，在需要同步版本的被控节点执行）：`sudo secwatch-update`（受节点 Token 鉴权拉取新版，自动校验 SHA-256 与 Python 语法后原子替换重启）
+- **被控端一键升级**（主控端更新重建后，已接入节点直接执行即可，**无需 `git pull`**）：`sudo secwatch-update`（受节点 Token 鉴权从主控端拉取新版，自动校验 SHA-256 与 Python 语法后原子替换重启）
 - **被控端停用 / 卸载**：`sudo systemctl stop secwatch-agent`（仅停用），或 `sudo bash ./install-agent.sh --uninstall`（彻底卸载）
