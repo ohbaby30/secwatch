@@ -964,11 +964,11 @@ class Database:
                 node_params,
             ).fetchone()
             attacks_24h_row = self._conn.execute(
-                f"SELECT COALESCE(SUM(count), 0) AS s FROM events WHERE ts >= ? AND status != 'ignored' AND severity != 'info' AND rule_id IN ({attack_rules}){node_filter_sql}",
+                f"SELECT COALESCE(SUM(count), 0) AS s FROM events WHERE ts >= ? AND status != 'ignored' AND severity != 'info' AND NOT (rule_id = 'SSH-102' AND status = 'resolved') AND rule_id IN ({attack_rules}){node_filter_sql}",
                 (since_24h, *node_params),
             ).fetchone()
             unique_ips_row = self._conn.execute(
-                f"SELECT COUNT(DISTINCT src_ip) AS c FROM events WHERE ts >= ? AND src_ip != '' AND status != 'ignored' AND severity != 'info' AND rule_id IN ({attack_rules}){node_filter_sql}",
+                f"SELECT COUNT(DISTINCT src_ip) AS c FROM events WHERE ts >= ? AND src_ip != '' AND status != 'ignored' AND severity != 'info' AND NOT (rule_id = 'SSH-102' AND status = 'resolved') AND rule_id IN ({attack_rules}){node_filter_sql}",
                 (since_24h, *node_params),
             ).fetchone()
 
@@ -1001,10 +1001,11 @@ class Database:
                 f"""
                 SELECT e.src_ip, COALESCE(SUM(e.count), 0) AS hits, COUNT(DISTINCT e.node_id) AS node_count,
                        MAX(e.ts) AS last_ts,
+                       GROUP_CONCAT(DISTINCT e.rule_id) AS rules,
                        g.country_code, g.country_name, g.asn, g.org, g.is_private
                 FROM events e
                 LEFT JOIN geoip_cache g ON g.ip = e.src_ip
-                WHERE e.ts >= ? AND e.src_ip != '' AND e.status != 'ignored' AND e.severity != 'info' AND e.rule_id IN ({attack_rules}){node_filter_e_sql}
+                WHERE e.ts >= ? AND e.src_ip != '' AND e.status != 'ignored' AND e.severity != 'info' AND NOT (e.rule_id = 'SSH-102' AND e.status = 'resolved') AND e.rule_id IN ({attack_rules}){node_filter_e_sql}
                 GROUP BY e.src_ip
                 ORDER BY hits DESC
                 LIMIT 12
@@ -1018,6 +1019,7 @@ class Database:
                 "hits": int(r["hits"]),
                 "node_count": int(r["node_count"]),
                 "last_ts": int(r["last_ts"]),
+                "rules": sorted({x for x in (r["rules"] or "").split(",") if x}),
                 "country_code": r["country_code"] or "",
                 "country_name": r["country_name"] or "",
                 "asn": r["asn"] or "",

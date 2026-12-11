@@ -336,6 +336,9 @@
     border-bottom: 1px solid var(--border);
   }
   .list-item:last-child { border-bottom: none; }
+  .list-item-clickable { cursor: pointer; padding: 7px 8px; margin: 0 -8px; border-radius: 6px; transition: background 0.12s; }
+  .list-item-clickable:hover { background: var(--bg-hover); }
+  .list-item-clickable.active { background: var(--accent-soft); }
 
   /* Drawer & Modal */
   .backdrop {
@@ -529,7 +532,7 @@
 
     <!-- Main Split -->
     <section class="main-grid">
-      <div class="panel">
+      <div id="events-panel" class="panel">
         <div class="panel-head">
           <div style="font-weight:600">实时风险与行为事件流</div>
           <div style="display:flex;gap:8px;align-items:center">
@@ -1146,26 +1149,61 @@
     `).join("");
   }
 
+  function syncTopIpActive() {
+    const q = $("f-q").value.trim();
+    $("top-ips-list").querySelectorAll("[data-filter-ip]").forEach((el) => {
+      el.classList.toggle("active", Boolean(q) && el.getAttribute("data-filter-ip") === q);
+    });
+  }
+
   function renderTopIps(ips) {
     const box = $("top-ips-list");
     if (!ips.length) {
       box.innerHTML = '<div class="muted">24 小时内暂无攻击源记录</div>';
       return;
     }
-    box.innerHTML = ips.map((item) => `
-      <div class="list-item" style="cursor:pointer" data-filter-ip="${esc(item.ip)}">
+    box.innerHTML = ips.map((item) => {
+      const rules = Array.isArray(item.rules) ? item.rules : [];
+      const shownRules = rules.slice(0, 2).map((r) => `<span class="rule-code" style="margin-left:4px">${esc(r)}</span>`).join("");
+      const extraRules = rules.length > 2 ? `<span class="muted" style="margin-left:4px">+${rules.length - 2}</span>` : "";
+      return `
+      <div class="list-item list-item-clickable" data-filter-ip="${esc(item.ip)}">
         <div>
-          <div class="mono">${esc(item.ip)}</div>
+          <div class="mono">${esc(item.ip)}${shownRules}${extraRules}</div>
           <div class="muted">${esc(fmtGeo(item) || "未知归属")} · 波及 ${item.node_count} 台</div>
         </div>
         <span class="badge sev-high">×${item.hits}</span>
       </div>
-    `).join("");
+    `;
+    }).join("");
+    syncTopIpActive();
     box.querySelectorAll("[data-filter-ip]").forEach((el) => {
       el.addEventListener("click", () => {
-        $("f-q").value = el.getAttribute("data-filter-ip");
+        const ip = el.getAttribute("data-filter-ip") || "";
+        if ($("f-q").value.trim() === ip) {
+          $("f-q").value = "";
+          state.offset = 0;
+          syncTopIpActive();
+          loadEvents();
+          showToast("已取消来源 IP 筛选");
+          return;
+        }
+        $("view-tabs").querySelectorAll("[data-view]").forEach((b) => {
+          b.classList.toggle("active", b.getAttribute("data-view") === "all");
+        });
+        $("f-sev").value = "";
+        $("f-cat").value = "";
+        $("f-rule").value = "";
+        $("f-status").value = "";
+        $("f-q").value = ip;
         state.offset = 0;
+        syncTopIpActive();
         loadEvents();
+        const panel = $("events-panel");
+        if (panel && typeof panel.scrollIntoView === "function") {
+          panel.scrollIntoView({ behavior: "smooth", block: "start" });
+        }
+        showToast(`已按来源 IP 筛选: ${ip}`);
       });
     });
   }
@@ -1588,6 +1626,7 @@
 
   let searchTimer = null;
   $("f-q").addEventListener("input", () => {
+    syncTopIpActive();
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => { state.offset = 0; loadEvents(); }, 250);
   });
