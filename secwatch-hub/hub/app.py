@@ -54,6 +54,17 @@ STATIC_AGENT_PATH = os.path.join(STATIC_DIR, "secwatch_agent.py")
 STATIC_UPDATER_PATH = os.path.join(STATIC_DIR, "secwatch-update")
 STATIC_INSTALLER_PATH = os.path.join(STATIC_DIR, "install-agent.sh")
 STATIC_SERVICE_TMPL_PATH = os.path.join(STATIC_DIR, "secwatch-agent.service.tmpl")
+STATIC_FAVICON_ICO_PATH = os.path.join(STATIC_DIR, "favicon.ico")
+STATIC_FAVICON_PNG_PATH = os.path.join(STATIC_DIR, "favicon.png")
+STATIC_FAVICON_SVG_PATH = os.path.join(STATIC_DIR, "favicon.svg")
+STATIC_APPLE_TOUCH_ICON_PATH = os.path.join(STATIC_DIR, "apple-touch-icon.png")
+STATIC_ICON_ROUTES = {
+    "/favicon.ico": (STATIC_FAVICON_ICO_PATH, "image/x-icon"),
+    "/favicon.png": (STATIC_FAVICON_PNG_PATH, "image/png"),
+    "/favicon.svg": (STATIC_FAVICON_SVG_PATH, "image/svg+xml"),
+    "/apple-touch-icon.png": (STATIC_APPLE_TOUCH_ICON_PATH, "image/png"),
+    "/apple-touch-icon-precomposed.png": (STATIC_APPLE_TOUCH_ICON_PATH, "image/png"),
+}
 SESSION_COOKIE_NAME = "secwatch_sid"
 NODE_ID = r"(node-[0-9a-f]{8})"
 MAX_SQLITE_ID = 2**63 - 1
@@ -148,6 +159,12 @@ class HubRuntime:
         self._bg_threads: List[threading.Thread] = []
         with open(STATIC_INDEX_PATH, "r", encoding="utf-8") as fh:
             self.index_html_bytes = fh.read().encode("utf-8")
+        icon_cache: Dict[str, bytes] = {}
+        self.icon_assets: Dict[str, Tuple[bytes, str]] = {}
+        for route, (asset_path, content_type) in STATIC_ICON_ROUTES.items():
+            if asset_path not in icon_cache:
+                icon_cache[asset_path] = _read_static_asset(asset_path)
+            self.icon_assets[route] = (icon_cache[asset_path], content_type)
 
     def reserve_ingest_budget(self, node_id: str, *, requests: int = 0, events: int = 0) -> int:
         """Charge the current minute; return seconds until reset when over budget."""
@@ -393,6 +410,22 @@ def make_handler(runtime: HubRuntime):
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_static_bytes(
+            self,
+            body: bytes,
+            content_type: str,
+            cache_control: str = "public, max-age=86400",
+        ) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", cache_control)
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
         def _get_session_token(self) -> Optional[str]:
             raw_cookie = self.headers.get("Cookie", "")
             if not raw_cookie:
@@ -440,6 +473,10 @@ def make_handler(runtime: HubRuntime):
 
             if path == "/":
                 self._send_html(runtime.index_html_bytes)
+                return
+            icon_asset = runtime.icon_assets.get(path)
+            if icon_asset is not None:
+                self._send_static_bytes(icon_asset[0], icon_asset[1])
                 return
             if path == "/healthz":
                 self._send_json(200, {"status": "ok"})
