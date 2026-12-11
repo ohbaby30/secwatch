@@ -45,6 +45,7 @@ RULE_CATALOG: Dict[str, RuleMeta] = {
 
 VALID_SEVERITIES = {"critical", "high", "medium", "info"}
 VALID_STATUSES = {"open", "resolved", "ignored"}
+AUTO_RESOLVED_PERIMETER_RULES = frozenset({"SSH-101", "FW-401", "FW-402", "WEB-401", "WEB-403"})
 MAX_SAFE_INTEGER = 2**53 - 1
 MAX_EVENT_COUNT = 1_000_000
 MAX_EVENT_RAW_BYTES = 8 * 1024

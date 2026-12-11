@@ -1,6 +1,7 @@
 """SQLite WAL data layer for SecWatch Hub."""
 
 from contextlib import contextmanager
+import calendar
 import json
 import math
 import os
@@ -152,16 +153,18 @@ BYTES_PER_GB = 1024 ** 3
 
 
 def compute_traffic_period_key(reset_day: int, now_ts: Optional[int] = None) -> str:
-    """Return billing period start date YYYY-MM-DD for reset_day (1..28)."""
-    day = max(1, min(28, int(reset_day or 1)))
+    """Return billing period start date YYYY-MM-DD for reset_day (1..31), clamping to month end in short months."""
+    target_day = max(1, min(31, int(reset_day or 1)))
     lt = time.localtime(now_ts if now_ts is not None else int(time.time()))
     year, month, mday = lt.tm_year, lt.tm_mon, lt.tm_mday
-    if mday < day:
+    eff_day = min(target_day, calendar.monthrange(year, month)[1])
+    if mday < eff_day:
         month -= 1
         if month < 1:
             month = 12
             year -= 1
-    return f"{year:04d}-{month:02d}-{day:02d}"
+        eff_day = min(target_day, calendar.monthrange(year, month)[1])
+    return f"{year:04d}-{month:02d}-{eff_day:02d}"
 
 
 def calc_traffic_used_bytes(rx: int, tx: int, offset: int, mode: str) -> int:
@@ -264,6 +267,20 @@ class Database:
         # Downgrade legacy normal container-appear DOCK-502 events to info
         self._conn.execute(
             "UPDATE events SET severity = 'info', status = 'resolved' WHERE rule_id = 'DOCK-502' AND title LIKE '新容器出现:%' AND severity = 'medium'"
+        )
+        migrated_udp = self._conn.execute(
+            "SELECT 1 FROM settings WHERE key = 'migration_v201_udp_ephemeral'"
+        ).fetchone()
+        if not migrated_udp:
+            self._conn.execute(
+                "DELETE FROM events WHERE rule_id = 'NET-303' AND target LIKE 'udp/%' AND CAST(SUBSTR(target, 5) AS INTEGER) >= 32768"
+            )
+            self._conn.execute(
+                "INSERT OR REPLACE INTO settings(key, value, updated_at) VALUES ('migration_v201_udp_ephemeral', '1', ?)",
+                (int(time.time()),),
+            )
+        self._conn.execute(
+            "UPDATE events SET status = 'resolved' WHERE rule_id IN ('SSH-101', 'FW-401', 'FW-402', 'WEB-401', 'WEB-403') AND status = 'open'"
         )
         self._conn.commit()
 
@@ -753,7 +770,7 @@ class Database:
         m = mode.strip().lower() if mode else "both"
         if m not in VALID_TRAFFIC_MODES:
             m = "both"
-        r_day = max(1, min(28, int(reset_day)))
+        r_day = max(1, min(31, int(reset_day)))
         with self.tx(immediate=True) as conn:
             now = int(now_ts) if now_ts is not None else int(time.time())
             row = conn.execute(

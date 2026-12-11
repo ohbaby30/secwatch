@@ -34,6 +34,7 @@ from hub.geoip import GeoIPWorker
 from hub.notifier import Notifier, is_http_url
 from hub.qrcode_svg import make_qr_svg
 from hub.rules import (
+    AUTO_RESOLVED_PERIMETER_RULES,
     MAX_SAFE_INTEGER,
     VALID_STATUSES,
     apply_whitelist,
@@ -1035,7 +1036,11 @@ def make_handler(runtime: HubRuntime):
                         sev, status, wl_flag = apply_whitelist(norm, node_id, whitelist_rules)
                         active_targets = active_findings.get(norm["rule_id"])
                         recovered = active_targets is not None and norm["target"] not in active_targets
-                        if (sev == "info" or recovered) and status == "open":
+                        if (
+                            sev == "info"
+                            or recovered
+                            or (sev == "medium" and norm["rule_id"] in AUTO_RESOLVED_PERIMETER_RULES)
+                        ) and status == "open":
                             status = "resolved"
                         if norm["rule_id"] in runtime.db.STATEFUL_RULES and status == "open":
                             stored, should_notify = runtime.db.upsert_stateful_event(

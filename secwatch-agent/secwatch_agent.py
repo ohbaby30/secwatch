@@ -24,7 +24,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "2.0.0"
+AGENT_VERSION = "2.0.1"
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_EVENTS_PER_REQUEST = 200
 MAX_EVENT_BATCH_BYTES = 1024 * 1024
@@ -802,12 +802,31 @@ def collect_fim(
     return events
 
 
+def _read_ephemeral_port_range(
+    path: str = "/proc/sys/net/ipv4/ip_local_port_range",
+) -> Tuple[int, int]:
+    """Read Linux ephemeral port range, falling back to (32768, 65535)."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            parts = fh.read().split()
+        if len(parts) >= 2:
+            low = int(parts[0])
+            high = int(parts[1])
+            if 1024 <= low < high <= 65535:
+                return low, max(high, 65535)
+    except (OSError, ValueError):
+        pass
+    return 32768, 65535
+
+
 def parse_ss_output(
     ss_stdout: str,
     watch_services: Tuple[str, ...],
     watch_ports: Tuple[int, ...],
+    ephemeral_range: Optional[Tuple[int, int]] = None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """Parse `ss -tunap` output into listening ports and watched service clients."""
+    ephem_low, ephem_high = ephemeral_range if ephemeral_range is not None else _read_ephemeral_port_range()
     listening: List[Dict[str, Any]] = []
     client_counter: Dict[Tuple[str, int, str], int] = Counter()
     watched_listen_ports: Set[Tuple[str, int]] = set()
@@ -819,12 +838,25 @@ def parse_ss_output(
             continue
         proto, status, local_ep, peer_ep, proc_name, pid = match.groups()
         host, port = parse_host_port(local_ep)
-        if status == "LISTEN" or (proto == "udp" and status == "UNCONN"):
+        if status == "LISTEN":
             listening.append({
                 "proto": proto, "host": host, "port": port,
                 "process": proc_name or "", "pid": int(pid) if pid else 0,
             })
             if (proc_name or "").lower() in watch_services and port > 0:
+                watched_listen_ports.add((proto, port))
+        elif proto == "udp" and status == "UNCONN":
+            _, peer_port = parse_host_port(peer_ep)
+            is_wildcard_peer = peer_port == 0 and (peer_ep.endswith(":*") or peer_ep in {"*", "*:*"})
+            if port <= 0 or not is_wildcard_peer:
+                continue
+            if port not in watch_ports and ephem_low <= port <= ephem_high:
+                continue
+            listening.append({
+                "proto": proto, "host": host, "port": port,
+                "process": proc_name or "", "pid": int(pid) if pid else 0,
+            })
+            if (proc_name or "").lower() in watch_services:
                 watched_listen_ports.add((proto, port))
         elif status == "ESTAB" and 1 <= port <= 65535:
             peer, _ = parse_host_port(peer_ep)

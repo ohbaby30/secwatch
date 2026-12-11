@@ -243,7 +243,7 @@
   .traffic-fill { height: 100%; background: var(--accent); border-radius: 4px; transition: width 0.25s; }
   .traffic-fill.warn { background: var(--medium); }
   .traffic-fill.crit { background: var(--critical); }
-  .traffic-cfg-box { background: var(--bg); border: 1px solid var(--accent); border-radius: 10px; padding: 12px; margin-bottom: 12px; }
+  .traffic-cfg-box { background: var(--bg); border: 1px solid var(--accent); border-radius: 10px; padding: 12px; margin: 4px 0 10px 0; }
   .traffic-cfg-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 8px 0; }
   .node-tags { display: flex; flex-wrap: wrap; gap: 4px; }
   .tag {
@@ -732,7 +732,7 @@
             <div class="traffic-cfg-grid">
               <div class="field" style="margin:0"><label for="nt-quota">月流量上限 (GB, 0 不限)</label><input id="nt-quota" class="input" type="number" min="0" step="0.1" value="0"></div>
               <div class="field" style="margin:0"><label for="nt-mode">计费方式</label><select id="nt-mode" class="select"><option value="both">双向合计 (上行+下行)</option><option value="out">仅出站 (上行)</option><option value="in">仅入站 (下行)</option><option value="max">出入站取大值</option></select></div>
-              <div class="field" style="margin:0"><label for="nt-reset-day">每月重置日 (1-28)</label><input id="nt-reset-day" class="input" type="number" min="1" max="28" value="1"></div>
+              <div class="field" style="margin:0"><label for="nt-reset-day">每月重置日 (1-31)</label><input id="nt-reset-day" class="input" type="number" min="1" max="31" value="1"></div>
             </div>
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-top:8px">
               <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
@@ -868,6 +868,7 @@
     nodeOrderVersion: 0,
     managedNodes: [],
     draggingNodeId: "",
+    editingTrafficNodeId: null,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -1562,8 +1563,38 @@
     $("new-token-box").classList.add("hidden");
   }
 
+  function parkTrafficBox(hide = false) {
+    const trafficBox = $("node-traffic-box");
+    const tabNodes = $("tab-nodes");
+    if (trafficBox && tabNodes && trafficBox.parentElement !== tabNodes) {
+      tabNodes.appendChild(trafficBox);
+    }
+    if (hide && trafficBox) {
+      trafficBox.classList.add("hidden");
+      state.editingTrafficNodeId = null;
+    }
+  }
+
+  function mountTrafficBoxUnder(nodeId, scroll = false) {
+    const trafficBox = $("node-traffic-box");
+    const listBox = $("nodes-manage-list");
+    if (!trafficBox || !listBox) return;
+    const row = Array.from(listBox.querySelectorAll(".node-manage-item")).find(
+      (el) => el.getAttribute("data-node-id") === nodeId
+    );
+    if (!row) {
+      parkTrafficBox(true);
+      return;
+    }
+    row.insertAdjacentElement("afterend", trafficBox);
+    trafficBox.classList.remove("hidden");
+    if (scroll) {
+      trafficBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }
+
   async function openManageModal() {
-    $("node-traffic-box").classList.add("hidden");
+    parkTrafficBox(true);
     $("modal-backdrop").classList.remove("hidden");
     await Promise.all([loadNodesManage(), loadWhitelistManage(), loadNotifySettings(), loadAccountSecurity()]);
   }
@@ -1575,8 +1606,10 @@
   }, () => state.nodeOrderVersion);
 
   function renderNodesManage(list) {
+    parkTrafficBox(false);
     const box = $("nodes-manage-list");
     if (!list.length) {
+      parkTrafficBox(true);
       box.innerHTML = '<div class="muted">暂无节点</div>';
       return;
     }
@@ -1616,6 +1649,10 @@
     box.querySelectorAll("[data-traffic-node]").forEach((b) => {
       b.addEventListener("click", () => {
         const nid = b.getAttribute("data-traffic-node");
+        if (state.editingTrafficNodeId === nid && !$("node-traffic-box").classList.contains("hidden")) {
+          parkTrafficBox(true);
+          return;
+        }
         const node = list.find((item) => item.id === nid);
         if (!node) return;
         const tr = node.traffic || {};
@@ -1627,7 +1664,8 @@
         $("nt-reset-day").value = String(tr.reset_day || 1);
         $("nt-cal-gb").value = "";
         $("nt-reset-now").checked = false;
-        $("node-traffic-box").classList.remove("hidden");
+        state.editingTrafficNodeId = node.id;
+        mountTrafficBoxUnder(node.id, true);
       });
     });
 
@@ -1655,6 +1693,15 @@
         await loadSummary();
       });
     });
+
+    if (state.editingTrafficNodeId) {
+      const stillExists = list.some((item) => item.id === state.editingTrafficNodeId);
+      if (stillExists && !$("node-traffic-box").classList.contains("hidden")) {
+        mountTrafficBoxUnder(state.editingTrafficNodeId, false);
+      } else {
+        parkTrafficBox(true);
+      }
+    }
   }
 
   function shellQuote(value) {
@@ -2031,7 +2078,7 @@
   $("btn-hide-install").addEventListener("click", hideInstallCmd);
 
   $("btn-cancel-traffic").addEventListener("click", () => {
-    $("node-traffic-box").classList.add("hidden");
+    parkTrafficBox(true);
   });
   $("form-node-traffic").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -2048,7 +2095,7 @@
           reset_usage: $("nt-reset-now").checked,
         }),
       });
-      $("node-traffic-box").classList.add("hidden");
+      parkTrafficBox(true);
       showToast("流量配额设置已保存");
       await Promise.all([loadNodesManage(), loadSummary()]);
     } catch (err) {

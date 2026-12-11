@@ -5,7 +5,7 @@ import ipaddress
 import os
 
 
-HUB_VERSION = "2.0.0"
+HUB_VERSION = "2.0.1"
 
 
 def _env_bool(name: str, default: bool) -> bool:
