@@ -427,12 +427,28 @@ def apply_update(
 def main() -> None:
     parser = argparse.ArgumentParser(description="更新 SecWatch Agent 或更新器")
     parser.add_argument("--update-self", action="store_true", help="仅更新 secwatch-update")
+    parser.add_argument("--no-self-update", action="store_true", help="跳过自动检查并更新 secwatch-update")
     parser.add_argument("--allow-http", action="store_true", help="允许明文 HTTP，仅供本地测试")
     args = parser.parse_args()
     if os.geteuid() != 0:
         print("请使用 root 或 sudo 运行: sudo secwatch-update", file=sys.stderr)
         sys.exit(1)
     try:
+        if (
+            not args.update_self
+            and not args.no_self_update
+            and os.environ.get("SECWATCH_UPDATER_REEXEC") != "1"
+        ):
+            self_updated, self_msg = apply_update(update_self=True, allow_http=args.allow_http)
+            if self_updated:
+                print(f"[SecWatch] 更新器{self_msg} 正在继续升级 Agent...", flush=True)
+                reexec_env = dict(os.environ)
+                reexec_env["SECWATCH_UPDATER_REEXEC"] = "1"
+                os.execve(
+                    sys.executable,
+                    [sys.executable, os.path.realpath(__file__), *sys.argv[1:]],
+                    reexec_env,
+                )
         _, msg = apply_update(update_self=args.update_self, allow_http=args.allow_http)
         print(f"[SecWatch] {msg}")
     except Exception as exc:

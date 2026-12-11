@@ -1,4 +1,4 @@
-# SecWatch — Debian / Ubuntu 多机安全监控看板 (Hub / Agent v2.2.0)
+# SecWatch — Debian / Ubuntu 多机安全监控看板 (Hub / Agent v2.2.1)
 
 轻量、零第三方 Python 依赖的多机集中安全看板：由 1 台主控端 Hub（Docker Compose + 跨机 NPM / 同机 Caddy HTTPS）接收多台 Debian / Ubuntu 服务器的增量安全事件，并在受登录保护的单页 HTML 看板中实时呈现。
 
@@ -47,5 +47,5 @@ Hub 对请求头与普通请求体各设 10 秒读取上限，已认证 Agent �
 - **主控端升级**：`docker compose pull && docker compose up -d`
 - **主控端停用与回退**：`docker compose down`（保留 `./data/secwatch.db`）；如需回退，在 `docker-compose.yml` 指定目标版本标签（如 `:vX.Y.Z`）后执行 `docker compose up -d`
 - **被控端状态**：`sudo systemctl status secwatch-agent`、`sudo journalctl -u secwatch-agent -n 50 --no-pager`
-- **被控端升级**。先部署 v2.2.0 Hub，再执行 `sudo secwatch-update --update-self` 和 `sudo secwatch-update`。更新器以新版进程完成首轮本地采集和落盘为准。出现「已启动，上报待验证」时，可在看板查看节点版本和最后心跳。
+- **被控端升级**。先部署新版 Hub，再执行 `sudo secwatch-update`（会自动先检查并更新更新器自身，再升级 Agent）。更新器以新版进程完成首轮本地采集和落盘为准。出现「已启动，上报待验证」时，可在看板查看节点版本和最后心跳。
 - **被控端停用 / 卸载**。执行 `sudo systemctl stop secwatch-agent` 可保留配置和状态。执行 `sudo bash ./install-agent.sh --uninstall` 会一并清除配置、队列、更新锁和备份。

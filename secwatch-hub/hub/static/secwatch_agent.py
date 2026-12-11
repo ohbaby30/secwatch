@@ -26,7 +26,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "2.2.0"
+AGENT_VERSION = "2.2.1"
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
 MAX_FIM_SCAN_BYTES = 8 * 1024 * 1024
@@ -788,6 +788,7 @@ def collect_fim(
     ts = int(time.time())
     baseline: Dict[str, Dict[str, Any]] = state.data.setdefault("fim", {})
     is_initial = not state.data.get("fim_initialized", bool(baseline))
+    migrating_legacy_fim = bool(baseline) and not state.data.get("fim_initialized", False)
     candidates = {path for pattern in patterns for path in _fim_candidates(pattern)}
     events: List[Dict[str, Any]] = []
     new_baseline: Dict[str, Dict[str, Any]] = {}
@@ -865,7 +866,14 @@ def collect_fim(
 
     if not is_initial:
         for key in sorted(baseline.keys() - new_baseline.keys()):
-            display = _safe_utf8(_original_path(key))
+            orig_path = _original_path(key)
+            if migrating_legacy_fim:
+                try:
+                    if os.path.islink(orig_path):
+                        continue
+                except OSError:
+                    pass
+            display = _safe_utf8(orig_path)
             events.append(_fim_event(ts, display, "关键文件被删除", "受监控的普通文件已不存在或无法安全打开",
                                      {"change": "deleted"}))
 
