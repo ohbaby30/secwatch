@@ -45,6 +45,7 @@ from hub.rules import (
     normalize_event,
     parse_ip,
 )
+from hub.telegram_bot import TelegramBotWorker
 
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "static")
@@ -139,6 +140,7 @@ class HubRuntime:
         self.geoip = GeoIPWorker(self.db, self.config)
         self.notifier = Notifier(self.db, self.config)
         self.sse = SSEBroker(max_clients=self.config.max_sse_clients)
+        self.telegram_bot = TelegramBotWorker(self.db, self.config, self.notifier, self.sse)
         self._ingest_lock = threading.Lock()
         self._ingest_window = -1
         self._ingest_usage: Dict[str, Tuple[int, int]] = {}
@@ -166,6 +168,7 @@ class HubRuntime:
 
     def start_background(self) -> None:
         self.geoip.start()
+        self.telegram_bot.start()
         t_offline = threading.Thread(target=self._offline_loop, name="offline-watchdog", daemon=True)
         t_cleanup = threading.Thread(target=self._cleanup_loop, name="retention-cleanup", daemon=True)
         t_offline.start()
@@ -174,6 +177,7 @@ class HubRuntime:
 
     def stop(self) -> None:
         self._stop.set()
+        self.telegram_bot.stop()
         self.geoip.stop()
         self.notifier.stop()
         self.db.close()
@@ -1283,6 +1287,12 @@ def make_handler(runtime: HubRuntime):
                     updates["telegram_bot_token"] = tok
             if "telegram_chat_id" in body:
                 updates["telegram_chat_id"] = str(body["telegram_chat_id"] or "").strip()
+            if "telegram_interactive" in body:
+                interactive = body["telegram_interactive"]
+                if type(interactive) is not bool:
+                    self._send_json(400, {"error": "telegram_interactive 必须是布尔值"})
+                    return
+                updates["telegram_interactive"] = "1" if interactive else "0"
             if "webhook_url" in body:
                 wh = str(body["webhook_url"] or "").strip()
                 if wh != "__KEEP__":
@@ -1296,6 +1306,7 @@ def make_handler(runtime: HubRuntime):
                 except (TypeError, ValueError):
                     pass
             runtime.db.set_settings(updates)
+            runtime.telegram_bot.wake()
             self._send_json(200, {"ok": True})
 
         def _handle_sse(self, token_hash: str) -> None:

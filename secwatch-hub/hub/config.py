@@ -5,7 +5,7 @@ import ipaddress
 import os
 
 
-HUB_VERSION = "2.0.1"
+HUB_VERSION = "2.1.0"
 
 
 def _env_bool(name: str, default: bool) -> bool:
@@ -57,6 +57,7 @@ class HubConfig:
     trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
     ingest_requests_per_minute: int = 60
     ingest_events_per_minute: int = 2000
+    telegram_interactive: bool = True
 
 
 def load_config() -> HubConfig:
@@ -92,6 +93,7 @@ def load_config() -> HubConfig:
         ).strip(),
         telegram_bot_token=os.environ.get("SECWATCH_TELEGRAM_BOT_TOKEN", "").strip(),
         telegram_chat_id=os.environ.get("SECWATCH_TELEGRAM_CHAT_ID", "").strip(),
+        telegram_interactive=_env_bool("SECWATCH_TELEGRAM_INTERACTIVE", True),
         webhook_url=os.environ.get("SECWATCH_WEBHOOK_URL", "").strip(),
         notify_cooldown_seconds=_env_int("SECWATCH_NOTIFY_COOLDOWN_SECONDS", 300, minimum=0),
         mask_node_ip=_env_bool("SECWATCH_MASK_NODE_IP", True),

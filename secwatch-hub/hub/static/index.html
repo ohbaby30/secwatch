@@ -778,6 +778,9 @@
             <input id="n-tg-chat" class="input" type="text" placeholder="如 -1001234567890">
           </div>
           <div class="field">
+            <label><input id="n-tg-interactive" type="checkbox"> 启用 Telegram 交互按钮和命令</label>
+          </div>
+          <div class="field">
             <label>通用 Webhook URL（可选，已脱敏只写不回显）</label>
             <input id="n-webhook" class="input" type="password" placeholder="https://...">
             <div id="n-webhook-hint" class="muted" style="margin-top:4px"></div>
@@ -1551,6 +1554,7 @@
     });
     es.addEventListener("heartbeat", scheduleRefresh);
     es.addEventListener("node_update", scheduleRefresh);
+    es.addEventListener("event_update", scheduleRefresh);
     if (!state.pollTimer) {
       state.pollTimer = setInterval(scheduleRefresh, 20000);
     }
@@ -1754,6 +1758,7 @@
     $("n-tg-token").value = data.has_telegram_token ? "__KEEP__" : "";
     $("n-tg-hint").textContent = data.has_telegram_token ? `当前已配置 (${data.telegram_bot_token_masked})` : "未配置";
     $("n-tg-chat").value = data.telegram_chat_id || "";
+    $("n-tg-interactive").checked = data.telegram_interactive;
     $("n-webhook").value = data.has_webhook_url ? "__KEEP__" : "";
     $("n-webhook-hint").textContent = data.has_webhook_url ? `当前已配置 (${data.webhook_url_masked})` : "未配置";
     $("n-cooldown").value = String(data.notify_cooldown_seconds ?? 300);
@@ -2131,6 +2136,7 @@
       body: JSON.stringify({
         telegram_bot_token: $("n-tg-token").value.trim(),
         telegram_chat_id: $("n-tg-chat").value.trim(),
+        telegram_interactive: $("n-tg-interactive").checked,
         webhook_url: $("n-webhook").value.trim(),
         notify_cooldown_seconds: Number($("n-cooldown").value || 300),
       }),

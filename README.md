@@ -1,4 +1,4 @@
-# SecWatch — Debian / Ubuntu 多机安全监控看板 (v2.0.1)
+# SecWatch — Debian / Ubuntu 多机安全监控看板 (Hub v2.1.0)
 
 轻量、零第三方 Python 依赖的多机集中安全看板：由 1 台主控端 Hub（Docker Compose + 跨机 NPM / 同机 Caddy HTTPS）接收多台 Debian / Ubuntu 服务器的增量安全事件，并在受登录保护的单页 HTML 看板中实时呈现。
 
@@ -9,6 +9,7 @@
 - **代理活跃访客可见**：复用 `ss` 快照自动发现 `xray`/`sing-box`/`v2ray`/`frps`/`hysteria`/`tuic`/`trojan`/`realm`/`gost`/`snell-server` 访客 IP 与连接数（`SVC-501`）及 FRP 日志告警（`FRP-601/602/603`），不记录访问目标域名。
 - **跨重启流量统计与月配额告警**：自动识别公网默认路由网卡（排除 Docker / 虚拟网卡），支持每台主机配置月流量上限（GB）、计费方式（双向/出站/入站/取大值）、每月重置日（1–31，小月自动按月末对齐）与校准值，达 85% / 95% / 100% 触发 `TRAF-701` 告警。
 - **后台安全加固与只读边界**：默认隐藏公网 IP 与 Webhook URL，支持防爆破登录、陌生 IP 登录告警（`HUB-900`）、离线二维码 TOTP 两步验证、版本同步对比、复制排查命令、白名单与 Telegram / Webhook 推送。
+- **Telegram 交互告警**：在推送消息中标记已处理、忽略、复制排查命令，或二次确认后为当前节点和规则加白来源 IP。`/status` 查看节点状态、告警与流量，`/pending` 查看最近待处理的高危告警。
 
 ## 1. 主控端部署（Docker Compose）
 
@@ -26,6 +27,8 @@ docker compose up -d
 ```
 
 > 反代与安全提示：跨机 NPM 建议经 WireGuard / Tailscale 回源并粘贴 `npm-advanced.conf.example` 关闭缓冲以支持 SSE；若 `SECWATCH_BIND_ADDR=0.0.0.0`，请在云安全组或 `DOCKER-USER` 限制 `8780` 仅放行反代 IP。同机 Caddy 可参考 `Caddyfile.example` 并将 `SECWATCH_BIND_ADDR` 设为 `127.0.0.1`。如需本地源码构建，可执行 `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`。
+
+在**告警推送**中配置 Telegram Bot Token 和数字 Chat ID。交互默认开启，可在该页关闭并继续接收告警，也可通过 `SECWATCH_TELEGRAM_INTERACTIVE=false` 设置默认值。Hub 通过出站 HTTPS 长轮询接收消息。每个 Bot 由一台 Hub 轮询，且该 Bot 未设置 Telegram webhook。指定私聊时先向 Bot 发 `/start`。指定群聊时，群成员均可操作 Hub 告警。Hub 重启后，尚未确认的加白操作需重新发起。现有 Agent v2.0.1 可直接配合使用。
 
 ## 2. 被控端接入（Debian / Ubuntu）
 
