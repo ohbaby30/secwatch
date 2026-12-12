@@ -1298,11 +1298,18 @@
         ? `<span class="badge sev-high node-status">${n.open_high_count} 高危</span>`
         : `<span class="muted node-status">${n.status === "online" ? "在线" : "失联"}</span>`;
       const coverage = { ok:"覆盖正常", degraded:"监控覆盖降级", stale:"数据过期", unknown:"覆盖未知" };
-      const details = Object.entries(n.collector_health || {}).filter(([,v]) => v.degraded || v.last_issue_at)
-        .map(([name,v]) => name + " · " + (v.stale ? "过期" : v.status) +
-          (v.last_issue_reason ? " · " + v.last_issue_reason : "") +
-          (v.last_issue_at ? " · 最近异常 " + fmtTime(v.last_issue_at) : "") +
-          (v.recovered_at ? " · 恢复 " + fmtTime(v.recovered_at) : ""));
+      const formatHealth = ([name, v]) => name + " · " + (v.stale ? "过期" : v.status) +
+        (v.last_issue_reason ? " · " + v.last_issue_reason : "") +
+        (v.last_issue_at ? " · 最近异常 " + fmtTime(v.last_issue_at) : "") +
+        (v.recovered_at ? " · 恢复 " + fmtTime(v.recovered_at) : "");
+      const activeIssues = Object.entries(n.collector_health || {}).filter(([,v]) => v.degraded).map(formatHealth);
+      const historyIssues = Object.entries(n.collector_health || {}).filter(([,v]) => !v.degraded && v.last_issue_at).map(formatHealth);
+      const dotTip = n.coverage_state === "ok"
+        ? (historyIssues.length ? `监控覆盖正常（近期曾恢复：${historyIssues.join("；")}）` : "监控覆盖正常")
+        : (coverage[n.coverage_state] || "覆盖未知");
+      const coverageHtml = (n.coverage_state !== "ok" || activeIssues.length)
+        ? `<div class="node-meta" style="color: var(--high)">${esc(coverage[n.coverage_state] || "覆盖未知")}${activeIssues.map(text => "<div>" + esc(text) + "</div>").join("")}</div>`
+        : "";
       const tags = (n.collectors || []).map((c) => `<span class="tag">${esc(c)}</span>`).join("");
       const tr = n.traffic || {};
       let trafficHtml = "";
@@ -1331,14 +1338,11 @@
       return `
         <div class="node-card ${activeCls} ${sortCls}" data-node-id="${esc(n.id)}" ${state.sortMode ? 'draggable="true"' : ""}>
           <div class="node-head">
-            <div class="node-name">${state.sortMode ? '<span class="drag-handle">⋮⋮</span>' : ""}<span class="rule-code">#${esc(n.seq || "-")}</span><span class="dot ${dotCls}"></span><span class="node-title" title="${esc(n.name)}">${esc(n.name)}</span></div>
+            <div class="node-name">${state.sortMode ? '<span class="drag-handle">⋮⋮</span>' : ""}<span class="rule-code">#${esc(n.seq || "-")}</span><span class="dot ${dotCls}" title="${esc(dotTip)}"></span><span class="node-title" title="${esc(n.name)}">${esc(n.name)}</span></div>
             ${highBadge}
           </div>
           <div class="node-meta">${esc(n.os_info || "等待首次心跳")}${n.ip ? ` · ${esc(n.ip)}` : ""}</div>
-          <div class="node-meta" style="color: ${n.coverage_state === "ok" ? "var(--text-muted)" : "var(--high)"}">
-            ${esc(coverage[n.coverage_state] || "覆盖未知")}
-            ${details.map(text => "<div>" + esc(text) + "</div>").join("")}
-          </div>
+          ${coverageHtml}
           <div class="bars">
             <div class="bar-item">CPU ${cpu}%<div class="bar-track"><div class="bar-fill" style="width:${cpu}%"></div></div></div>
             <div class="bar-item">内存 ${mem}%<div class="bar-track"><div class="bar-fill" style="width:${mem}%"></div></div></div>

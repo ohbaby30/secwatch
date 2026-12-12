@@ -1,16 +1,15 @@
-# SecWatch — Debian / Ubuntu 多机安全监控看板 (Hub / Agent v2.3.1)
+# SecWatch — Debian / Ubuntu 多机安全监控看板
 
-轻量、零第三方 Python 依赖的多机集中安全看板：由 1 台主控端 Hub（Docker Compose + 跨机 NPM / 同机 Caddy HTTPS）接收多台 Debian / Ubuntu 服务器的增量安全事件，并在受登录保护的单页 HTML 看板中实时呈现。
+轻量、零第三方 Python 依赖的多机集中安全监控看板：由 1 台主控端 Hub（Docker Compose + HTTPS 反代）接收多台 Debian / Ubuntu 服务器的增量安全事件，并在受登录保护的单页 HTML 看板中实时呈现。
 
 ## 核心特性
 
-- **低资源占用，无第三方依赖**：日志增量采集（支持 Debian 13 `sshd-session`），按行数、字节数与时间分轮读取；5 MiB 离线队列按序上报，systemd 默认限制 `CPUQuota=10%` / `MemoryMax=80M`。
-- 文件完整性监控逐级拒绝符号链接，只对普通文件计算哈希。文件超过 2 MiB 时保留元数据并在日志中标明跳过哈希。
-- **智能分层降噪**：真实入侵与主机异常（SSH 登录、提权、关键文件篡改、可疑进程、新增监听端口等）留待人工「待审核」并推送告警；已被拦下的外围扫描（`SSH-101`、`FW-401/402`、`WEB-401/403`）与常规记录入库自动归档；自动过滤 Linux 临时出站 UDP 端口误报，状态型告警自动去重与自愈。
-- **代理活跃访客可见**：复用 `ss` 快照自动发现 `xray`/`sing-box`/`v2ray`/`frps`/`hysteria`/`tuic`/`trojan`/`realm`/`gost`/`snell-server` 访客 IP 与连接数（`SVC-501`）及 FRP 日志告警（`FRP-601/602/603`），不记录访问目标域名。
-- **跨重启流量统计与月配额告警**：自动识别公网默认路由网卡（排除 Docker / 虚拟网卡），支持每台主机配置月流量上限（GB）、计费方式（双向/出站/入站/取大值）、每月重置日（1–31，小月自动按月末对齐）与校准值，达 85% / 95% / 100% 触发 `TRAF-701` 告警。
-- **后台安全加固与只读边界**：默认隐藏公网 IP 与 Webhook URL，支持防爆破登录、陌生 IP 登录告警（`HUB-900`）、离线二维码 TOTP 两步验证、版本同步对比、复制排查命令、白名单与 Telegram / Webhook 推送。
-- **Telegram 交互告警**：在推送消息中标记已处理、忽略、复制排查命令，或二次确认后为当前节点和规则加白来源 IP。`/status` 查看节点状态、告警与流量，`/pending` 查看最近待处理的高危告警。
+- **低资源占用，无第三方依赖**：Hub 基于 Python 3.11 标准库 + SQLite WAL；Agent 基于 Python 3.8+ 标准库，支持 systemd 沙箱与 LXC，5 MiB 离线队列按序补报，默认限制 `CPUQuota=10%` / `MemoryMax=80M`。
+- **智能分层降噪**：高危入侵与主机异常（SSH 登录、提权、FIM 文件防篡改、可疑进程、新增监听端口等）留待「待审核」并推送告警；外围扫描拦截与 `INFO` 常规记录自动归档，支持处理/归档原因追踪与作用域加白。
+- **代理活跃访客与 FRP 可见**：复用 `ss` 快照统计 `xray`/`sing-box`/`v2ray`/`frps`/`hysteria`/`tuic`/`trojan`/`realm`/`gost`/`snell-server` 持续连接与访客 IP（不记录访问目标域名），并自动采集 FRP 鉴权与隧道日志。
+- **跨重启流量统计与月配额预警**：自动识别公网默认路由网卡，支持自定义月流量上限（GB）、计费方向与重置日（1–31 日），达 85% / 95% / 100% 触发 `TRAF-701` 告警。
+- **后台安全加固与只读边界**：默认隐藏公网 IP 与 Webhook URL，支持防爆破锁定、陌生 IP 登录告警、离线二维码 TOTP 两步验证、节点防误操作确认与只读排查命令复制。
+- **Telegram / Webhook 告警与交互**：支持独立渠道重试推送，可在 Telegram 直接标记已处理、忽略、查看排查命令或二次确认加白，以及 `/status`、`/pending` 只读查询。
 
 ## 1. 主控端部署（Docker Compose）
 
@@ -22,30 +21,24 @@ umask 077 && mkdir -p ./data
 curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/secwatch-hub/docker-compose.yml -o docker-compose.yml
 curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/secwatch-hub/.env.example -o .env
 chmod 600 .env && chmod 700 ./data
-# 编辑 .env：填写 SECWATCH_ADMIN_PASS；若跨机反代，配置 SECWATCH_TRUSTED_PROXIES 与 SECWATCH_BIND_ADDR
+# 编辑 .env：配置 SECWATCH_ADMIN_PASS（留空则在 ./data/secwatch.db.initial-password 生成初始密码）
+# 若跨机反代，配置 SECWATCH_TRUSTED_PROXIES 与 SECWATCH_BIND_ADDR
 chown -R 10001:10001 ./data
 docker compose up -d
 ```
 
-> 反代与安全提示：跨机 NPM 建议经 WireGuard / Tailscale 回源并粘贴 `npm-advanced.conf.example` 关闭缓冲以支持 SSE；若 `SECWATCH_BIND_ADDR=0.0.0.0`，请在云安全组或 `DOCKER-USER` 限制 `8780` 仅放行反代 IP。同机 Caddy 可参考 `Caddyfile.example` 并将 `SECWATCH_BIND_ADDR` 设为 `127.0.0.1`。如需本地源码构建，可执行 `docker compose -f docker-compose.yml -f docker-compose.build.yml up -d --build`。
-
-在**告警推送**中配置 Telegram Bot Token 和数字 Chat ID。交互默认开启，可在该页关闭并继续接收告警，也可通过 `SECWATCH_TELEGRAM_INTERACTIVE=false` 设置默认值。Hub 通过出站 HTTPS 长轮询接收消息。每个 Bot 由一台 Hub 轮询，且该 Bot 未设置 Telegram webhook。指定私聊时先向 Bot 发 `/start`。群聊默认只允许查询。需处理告警或加白时，在推送设置开启群聊写操作，或设置 `SECWATCH_TELEGRAM_GROUP_ACTIONS=true`。可通过推送设置或 `SECWATCH_TELEGRAM_ALLOWED_USER_IDS` 限制发起查询和按钮操作的 Telegram 用户 ID，多个 ID 用逗号分隔。加白确认须由同一用户在五分钟内完成，Hub 重启后须重新发起。推送设置会显示最近投递结果和长轮询状态。
-
-Hub 对请求头与普通请求体各设 10 秒读取上限，已认证 Agent 上报的请求体可在 120 秒内传送，单次上限 2 MiB。健康检查与 Agent 上报设有预留连接额度。首次补报的高危及严重事件在目标已消失时仍进入待审核，并标注最新扫描结果。
+> 反代提示：跨机 NPM 建议经 WireGuard / Tailscale 回源并参考 `npm-advanced.conf.example` 关闭缓冲以支持 SSE；同机 Caddy 可参考 `Caddyfile.example` 并将 `SECWATCH_BIND_ADDR` 设为 `127.0.0.1`。Telegram Bot Token 与交互开关可在看板「告警推送」页面直接配置。
 
 ## 2. 被控端接入（Debian / Ubuntu）
 
-1. 通过 HTTPS 登录看板，进入 **「节点与系统设置」→「服务器节点」** 创建节点，复制生成的一键安装命令到目标服务器执行（密钥仅展示一次）。
-2. 手动安装时上传 `secwatch-agent/` 下 4 个文件至同一目录并执行：`sudo bash ./install-agent.sh --hub https://sec.example.com --token-stdin --name node`。
-3. 常用可选参数：`--web-logs`（自定义 Web 日志路径）、`--watch-services` / `--watch-ports`（自定义代理服务或端口）、`--net-iface`（手动指定统计网卡）、`--uninstall`（彻底卸载）。
+1. 登录看板进入 **「节点与系统设置」→「服务器节点」** 创建节点，复制一键安装命令到目标服务器执行（密钥仅展示一次）。
+2. 手动安装可上传 `secwatch-agent/` 下 4 个文件至同一目录后执行：
+   `sudo bash ./install-agent.sh --hub https://sec.example.com --token-stdin --name node`
+3. 常用参数：`--web-logs`、`--watch-services`、`--watch-ports`、`--net-iface`、`--allow-http`、`--uninstall`。
 
-安装与更新默认使用 HTTPS。手动进行本地测试时，可用 `--allow-http` 或 `SECWATCH_ALLOW_HTTP=1` 显式放行明文 HTTP。
+## 3. 日常运维
 
-## 3. 日常运维与升级
+- **主控端**：查看 `docker compose ps` / `docker compose logs --tail=100 secwatch-hub`；升级 `docker compose pull && docker compose up -d`；停用 `docker compose down`（保留 `./data/secwatch.db`）。
+- **被控端**：查看 `sudo systemctl status secwatch-agent`；升级 `sudo secwatch-update`；停用 `sudo systemctl stop secwatch-agent`；卸载 `sudo bash ./install-agent.sh --uninstall`。
 
-- **主控端状态**：`docker compose ps`、`docker compose logs --tail=100 secwatch-hub`
-- **主控端升级**：`docker compose pull && docker compose up -d`
-- **主控端停用与回退**：`docker compose down`（保留 `./data/secwatch.db`）；如需回退，在 `docker-compose.yml` 指定目标版本标签（如 `:vX.Y.Z`）后执行 `docker compose up -d`
-- **被控端状态**：`sudo systemctl status secwatch-agent`、`sudo journalctl -u secwatch-agent -n 50 --no-pager`
-- **被控端升级**。先部署新版 Hub，再执行 `sudo secwatch-update`（会自动先检查并更新更新器自身，再升级 Agent）。更新器以新版进程完成首轮本地采集和落盘为准。出现「已启动，上报待验证」时，可在看板查看节点版本和最后心跳。
-- **被控端停用 / 卸载**。执行 `sudo systemctl stop secwatch-agent` 可保留配置和状态。执行 `sudo bash ./install-agent.sh --uninstall` 会一并清除配置、队列、更新锁和备份。
+版本变更与升级说明请查看 [GitHub Releases](https://github.com/ohbaby30/secwatch/releases)。
