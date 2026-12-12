@@ -1,4 +1,4 @@
-# SecWatch — Debian / Ubuntu 多机安全监控看板 (Hub / Agent v2.3.0)
+# SecWatch — Debian / Ubuntu 多机安全监控看板 (Hub / Agent v2.3.1)
 
 轻量、零第三方 Python 依赖的多机集中安全看板：由 1 台主控端 Hub（Docker Compose + 跨机 NPM / 同机 Caddy HTTPS）接收多台 Debian / Ubuntu 服务器的增量安全事件，并在受登录保护的单页 HTML 看板中实时呈现。
 

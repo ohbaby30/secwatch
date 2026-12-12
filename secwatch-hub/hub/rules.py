@@ -299,3 +299,49 @@ def build_remediation_commands(event: Dict[str, Any], *, include_mutations: bool
         })
 
     return commands
+
+
+def describe_event_resolution(event: Dict[str, Any]) -> Tuple[str, str]:
+    """Return a concise UI status badge and human-readable reason for an event."""
+    status = str(event.get("status") or "open")
+    severity = str(event.get("severity") or "")
+    rule_id = str(event.get("rule_id") or "")
+    presence = str(event.get("presence_state") or "")
+    whitelisted = bool(event.get("whitelisted"))
+    reviewed_at = event.get("reviewed_at")
+    raw = event.get("raw") if isinstance(event.get("raw"), dict) else {}
+
+    if status == "open":
+        if presence == "gone":
+            return "待审核", "高危风险需人工复核（最新扫描目标已消失）"
+        return "待审核", "尚未审核，等待管理员确认或处置"
+
+    if status == "ignored":
+        if whitelisted and not reviewed_at:
+            return "已忽略", "命中白名单规则，入库时自动忽略"
+        if whitelisted:
+            return "已忽略", "管理员审核加白并忽略该事件"
+        return "已忽略", "管理员手动标记为已忽略"
+
+    if status == "resolved":
+        if reviewed_at:
+            return "已处理", "管理员手动标记为已处理"
+        if severity == "info":
+            if rule_id == "SVC-501":
+                return "自动归档", "外露服务/代理连接记录（INFO），入库按常规行为自动归档"
+            if rule_id == "DOCK-502":
+                return "自动归档", "容器启动/常规状态变更记录（INFO），入库按常规行为自动归档"
+            if rule_id == "FRP-602":
+                return "自动归档", "FRP 正常登录或隧道上线记录（INFO），入库按常规行为自动归档"
+            return "自动归档", "常规行为记录（INFO），入库自动归档，无需人工处置"
+        if rule_id in AUTO_RESOLVED_PERIMETER_RULES and not (
+            rule_id == "WEB-401" and web_probe_succeeded(raw)
+        ):
+            return "自动归档", "系统判定为已被拦截的公网外围扫描/探测记录，入库按外围扫描自动归档"
+        if presence == "gone":
+            return "自动归档", "后续扫描确认目标已消失或恢复，由系统自动归档"
+        if rule_id == "NET-303":
+            return "已处理", "已标记为已处理（本机监听端口变更，早于审核时间字段记录或已确认属正常服务）"
+        return "已处理", "已标记为已处理（历史归档记录，早于审核时间字段记录）"
+
+    return status, ""

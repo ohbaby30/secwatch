@@ -16,7 +16,8 @@ from hub import collector_health
 from hub.redaction import redact_fields, redact_node_secret
 from hub.rules import (
     AUTO_RESOLVED_PERIMETER_RULES, HUB_ONLY_RULES, MAX_EVENT_COUNT, MAX_SAFE_INTEGER,
-    TARGET_GONE_HINT, is_valid_metric, is_valid_service_client, parse_ip, web_probe_succeeded,
+    TARGET_GONE_HINT, describe_event_resolution, is_valid_metric, is_valid_service_client,
+    parse_ip, web_probe_succeeded,
 )
 
 
@@ -1323,8 +1324,14 @@ class Database:
             where.append("e.category = ?")
             params.append(category)
         if rule_id:
-            where.append("e.rule_id = ?")
-            params.append(rule_id)
+            rules_list = [r.strip() for r in rule_id.split(",") if r.strip()]
+            if len(rules_list) == 1:
+                where.append("e.rule_id = ?")
+                params.append(rules_list[0])
+            elif len(rules_list) > 1:
+                placeholders = ",".join("?" for _ in rules_list)
+                where.append(f"e.rule_id IN ({placeholders})")
+                params.extend(rules_list)
         if status:
             where.append("e.status = ?")
             params.append(status)
@@ -1435,7 +1442,7 @@ class Database:
                 "org": row["org"] or "",
                 "is_private": bool(row["is_private"]),
             }
-        return {
+        event_dict = {
             "id": int(row["id"]),
             "node_id": row["node_id"],
             "node_name": row["node_name"],
@@ -1463,6 +1470,10 @@ class Database:
             "geo": geo,
             "created_at": int(row["created_at"]),
         }
+        status_badge, status_reason = describe_event_resolution(event_dict)
+        event_dict["status_badge"] = status_badge
+        event_dict["status_reason"] = status_reason
+        return event_dict
 
     # --- Whitelist ---
 

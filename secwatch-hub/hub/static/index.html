@@ -337,6 +337,7 @@
   .sev-info { background: var(--info-soft); color: var(--info); }
   .st-open { background: var(--high-soft); color: var(--high); }
   .st-resolved { background: var(--ok-soft); color: var(--ok); }
+  .st-auto { background: var(--info-soft); color: var(--info); }
   .st-ignored { background: var(--bg); color: var(--text-muted); border: 1px solid var(--border); }
   .rule-code { font-family: var(--mono); font-size: 11px; color: var(--accent); background: var(--accent-soft); padding: 2px 6px; border-radius: 4px; white-space: nowrap; }
   .mono { font-family: var(--mono); font-size: 12px; }
@@ -675,6 +676,7 @@
         <div class="kv-k">发生时间</div><div id="d-time" class="mono"></div>
         <div class="kv-k">风险级别</div><div id="d-sev"></div>
         <div class="kv-k">审核状态</div><div id="d-status"></div>
+        <div class="kv-k">处理原因</div><div id="d-reason"></div>
         <div class="kv-k">来源 IP</div><div id="d-ip" class="mono"></div>
         <div class="kv-k">归属 / ASN</div><div id="d-geo"></div>
         <div class="kv-k">目标 / 对象</div><div id="d-target" class="mono"></div>
@@ -877,6 +879,7 @@
     appActive: false,
     sessionVersion: 0,
     selectedEventIds: new Set(),
+    viewRuleIds: "",
     batchSaving: false,
     rules: [],
     nodes: [],
@@ -1464,6 +1467,7 @@
         $("view-tabs").querySelectorAll("[data-view]").forEach((b) => {
           b.classList.toggle("active", b.getAttribute("data-view") === "all");
         });
+        state.viewRuleIds = "";
         $("f-sev").value = "";
         $("f-cat").value = "";
         $("f-rule").value = "";
@@ -1481,12 +1485,14 @@
     });
   }
 
+  const PERIMETER_SCAN_RULES = "SSH-101,FW-401,FW-402,WEB-401,WEB-403";
+
   function eventsUrl() {
     const params = new URLSearchParams({
       node_id: $("f-node").value,
       severity: $("f-sev").value,
       category: $("f-cat").value,
-      rule_id: $("f-rule").value,
+      rule_id: $("f-rule").value || state.viewRuleIds || "",
       status: $("f-status").value,
       q: $("f-q").value.trim(),
       limit: String(state.limit),
@@ -1524,7 +1530,8 @@
     }
     tbody.innerHTML = events.map((ev) => {
       const geoTxt = fmtGeo(ev.geo);
-      const stLabel = ev.status === "open" ? "待审核" : (ev.status === "resolved" ? "已处理" : "已忽略");
+      const stLabel = ev.status_badge || (ev.status === "open" ? "待审核" : (ev.status === "resolved" ? "已处理" : "已忽略"));
+      const stCls = stLabel === "自动归档" ? "st-auto" : `st-${ev.status}`;
       return `
         <tr class="ev-row" data-ev-id="${ev.id}">
           <td onclick="event.stopPropagation()"><input class="ev-chk" type="checkbox" value="${ev.id}"></td>
@@ -1541,7 +1548,7 @@
             ${geoTxt ? `<div class="muted">${esc(geoTxt)}</div>` : ""}
           </td>
           <td class="mono">${ev.count > 1 ? `×${ev.count}` : "1"}</td>
-          <td><span class="badge st-${esc(ev.status)}">${stLabel}</span><div class="muted">${esc(presenceLabel(ev))}</div></td>
+          <td><span class="badge ${esc(stCls)}" title="${esc(ev.status_reason || "")}">${esc(stLabel)}</span><div class="muted">${esc(presenceLabel(ev))}</div></td>
           <td>
             <button class="btn btn-sm" type="button" title="查看取证详情">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
@@ -1566,12 +1573,13 @@
     $("d-node").textContent = `${ev.node_name || ev.node_id} (${ev.node_id})`;
     $("d-time").textContent = fmtTime(ev.ts);
     $("d-sev").innerHTML = `<span class="badge sev-${esc(ev.severity)}">${esc(ev.severity.toUpperCase())}</span>`;
-    $("d-status").textContent = ev.status === "open" ? "待审核" : (ev.status === "resolved" ? "已处理" : "已忽略");
+    $("d-status").textContent = ev.status_badge || (ev.status === "open" ? "待审核" : (ev.status === "resolved" ? "已处理" : "已忽略"));
     $("d-ip").textContent = ev.src_ip || "-";
     $("d-geo").textContent = fmtGeo(ev.geo) || "-";
     $("d-target").textContent = ev.target || "-";
     $("d-summary").textContent = ev.summary || "-";
     if (presenceLabel(ev)) $("d-status").textContent += " · " + presenceLabel(ev);
+    $("d-reason").textContent = (ev.status_reason || "-") + (ev.reviewed_at ? `（审核时间 ${fmtTime(ev.reviewed_at)}）` : "");
     $("d-raw").textContent = JSON.stringify({
       首次观测: fmtTime(ev.first_seen_at), 首次证据: ev.first_raw, 最近证据: ev.raw,
       审核时间: fmtTime(ev.reviewed_at),
@@ -2015,16 +2023,21 @@
       $("view-tabs").querySelectorAll("[data-view]").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       const view = btn.getAttribute("data-view");
+      state.viewRuleIds = "";
       if (view === "harmful") {
         $("f-sev").value = "critical,high";
         $("f-status").value = "open";
       } else if (view === "scans") {
+        state.viewRuleIds = PERIMETER_SCAN_RULES;
         $("f-sev").value = "medium";
+        $("f-cat").value = "";
+        $("f-rule").value = "";
         $("f-status").value = "";
       } else if (view === "normal") {
         $("f-sev").value = "info";
         $("f-status").value = "";
       } else {
+        state.viewRuleIds = "";
         $("f-sev").value = "";
         $("f-status").value = "";
       }
@@ -2044,10 +2057,13 @@
         refreshAll();
         return;
       }
-      if (id === "f-sev" || id === "f-status") {
-        $("view-tabs").querySelectorAll("[data-view]").forEach((b) => {
-          b.classList.toggle("active", b.getAttribute("data-view") === "all");
-        });
+      if (id === "f-sev" || id === "f-cat" || id === "f-rule" || id === "f-status") {
+        state.viewRuleIds = "";
+        if (id === "f-sev" || id === "f-status") {
+          $("view-tabs").querySelectorAll("[data-view]").forEach((b) => {
+            b.classList.toggle("active", b.getAttribute("data-view") === "all");
+          });
+        }
       }
       state.offset = 0;
       clearEventSelection();

@@ -31,7 +31,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "2.3.0"
+AGENT_VERSION = "2.3.1"
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
 MAX_FIM_SCAN_BYTES = 8 * 1024 * 1024
@@ -1746,7 +1746,7 @@ def discover_frp_logs(custom_paths: Tuple[str, ...]) -> List[str]:
     return sorted(candidates)
 
 
-def _read_docker_logs(cid: str, position: Any, max_lines: int) -> Tuple[List[str], Optional[Dict[str, Any]]]:
+def _read_docker_logs(cid: str, position: Any, max_lines: int) -> Tuple[Optional[List[str]], Optional[Dict[str, Any]]]:
     cmd = ["docker", "logs", "--timestamps"]
     last_ts, last_count = "", 0
     if isinstance(position, dict):
@@ -1782,8 +1782,10 @@ def _read_docker_logs(cid: str, position: Any, max_lines: int) -> Tuple[List[str
         return True
 
     result = _stream_log_lines(cmd, accept, merge_stderr=True)
-    if result == "error" or not lines:
-        return [], None
+    if result == "error" or (result != "ok" and not lines):
+        return None, None
+    if not lines:
+        return [], position if isinstance(position, dict) else None
     return lines, {"timestamp": timestamp, "count": count}
 
 
@@ -1830,11 +1832,14 @@ def collect_frp(
         for cid, role in docker_frp_containers:
             roles_found.add(role)
             lines, position = _read_docker_logs(cid, cursors.get(cid, legacy.get(cid)), config.max_lines_per_tick)
-            if position is not None:
-                events.extend(parse_frp_lines(lines, role=role))
-                cursors[cid] = position
-            elif issues is not None:
-                issues.append("command_failed")
+            if lines is None:
+                if issues is not None:
+                    issues.append("command_failed")
+            else:
+                if lines:
+                    events.extend(parse_frp_lines(lines, role=role))
+                if position is not None:
+                    cursors[cid] = position
 
     return events, sorted(roles_found)
 
