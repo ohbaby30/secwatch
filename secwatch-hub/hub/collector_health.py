@@ -46,22 +46,53 @@ def merge(previous, incoming, now):
                       last_run_ts=run, last_ok_ts=success if status == "ok" else old.get("last_ok_ts", success),
                       interval=period, received_at=now, expected=expected,
                       last_issue_at=old.get("last_issue_at"), last_issue_reason=old.get("last_issue_reason"),
+                      issue_started_at=old.get("issue_started_at") or old.get("last_issue_at"),
                       recovered_at=old.get("recovered_at"))
         # Preserve gaps observed offline or while the browser was disconnected.
         issue = _timestamp(report.get("last_issue_ts"), now)
-        if issue > (record["last_issue_at"] or 0):
+        new_issue = issue > (record["last_issue_at"] or 0)
+        if new_issue:
             record["last_issue_at"] = issue
             code = report.get("last_issue_reason")
             record["last_issue_reason"] = code if code in REASONS else "incomplete"
             record["recovered_at"] = None
         if old and old["status"] == "ok" and stale(old, now) and not record["last_issue_at"]:
             record.update(last_issue_at=now, last_issue_reason="stale", recovered_at=None)
-        if expected and status != "unknown" and (status != "ok" or stale(record, now)):
+        active_issue = expected and status != "unknown" and (status != "ok" or stale(record, now))
+        if active_issue:
             record.update(last_issue_at=now, last_issue_reason=record["reason"] or "stale", recovered_at=None)
-        elif status == "ok" and record["last_issue_at"] and not record["recovered_at"]:
-            record["recovered_at"] = now
+        # last_issue_at tracks freshness. Anchor the episode before closing it, even
+        # when the first evidence arrives in an already recovered heartbeat.
+        if record["last_issue_at"] and not record["recovered_at"]:
+            if old.get("recovered_at") or not record["issue_started_at"]:
+                record["issue_started_at"] = min(issue, now) if new_issue else now
+            if status == "ok" and not active_issue:
+                record["recovered_at"] = now
         result[name] = record
     return result
+
+
+def log_issues_at(records, ts):
+    """A latest snapshot is evidence only inside a confirmed issue interval."""
+    issues = []
+    if not isinstance(records, dict):
+        return issues
+    for key, label in (("ssh", "SSH"), ("firewall", "防火墙"), ("web", "Web"), ("frp", "FRP")):
+        record = records.get(key)
+        if not isinstance(record, dict):
+            continue
+        start = record.get("issue_started_at") or record.get("last_issue_at")
+        if type(start) is not int or not 0 < start <= ts:
+            continue
+        end = record.get("recovered_at")
+        if type(end) is int:
+            if ts < end:
+                issues.append(label)
+        elif record.get("status") in ("partial", "failed", "unavailable"):
+            run, received = record.get("last_run_ts"), record.get("received_at")
+            if type(run) is int and type(received) is int and ts <= min(run, received):
+                issues.append(label)
+    return issues
 
 
 def describe(records, last_seen, now, offline_seconds):

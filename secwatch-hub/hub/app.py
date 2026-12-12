@@ -45,6 +45,8 @@ from hub.rules import (
     VALID_STATUSES,
     apply_whitelist,
     build_remediation_commands,
+    can_whitelist_source,
+    event_presentation,
     is_valid_metric,
     is_valid_service_client,
     list_rules_dict,
@@ -1360,6 +1362,10 @@ def make_handler(runtime: HubRuntime):
                 limit=_qi("limit", 50),
                 offset=_qi("offset", 0),
             )
+            for item in items:
+                presentation = event_presentation(item)
+                item["display_title"] = presentation["display_title"]
+                item["display_summary"] = presentation["display_summary"]
             self._send_json(200, {"events": items, "total": total})
 
         def _handle_get_event(self, event_id: int) -> None:
@@ -1367,6 +1373,11 @@ def make_handler(runtime: HubRuntime):
             if not ev:
                 self._send_json(404, {"error": "事件不存在"})
                 return
+            ev.update(event_presentation(ev))
+            ev["recent_clues"] = runtime.db.recent_clues(ev)
+            ev["can_whitelist"] = ev["status"] == "open" and can_whitelist_source(
+                ev["node_id"], ev["rule_id"], ev["src_ip"]
+            )
             ev["remediation_commands"] = build_remediation_commands(ev)
             self._send_json(200, {"event": ev})
 

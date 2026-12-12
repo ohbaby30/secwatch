@@ -31,7 +31,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "2.3.1"
+AGENT_VERSION = "2.3.3"
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
 MAX_FIM_SCAN_BYTES = 8 * 1024 * 1024
@@ -50,15 +50,23 @@ VIRTUAL_IFACE_PREFIXES = (
 
 # Regex patterns for SSH / Auth
 RE_SSH_FAIL = re.compile(
-    r"(?:Failed password|Invalid user|Failed publickey|Connection closed by authenticating user|Disconnected from authenticating user)\s+(?:for\s+(?:invalid user\s+)?)?(\S+)\s+from\s+([0-9a-fA-F:.]+)"
+    r"(?:(?P<password_fail>Failed password)|(?P<pubkey_fail>Failed publickey)|"
+    r"(?P<invalid_user>Invalid user)|(?P<auth_disconnect>Connection closed by authenticating user|Disconnected from authenticating user))"
+    r"\s+(?:for\s+(?:invalid user\s+)?)?(?P<user>\S+)\s+(?(auth_disconnect)(?:from\s+)?|from\s+)(?P<ip>[0-9a-fA-F:.]+)(?=\s|$)"
 )
-RE_SSH_INVALID = re.compile(r"Invalid user\s+(\S+)\s+from\s+([0-9a-fA-F:.]+)")
 RE_SSH_ACCEPT = re.compile(
     r"Accepted\s+(\S+)\s+for\s+(\S+)\s+from\s+([0-9a-fA-F:.]+)(?:\s+port\s+\d+(?:\s+\S+:\s*(.+))?)?"
 )
 RE_SUDO = re.compile(r"sudo:\s+(\S+)\s*:.*(?:COMMAND=(.+)|authentication failure|NOT in sudoers)")
 RE_SU_FAIL = re.compile(r"su\[\d+\]:\s+(?:FAILED SU|pam_unix\(su:auth\): authentication failure).*?(?:user=(\S+)|for\s+(\S+))")
-RE_ACCT = re.compile(r"(?:useradd|usermod|userdel|groupadd|passwd)\[\d+\]:\s+(.+)")
+ACCOUNT_TOOLS = ("useradd", "usermod", "userdel", "groupadd", "passwd", "chpasswd", "adduser", "deluser", "gpasswd")
+RE_ACCT = re.compile(r"(?<!\S)(" + "|".join(ACCOUNT_TOOLS) + r")\[\d+\]:\s+(.+)")
+RE_ACCOUNT_USER = re.compile(
+    r"(?:\bnew user:\s*name=|\bpassword (?:changed|change failed) for (?:user )?|"
+    r"\b(?:adding|removing|delete|change|modify|rename|lock|unlock) user\s+|"
+    r"\b(?:add|remove|delete)\s+(?=['\"‘“\x60])|^user\s+)"
+    r"['\"‘“\x60]?([a-z_][a-z0-9_.-]{0,63}\$?)(?=$|[\s,'\"’”])", re.I | re.ASCII
+)
 
 # Regex patterns for Firewall
 RE_F2B = re.compile(r"fail2ban\.actions.*NOTICE\s+\[([^\]]+)\]\s+(Ban|Unban)\s+([0-9a-fA-F:.]+)")
@@ -507,12 +515,13 @@ def parse_ssh_auth_lines(lines: Iterable[str], now: Optional[int] = None) -> Lis
             })
             continue
 
-        m_fail = RE_SSH_FAIL.search(line) or RE_SSH_INVALID.search(line)
+        m_fail = RE_SSH_FAIL.search(line)
         if m_fail:
-            groups = m_fail.groups()
-            user = groups[0]
-            src_ip = groups[1]
-            bucket = ssh_fail_agg.setdefault(src_ip, {"count": 0, "users": set(), "sample": line[:300]})
+            user, src_ip = m_fail["user"], m_fail["ip"]
+            reason = next(k for k in ("password_fail", "pubkey_fail", "invalid_user", "auth_disconnect") if m_fail[k])
+            bucket = ssh_fail_agg.setdefault(src_ip, {"count": 0, "users": set(), "sample": line[:300], "reasons": {}})
+            reasons = bucket["reasons"]
+            reasons[reason] = reasons.get(reason, 0) + 1
             bucket["count"] += 1
             bucket["users"].add(user)
             continue
@@ -554,17 +563,20 @@ def parse_ssh_auth_lines(lines: Iterable[str], now: Optional[int] = None) -> Lis
 
         m_acct = RE_ACCT.search(line)
         if m_acct:
+            operation, message = m_acct.groups()
+            match = RE_ACCOUNT_USER.search(message) if operation != "groupadd" else None
+            account = match.group(1) if match else ""
             events.append({
                 "rule_id": "ACCT-104",
                 "ts": ts,
                 "severity": "high",
                 "category": "privilege",
                 "title": "系统账号或密码变更",
-                "summary": m_acct.group(1)[:240],
+                "summary": redact_node_secret(message)[:240],
                 "src_ip": "",
-                "target": "",
+                "target": account,
                 "count": 1,
-                "raw": {"line": line[:400]},
+                "raw": {"operation": operation, "user": account, "line": redact_node_secret(line)[:400]},
             })
 
     for src_ip, info in ssh_fail_agg.items():
@@ -574,12 +586,12 @@ def parse_ssh_auth_lines(lines: Iterable[str], now: Optional[int] = None) -> Lis
             "ts": ts,
             "severity": "medium",
             "category": "ssh",
-            "title": f"SSH 爆破尝试 (×{info['count']})",
+            "title": f"SSH 认证异常 (×{info['count']})",
             "summary": f"来自 {src_ip} 尝试登录用户: {', '.join(users_list)}",
             "src_ip": src_ip,
             "target": ",".join(users_list),
             "count": info["count"],
-            "raw": {"users": users_list, "sample": info["sample"]},
+            "raw": {"users": users_list, "sample": info["sample"], "reasons": info["reasons"]},
         })
 
     return events
@@ -728,7 +740,7 @@ def _trusted_auth_line(item: Dict[str, Any]) -> Optional[str]:
         return None
     pid = item.get("_PID")
     # The existing text parser expects a PID for su/account-management records.
-    if ident in {"su", "useradd", "usermod", "userdel", "passwd", "groupadd"}:
+    if ident == "su" or ident in ACCOUNT_TOOLS:
         ident = f"{ident}[{pid if isinstance(pid, str) and pid.isdigit() else '0'}]"
     return f"{ident}: {msg}"
 
@@ -748,8 +760,9 @@ def collect_ssh_auth(state: StateStore, max_lines: int, *, issues=None) -> List[
     if shutil.which("journalctl"):
         filters = [
             "-t", "sshd", "-t", "sshd-session", "-t", "ssh", "-t", "sudo", "-t", "su",
-            "-t", "useradd", "-t", "usermod", "-t", "userdel", "-t", "passwd", "-t", "groupadd",
         ]
+        for tool in ACCOUNT_TOOLS:
+            filters.extend(["-t", tool])
         records, recovered = _read_journal(state, "journal_auth_cursor", filters, max_lines)
         if records is not None:
             if recovered:
@@ -778,7 +791,7 @@ def collect_ssh_auth(state: StateStore, max_lines: int, *, issues=None) -> List[
 
 
 HOME_AUTHORIZED_KEYS_PATTERN = "/home/*/.ssh/authorized_keys"
-DEFAULT_FIM_PATTERNS = (
+LEGACY_FIM_PATTERNS = (
     "/etc/passwd",
     "/etc/group",
     "/etc/shadow",
@@ -794,6 +807,7 @@ DEFAULT_FIM_PATTERNS = (
     "/etc/systemd/system/*.service",
     "/etc/rc.local",
 )
+DEFAULT_FIM_PATTERNS = LEGACY_FIM_PATTERNS + ("/etc/systemd/system/*.timer",)
 
 
 def _issue(issues, exc):
@@ -900,11 +914,19 @@ def collect_fim(
     baseline: Dict[str, Dict[str, Any]] = state.data.setdefault("fim", {})
     is_initial = not state.data.get("fim_initialized", bool(baseline))
     migrating_legacy_fim = bool(baseline) and not state.data.get("fim_initialized", False)
+    initialized = set(state.data.get("fim_initialized_patterns", () if is_initial else LEGACY_FIM_PATTERNS))
+    completed = set()
     candidates = set()
+    monitored = set()
     incomplete = False
     for pattern in patterns:
         try:
-            candidates.update(_fim_candidates(pattern))
+            # Keep partial enumeration from creating a partial first baseline.
+            paths = set(_fim_candidates(pattern))
+            candidates.update(paths)
+            if pattern in initialized:
+                monitored.update(paths)
+            completed.add(pattern)
         except OSError as exc:
             _issue(issues, exc)
             incomplete = True
@@ -916,6 +938,7 @@ def collect_fim(
         key = _state_path(path)
         display = _safe_utf8(path)
         prev = baseline.get(key)
+        first_seen = prev is None and path not in monitored
         try:
             fd = _open_fim_file(path)
         except FileNotFoundError:
@@ -967,7 +990,7 @@ def collect_fim(
                 # Retain the last verified baseline until a later scan can hash this file.
                 if prev is not None:
                     new_baseline[key] = prev
-                elif is_initial:
+                elif first_seen:
                     new_baseline[key] = {**record, "sha256": "", "hash_pending": True}
                 continue
         except OSError as exc:
@@ -978,7 +1001,7 @@ def collect_fim(
         finally:
             os.close(fd)
 
-        if not is_initial:
+        if not first_seen:
             limit_note = "，文件超限，未计算哈希" if oversized else ""
             if prev is None:
                 events.append(_fim_event(ts, display, "新增关键持久化/配置文件",
@@ -1015,6 +1038,7 @@ def collect_fim(
                                      {"change": "deleted"}))
 
     state.data["fim"] = new_baseline
+    state.data["fim_initialized_patterns"] = sorted(initialized | completed)
     state.data["fim_initialized"] = True
     return events
 
@@ -1366,7 +1390,9 @@ def parse_web_lines(lines: Iterable[str], now: Optional[int] = None) -> List[Dic
         uri_lower = uri.lower()
 
         if any(pat in uri_lower for pat in WEB_INJECTION_PATTERNS):
-            b = sqli_agg.setdefault(src_ip, {"count": 0, "uris": []})
+            b = sqli_agg.setdefault(src_ip, {"count": 0, "uris": [], "statuses": set()})
+            if 100 <= status <= 599:
+                b["statuses"].add(status)
             b["count"] += 1
             if len(b["uris"]) < 5:
                 b["uris"].append(uri[:120])
@@ -1393,7 +1419,7 @@ def parse_web_lines(lines: Iterable[str], now: Optional[int] = None) -> List[Dic
             "src_ip": src_ip,
             "target": info["uris"][0],
             "count": info["count"],
-            "raw": {"uris": info["uris"]},
+            "raw": {"uris": info["uris"], "statuses": sorted(info["statuses"])},
         })
 
     for src_ip, info in sensitive_agg.items():
@@ -1462,7 +1488,9 @@ def collect_web(state: StateStore, config: AgentConfig, *, issues=None) -> Tuple
                 "count": 1,
                 "raw": {"path": path},
             })
-        events.extend(parse_web_lines(lines))
+        for event in parse_web_lines(lines):
+            event["raw"]["path"] = _safe_utf8(path)
+            events.append(event)
     return events, True
 
 
@@ -2368,8 +2396,11 @@ class SecWatchAgent:
                 result = fallback
             rows = result[0] if isinstance(result, tuple) else result
             events.extend(rows)
-            if any(e.get("rule_id") == "AGENT-801" for e in rows):
-                issues.append("truncated")
+            for event in rows:
+                if event.get("rule_id") == "AGENT-801":
+                    event.setdefault("raw", {})["collector"] = name
+                    if "truncated" not in issues:
+                        issues.append("truncated")
             if name in ("firewall", "web", "frp") and not result[1] and not issues:
                 issues.append("source_missing" if enabled else "not_configured")
             status = "ok"

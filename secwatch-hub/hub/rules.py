@@ -18,14 +18,14 @@ class RuleMeta:
 
 
 RULE_CATALOG: Dict[str, RuleMeta] = {
-    "SSH-101": RuleMeta("SSH-101", "SSH 爆破尝试", "medium", "ssh", "同源 IP 短时间内多次 SSH 认证失败或无效用户探测"),
+    "SSH-101": RuleMeta("SSH-101", "SSH 认证异常", "medium", "ssh", "SSH 密码或公钥认证失败、无效用户探测或认证阶段断开"),
     "SSH-102": RuleMeta("SSH-102", "SSH 登录成功", "high", "ssh", "捕获到新的 SSH 会话登录成功（含认证方式或公钥指纹）"),
     "PRIV-103": RuleMeta("PRIV-103", "特权提升行为", "high", "privilege", "检测到 sudo / su 提权执行或提权失败"),
     "ACCT-104": RuleMeta("ACCT-104", "账号或密码变更", "high", "privilege", "检测到 useradd/usermod/userdel/passwd/groupadd 等账号变更"),
     "FIM-201": RuleMeta("FIM-201", "关键文件防篡改告警", "high", "fim", "关键系统配置、authorized_keys、定时任务或 systemd 单元发生新增/修改/删除"),
     "PROC-301": RuleMeta("PROC-301", "可疑目录或已删除进程", "critical", "process", "进程从 /tmp、/var/tmp、/dev/shm 或 (deleted) 可执行路径运行"),
     "PROC-302": RuleMeta("PROC-302", "高危命令行特征", "critical", "process", "检测到疑似反弹 Shell、挖矿或管道下载执行等高危命令行"),
-    "NET-303": RuleMeta("NET-303", "新增监听端口或异常外连", "medium", "network", "检测到新开放的监听端口或非常规公网外连"),
+    "NET-303": RuleMeta("NET-303", "新增监听端口", "medium", "network", "检测到新增监听端口"),
     "FW-401": RuleMeta("FW-401", "Fail2ban 封禁/解封", "medium", "firewall", "Fail2ban 触发封禁或解封动作"),
     "FW-402": RuleMeta("FW-402", "防火墙高频拦截", "medium", "firewall", "UFW / nftables / iptables 短时间高频拦截，疑似端口扫描"),
     "WEB-401": RuleMeta("WEB-401", "Web 敏感路径探测", "medium", "web", "Caddy / Nginx 捕获对 .env、.git、wp-login、phpmyadmin 等敏感路径扫描"),
@@ -38,7 +38,7 @@ RULE_CATALOG: Dict[str, RuleMeta] = {
     "FRP-602": RuleMeta("FRP-602", "FRP 登录或隧道上线", "info", "frp", "frps/frpc 客户端登录成功或新建隧道上线记录"),
     "FRP-603": RuleMeta("FRP-603", "frpc 登录或隧道异常", "high", "frp", "frpc 客户端连接服务端失败或隧道启动异常"),
     "TRAF-701": RuleMeta("TRAF-701", "月流量配额预警", "high", "network", "节点当前计费周期已用流量达到或超过设定配额阈值（85% / 95% / 100%）"),
-    "AGENT-801": RuleMeta("AGENT-801", "Agent 日志洪峰熔断", "medium", "system", "单轮日志行数超过上限触发快进保护，防止采集器拖垮宿主机"),
+    "AGENT-801": RuleMeta("AGENT-801", "日志采集缺口", "medium", "system", "日志读取达到上限或日志游标恢复，部分记录可能缺失"),
     "HUB-900": RuleMeta("HUB-900", "看板管理员登录", "high", "hub", "监控看板管理员登录记录（陌生新 IP 登录将触发高危告警）"),
     "HUB-901": RuleMeta("HUB-901", "看板登录爆破锁定", "high", "hub", "监控看板登录接口遭到连续爆破并已锁定来源 IP"),
     "NODE-902": RuleMeta("NODE-902", "节点失联或恢复", "high", "hub", "被控服务器心跳过期失联或恢复上线"),
@@ -52,20 +52,24 @@ HUB_ONLY_RULES = frozenset({"HUB-900", "HUB-901", "NODE-902", "TRAF-701"})
 TARGET_GONE_HINT = "（最新扫描目标已消失，请复核）"
 
 
-def web_probe_succeeded(raw: Any) -> bool:
-    if not isinstance(raw, dict):
-        return False
-    if raw.get("has_success") is True:
-        return True
+def _web_codes(raw):
     codes = [raw.get(key) for key in ("status", "status_code", "http_status", "http_status_code")]
     for key in ("statuses", "status_codes", "status_counts", "http_statuses", "http_status_codes"):
         value = raw.get(key)
         if isinstance(value, (list, dict)):
             codes.extend(value)
+    return codes
+
+
+def web_probe_succeeded(raw: Any) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    if raw.get("has_success") is True:
+        return True
     return any(
         (type(code) is int and 200 <= code < 400)
         or (isinstance(code, str) and re.fullmatch(r"[23][0-9]{2}", code))
-        for code in codes
+        for code in _web_codes(raw)
     )
 
 MAX_SAFE_INTEGER = 2**53 - 1
@@ -222,81 +226,316 @@ def apply_whitelist(
 
 def _validate_public_or_valid_ip(src_ip: str) -> Optional[ipaddress.IPv4Address | ipaddress.IPv6Address]:
     addr = parse_ip(src_ip)
-    if addr is None or addr.is_loopback or addr.is_unspecified:
+    effective = getattr(addr, "ipv4_mapped", None) or addr
+    if effective is None or effective.is_loopback or effective.is_unspecified:
         return None
     return addr
 
 
+def can_whitelist_source(node_id, rule_id, src_ip):
+    return bool(node_id and rule_id and rule_id not in HUB_ONLY_RULES and _validate_public_or_valid_ip(src_ip))
+
+
+def _text(value: Any) -> str:
+    return str(value) if type(value) in (str, int, float) else ""
+
+
+def _values(raw, key):
+    values = raw.get(key)
+    return [_text(v) for v in values if _text(v)] if isinstance(values, list) else []
+
+
+def gap_source(event, raw):
+    path = _text(raw.get("path") or event.get("target"))
+    name = path.lower()
+    source = {"web": "Web", "ssh": "SSH", "firewall": "防火墙", "frp": "FRP"}.get(_text(raw.get("collector")))
+    if source:
+        return source, path
+    if "Web" in _text(event.get("title")):
+        return "Web", path
+    if any(s in name for s in ("ufw.log", "kern.log", "fail2ban.log")):
+        return "防火墙", path
+    if "frp" in name:
+        return "FRP", path
+    if name == "journald" or name.endswith("auth.log") or "ssh" in name:
+        return "SSH", path
+    if any(s in name for s in ("nginx", "caddy", "access.log")):
+        return "Web", path
+    return "系统", path
+
+
+def _privilege_summary(raw, target):
+    command = _text(raw.get("command"))
+    line = _text(raw.get("line")).rstrip("\r\n")
+    if not command:
+        if "su[" in line and ("FAILED SU" in line or "authentication failure" in line):
+            return f"尝试切换到 {target} 账号时认证失败。"
+        if "authentication failure" in line or "NOT in sudoers" in line:
+            return f"{target} 使用 sudo 时认证失败或权限不足。"
+        return f"发现与 {target} 有关的提权记录，请核对原始日志。"
+    summary = f"{target} 请求用 sudo 执行 {command}"
+    if (not raw.get("truncated") and not raw.get("command_truncated")
+            and len(_text(raw.get("line"))) < 400 and line.count("COMMAND=") == 1
+            and line.endswith("COMMAND=" + command)
+            and re.fullmatch(r"/(?:usr/)?bin/systemctl is-active [a-zA-Z0-9_][a-zA-Z0-9_@.-]*\.(?:timer|service)", command)):
+        summary += "，疑似只读状态查询（请对照原始命令核实）"
+    return summary
+
+
+def _web_summary(raw, target, rule):
+    paths = "、".join(_values(raw, "uris")) or target
+    codes = sorted({_text(v) for v in _web_codes(raw) if re.fullmatch("[1-5][0-9]{2}", _text(v))})
+    response = "HTTP 响应码 " + "、".join(codes) if codes else "未记录具体响应码"
+    kind = "敏感路径访问" if rule == "WEB-401" else "请求含疑似注入或路径穿越特征"
+    return f"{kind}，{response}。请求示例 {paths}"
+
+
+def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Derive UI text at read time. Keep the stored evidence and matching keys intact."""
+    rule = event["rule_id"]
+    raw = event.get("raw") if isinstance(event.get("raw"), dict) else {}
+    target = event.get("target") or "未知对象"
+    title = event.get("title", "")
+    summary = event.get("summary") or title or rule
+    gone = event.get("presence_state") == "gone"
+    count = event.get("count", 1)
+    steps = ["核对事发时间、目标和原始记录，确认是否为预期操作。"]
+
+    if rule == "SSH-101":
+        title = f"SSH 认证异常 (×{count})"
+        reasons = raw.get("reasons")
+        labels = {"password_fail": "密码失败", "pubkey_fail": "公钥失败",
+                  "invalid_user": "无效用户", "auth_disconnect": "认证断开"}
+        detail = [f"{label} {reasons[k]} 次" for k, label in labels.items()
+                  if isinstance(reasons, dict) and type(reasons.get(k)) is int and reasons[k] > 0]
+        users = "、".join(_values(raw, "users")) or target
+        summary = "SSH 认证异常，" + ("、".join(detail) or "未记录具体类型") + f"。涉及账号 {users}"
+        steps = ["对照 SSH 日志，确认是否为自己的登录尝试。", "查看同源近期线索，优先核实陌生的登录成功记录。"]
+    elif rule == "SSH-102":
+        method = {"publickey": "公钥", "password": "密码"}.get(_text(raw.get("method")), _text(raw.get("method")))
+        summary = f"账号 {target} 已通过 SSH 认证" + (f"，使用{method}登录。" if method else "。")
+        steps = ["核对登录时间、来源和密钥指纹，确认是谁登录。", "若非本人或授权操作，检查会话和新增公钥，撤销泄露的凭据。"]
+    elif rule == "PRIV-103":
+        summary = _privilege_summary(raw, target)
+        steps = ["核对账号、完整命令和执行时间，查看是否由计划任务或监控服务触发。", "若来源不明，追查同一时段的登录和权限变更。"]
+    elif rule == "ACCT-104":
+        tool = _text(raw.get("operation"))
+        kind = {"useradd": "创建账号", "adduser": "添加账号或组成员", "deluser": "移除账号或组成员",
+                "userdel": "删除账号", "usermod": "修改账号", "groupadd": "创建用户组",
+                "passwd": "管理密码", "chpasswd": "更改密码", "gpasswd": "管理用户组"}.get(tool)
+        if kind:
+            summary = f"记录到{kind}操作（{tool}）" + (f"，涉及账号 {target}" if event.get("target") else "，请核对原始日志。")
+        else:
+            summary = "账号或用户组管理记录，" + summary
+        steps = ["对照账号变更计划，核对账号和所属组。", "若未授权，检查管理权限、登录密钥和近期登录。"]
+    elif rule == "FIM-201":
+        change = {"created": "新增", "modified": "内容或元数据变化", "deleted": "删除",
+                  "chmod": "权限变化", "type_changed": "文件类型变化"}.get(_text(raw.get("change")), "变动")
+        summary = f"关键文件{change}，涉及 {target}。" + (event.get("summary") or "")
+        steps = ["与最近一次可信备份对比内容、权限和修改时间。", "若无法解释变动，先留存证据，再检查相关服务和计划任务。"]
+    elif rule in ("PROC-301", "PROC-302"):
+        risk = "进程从可疑路径或已删除的文件运行" if rule == "PROC-301" else "进程命令行含高风险特征"
+        summary = risk + ("，最新扫描未再发现该目标" if gone else "") + f"。{_text(raw.get('exe')) or target}  " + (
+            _text(raw.get("cmdline")) or event.get("summary", ""))
+        steps = ["按事发时间查进程日志，避免把复用的 PID 当作原进程。" if gone else "核对进程路径、启动账号和父进程。",
+                 "对照部署记录，检查定时任务和服务是否会重新启动它。"]
+    elif rule == "NET-303":
+        summary = f"新增监听端口 {target}，进程为 {_text(raw.get('process')) or '未知'}。能否从公网访问还需核实。"
+        steps = ["核对监听地址和所属服务。", "若无需对外开放，检查服务绑定地址与防火墙放行范围。"]
+    elif rule == "FW-401":
+        action = {"ban": "封禁", "unban": "解封"}.get(_text(raw.get("action")).lower())
+        if action:
+            title = f"Fail2ban {action}记录 · {target}"
+            summary = f"日志仅证明 Fail2ban 当时执行过{action}，当前封禁状态未知。"
+        else:
+            summary = "Fail2ban 动作不明，当前封禁状态未知。"
+        steps = ["核对对应规则的日志和当前封禁列表。", "查看同源近期线索，确认有无异常登录。"]
+    elif rule == "FW-402":
+        ports = "、".join(_values(raw, "ports")) or target
+        summary = f"防火墙拦截了 {count} 次连接，疑似端口扫描。涉及端口 {ports}。"
+        steps = ["查看同源近期线索，区分端口探测、认证异常和登录成功。", "若出现陌生登录，核对登录账号、会话和密钥。"]
+    elif rule in ("WEB-401", "WEB-402", "WEB-403"):
+        summary = (f"短时间收到 {count} 次 401、403 或 404 响应，可能在探测网站路径。"
+                   if rule == "WEB-403" else _web_summary(raw, target, rule))
+        steps = ["对照网站访问日志，核对请求路径、响应码和返回内容。", "检查应用日志及文件变动，单凭响应码无法确定影响。"]
+    elif rule == "DOCK-501":
+        flags = [s for k, s in (("privileged", "以特权模式运行"), ("root_mount", "挂载了宿主机根目录")) if raw.get(k) is True]
+        summary = f"容器 {target} " + ("，并且".join(flags) or "存在高权限配置") + "，可能影响宿主机。"
+        if gone:
+            summary += "最新扫描未再发现该风险。"
+        steps = ["核对容器配置和挂载目录。", "确认业务需求，移除不必要的特权或宿主机挂载。"]
+    elif rule == "DOCK-502":
+        state = _text(raw.get("state"))
+        status = _text(raw.get("status"))
+        if state or (event.get("severity") == "info" and not status.startswith("Exited")):
+            summary = f"发现新容器 {target}，" + ("已启动" if state == "running" else "状态 " + (state or "未记录"))
+            steps = ["核对部署记录、镜像来源和开放端口。"]
+        elif status.startswith("Exited") or event.get("severity") == "medium":
+            summary = f"容器 {target} 异常退出，{status or '退出原因待核实'}。"
+            steps = ["核对退出码和容器日志。", "检查内存限制、配置和依赖服务，再决定是否重启。"]
+        else:
+            summary = f"容器 {target} 状态发生变化，具体状态待核实。"
+            steps = ["查看容器状态和近期日志，核对部署记录。"]
+    elif rule == "SVC-501":
+        scans, connections = raw.get("scans"), raw.get("connections")
+        summary = f"检测到与 {target} 的持续 TCP 连接。"
+        if type(scans) is int and type(connections) is int and scans > 0 and connections > 0:
+            summary = f"连续 {scans} 次扫描发现与 {target} 的 TCP 连接，当时有 {connections} 条。"
+        summary += "仅凭连接无法确认用户身份或是否通过代理鉴权。"
+        steps = ["按时间和来源 IP 查服务访问日志，核对账号及鉴权结果。"]
+    elif rule in ("FRP-601", "FRP-602", "FRP-603"):
+        if rule == "FRP-601":
+            summary = f"FRP 服务端记录到 {count} 次认证失败，可能是客户端凭据不匹配。"
+            steps = ["核对客户端来源和两端认证配置。", "若来源陌生，检查同期成功登录和新增隧道。"]
+        elif rule == "FRP-602":
+            summary = f"FRP 隧道 {target} 已上线。" if raw.get("proxy") else "FRP 客户端已成功登录服务端。"
+            steps = ["核对客户端、隧道名称和映射端口是否符合配置。"]
+        else:
+            summary = "FRP 客户端登录或启动隧道失败。" + event.get("summary", "")
+            steps = ["查看两端日志，核对服务地址、认证配置和端口占用。"]
+    elif rule == "TRAF-701":
+        summary = "本期流量已达到预警阈值。" + event.get("summary", "")
+        steps = ["对照服务商用量，核实计费周期和剩余配额。", "检查主要流量来源，避免超额。"]
+    elif rule == "AGENT-801":
+        source, path = gap_source(event, raw)
+        summary = f"{source} 日志可能不完整（{path or '路径未知'}）。" + event.get("summary", "")
+        steps = ["查原始日志，补查该时段的活动。", "检查采集权限、日志量和采集器恢复情况。"]
+    elif rule == "HUB-900":
+        summary = "看板管理员登录成功。" + ("该来源 IP 首次出现。" if raw.get("is_new_ip") is True else "")
+        steps = ["核对登录时间、来源 IP 和设备。", "若非本人操作，退出陌生会话并更换看板密码。"]
+    elif rule == "HUB-901":
+        summary = f"看板登录累计失败 {count} 次，触发了看板自身的登录限制。"
+        steps = ["检查是否为自己的设备反复输错密码。", "查看同期看板登录成功记录，核对陌生来源。"]
+    elif rule == "NODE-902":
+        if raw.get("recovered") is True or gone:
+            summary = "节点已恢复上报心跳，失联期间的记录可能不完整。"
+            steps = ["核对失联时段和采集状态，确认各项采集已恢复。"]
+        else:
+            summary = "看板未按时收到节点心跳，服务器是否停机仍需核实。"
+            steps = ["检查节点网络和 Agent 服务状态。", "查看上报日志，核对看板地址和连接情况。"]
+
+    if event.get("status") == "ignored" and event.get("whitelisted"):
+        steps = steps[:1] + ["若不符合预期，检查命中的白名单规则并重开审核。"]
+    return {"display_title": title, "display_summary": summary, "action_steps": steps}
+
+
+def _safe_path(value):
+    if (isinstance(value, str) and re.fullmatch(r"/[a-zA-Z0-9_./@+ -]{1,512}", value)
+            and ".." not in value.split("/")):
+        return shlex.quote(value)
+    return ""
+
+
+def _safe_name(value):
+    if isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.@-]{0,127}", value):
+        return shlex.quote(value)
+    return ""
+
+
 def build_remediation_commands(event: Dict[str, Any], *, include_mutations: bool = True) -> List[Dict[str, str]]:
-    """Build copy-only CLI commands for manual operator verification/mitigation."""
+    """Return copy-only checks first, followed by optional operator-run changes."""
     commands: List[Dict[str, str]] = []
     addr = _validate_public_or_valid_ip(event.get("src_ip", ""))
-    category = event.get("category", "")
     rule_id = event.get("rule_id", "")
+    meta = RULE_CATALOG.get(rule_id)
+    category = meta.category if meta else event.get("category", "")
+    raw = event.get("raw") if isinstance(event.get("raw"), dict) else {}
+    target = event.get("target")
 
-    if addr and include_mutations and rule_id != "SVC-501":
+    def check(label, command):
+        commands.append({"label": label, "command": command})
+
+    if category == "ssh" or rule_id == "PRIV-103":
+        check("复核近期 SSH 与提权日志", "sudo journalctl -t sshd -t sshd-session -t sudo -t su -n 100 --no-pager")
+    elif rule_id == "ACCT-104":
+        user = _safe_name(raw.get("user") or target)
+        if user:
+            check("核对账号和用户组", f"id -- {user}")
+        check("查看账号管理日志", "sudo journalctl -t passwd -t chpasswd -t usermod -t useradd -t userdel "
+              "-t adduser -t deluser -t gpasswd -t groupadd -n 100 --no-pager")
+    elif category == "fim":
+        path = _safe_path(raw.get("path") or target)
+        if path:
+            check("核对文件属性（已删除的文件需查备份）", f"stat -- {path}")
+        else:
+            check("核查关键账号与公钥文件", "sudo ls -la /etc/passwd /etc/shadow /etc/sudoers.d /root/.ssh/authorized_keys")
+    elif category == "process":
+        pid = _text(raw.get("pid"))
+        if event.get("presence_state") != "gone" and re.fullmatch(r"[1-9][0-9]{0,8}", pid):
+            check("核对进程和启动时间，注意 PID 可能复用", f"ps -p {shlex.quote(pid)} -o pid,ppid,user,lstart,args")
+        ts = event.get("ts")
+        window = ""
+        if type(ts) is int and 1800 <= ts <= MAX_SAFE_INTEGER:
+            window = f" --since @{shlex.quote(str(ts-1800))} --until @{shlex.quote(str(ts+1800))}"
+        check("查看系统日志，核对启动来源", f"sudo journalctl{window} -n 200 --no-pager")
+    elif rule_id == "TRAF-701":
+        check("核查网卡统计与实时活跃连接", "ip -s link && sudo ss -tunap | head -n 40")
+    elif category == "network":
+        check("核查实时监听端口与进程", "sudo ss -tunlp")
+    elif category == "docker":
+        name = _safe_name(raw.get("name") or target)
+        check("核对容器状态", "docker ps -a")
+        if name:
+            check("核对容器权限、挂载与退出状态",
+                  "docker inspect --format '{{.HostConfig.Privileged}} {{.Mounts}} {{.State.Status}} {{.State.ExitCode}}' " + name)
+    elif category == "service":
+        if addr:
+            check("核查该 IP 当前连接状态", f"sudo ss -tunap | grep -F {shlex.quote(str(addr))}")
+        check("核查代理服务访问日志（确认是否通过鉴权）", "sudo journalctl -u xray -u sing-box -u v2ray -n 100 --no-pager")
+    elif category == "frp":
+        check("复核近期 FRP 日志", "sudo journalctl -u frps -u frpc -n 100 --no-pager")
+    elif category == "web":
+        path = _safe_path(raw.get("path"))
+        if path:
+            check("核对实际访问日志", f"sudo tail -n 100 -- {path}")
+        else:
+            check("查看 Web 服务日志，访问记录请按站点配置核对", "sudo journalctl -u caddy -u nginx -n 100 --no-pager")
+    elif rule_id == "FW-401":
+        jail = _safe_name(raw.get("jail") or target)
+        check("核对 Fail2ban 当前状态", "sudo fail2ban-client status" + (" " + jail if jail else ""))
+    elif rule_id == "FW-402":
+        check("核对内核防火墙日志", "sudo journalctl -k -n 100 --no-pager")
+    elif rule_id == "AGENT-801":
+        source, location = gap_source(event, raw)
+        path = _safe_path(location)
+        if path:
+            check(f"复核{source}原始日志", f"sudo tail -n 100 -- {path}")
+        elif source == "FRP":
+            unit = _safe_name(location)
+            check("复核 FRP 日志", "sudo journalctl -u " + (unit or "frps -u frpc") + " -n 100 --no-pager")
+        elif source == "SSH":
+            check("复核认证日志", "sudo journalctl -t sshd -t sshd-session -t sudo -n 100 --no-pager")
+        else:
+            check("复核采集服务日志", "sudo journalctl -u secwatch-agent -n 100 --no-pager")
+    elif rule_id == "NODE-902":
+        check("核对 Agent 服务", "systemctl status secwatch-agent --no-pager")
+
+    unban = rule_id == "FW-401" and _text(raw.get("action")).lower() == "unban"
+    if addr and include_mutations and rule_id not in ("SVC-501", "HUB-900", "FRP-602") and not unban:
         quoted_ip = shlex.quote(str(addr))
         iptables = "ip6tables" if addr.version == 6 else "iptables"
         nft_family = "ip6" if addr.version == 6 else "ip"
         commands.append({
+            "kind": "mutation",
             "label": "UFW 封禁来源 IP",
             "command": f"sudo ufw insert 1 deny from {quoted_ip}",
         })
         commands.append({
+            "kind": "mutation",
             "label": f"{iptables} 立即丢弃来源 IP",
             "command": f"sudo {iptables} -I INPUT -s {quoted_ip} -j DROP",
         })
         commands.append({
+            "kind": "mutation",
             "label": "nftables 临时封禁参考",
             "command": f"sudo nft add rule inet filter input {nft_family} saddr {quoted_ip} drop",
         })
         if category in {"ssh", "firewall"}:
             commands.append({
+                "kind": "mutation",
                 "label": "Fail2ban 手动封禁 (sshd)",
                 "command": f"sudo fail2ban-client set sshd banip {quoted_ip}",
             })
-
-    if category == "ssh" or rule_id in {"SSH-101", "SSH-102", "PRIV-103"}:
-        commands.append({
-            "label": "复核近期 SSH 与提权日志",
-            "command": "sudo journalctl -u ssh -u sshd -n 100 --no-pager",
-        })
-    elif category == "fim":
-        commands.append({
-            "label": "核查关键账号与公钥文件",
-            "command": "sudo ls -la /etc/passwd /etc/shadow /etc/sudoers.d /root/.ssh/authorized_keys",
-        })
-    elif category in {"process", "network"}:
-        if rule_id == "TRAF-701":
-            commands.append({
-                "label": "核查网卡统计与实时活跃连接",
-                "command": "ip -s link && sudo ss -tunap | head -n 40",
-            })
-        else:
-            commands.append({
-                "label": "核查实时监听端口与进程",
-                "command": "sudo ss -tunap && ps auxf | head -n 40",
-            })
-    elif category == "docker":
-        commands.append({
-            "label": "核查运行中容器与挂载信息",
-            "command": "docker ps -a && docker inspect --format '{{.Name}} Privileged={{.HostConfig.Privileged}} Mounts={{.Mounts}}' $(docker ps -q)",
-        })
-    elif rule_id == "SVC-501" or category == "service":
-        if addr:
-            commands.append({
-                "label": "核查该 IP 当前连接状态",
-                "command": f"sudo ss -tunap | grep -F {shlex.quote(str(addr))}",
-            })
-        commands.append({
-            "label": "核查代理服务访问日志（确认是否通过鉴权）",
-            "command": "sudo journalctl -u xray -u sing-box -u v2ray -n 100 --no-pager",
-        })
-    elif category == "frp":
-        commands.append({
-            "label": "复核近期 FRP (frps/frpc) 日志",
-            "command": "sudo journalctl -u frps -u frpc -n 100 --no-pager",
-        })
 
     return commands
 
@@ -311,21 +550,21 @@ def describe_event_resolution(event: Dict[str, Any]) -> Tuple[str, str]:
     reviewed_at = event.get("reviewed_at")
     raw = event.get("raw") if isinstance(event.get("raw"), dict) else {}
 
+    boundary = "，仅更新审核记录，未更改服务器"
     if status == "open":
-        if presence == "gone":
-            return "待审核", "高危风险需人工复核（最新扫描目标已消失）"
-        return "待审核", "尚未审核，等待管理员确认或处置"
+        reason = "高危风险需人工复核（最新扫描目标已消失）" if presence == "gone" else "等待核实"
+        return "待审核", reason + "，审核操作仅更新看板记录，未更改服务器"
 
     if status == "ignored":
         if whitelisted and not reviewed_at:
             return "已忽略", "命中白名单规则，入库时自动忽略"
         if whitelisted:
-            return "已忽略", "管理员审核加白并忽略该事件"
-        return "已忽略", "管理员手动标记为已忽略"
+            return "已忽略", "管理员已忽略此白名单事件，仅更新看板规则或审核记录，未更改服务器"
+        return "已忽略", "管理员手动标记为已忽略" + boundary
 
     if status == "resolved":
         if reviewed_at:
-            return "已处理", "管理员手动标记为已处理"
+            return "已处理", "管理员手动标记为已处理" + boundary
         if severity == "info":
             if rule_id == "SVC-501":
                 return "自动归档", "外露服务/代理连接记录（INFO），入库按常规行为自动归档"
@@ -337,7 +576,13 @@ def describe_event_resolution(event: Dict[str, Any]) -> Tuple[str, str]:
         if rule_id in AUTO_RESOLVED_PERIMETER_RULES and not (
             rule_id == "WEB-401" and web_probe_succeeded(raw)
         ):
-            return "自动归档", "系统判定为已被拦截的公网外围扫描/探测记录，入库按外围扫描自动归档"
+            if rule_id == "FW-401":
+                return "自动归档", "Fail2ban 动作日志按规则自动归档，当前封禁状态未知"
+            if rule_id == "SSH-101":
+                return "自动归档", "SSH 认证异常按外围扫描规则自动归档，未判定登录结果"
+            if rule_id == "WEB-401":
+                return "自动归档", "未记录 2xx 或 3xx 响应，按外围扫描规则自动归档"
+            return "自动归档", "按外围扫描规则自动归档，未更改服务器"
         if presence == "gone":
             return "自动归档", "后续扫描确认目标已消失或恢复，由系统自动归档"
         if rule_id == "NET-303":

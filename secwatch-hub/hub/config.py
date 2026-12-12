@@ -6,7 +6,7 @@ import os
 import re
 
 
-HUB_VERSION = "2.3.2"
+HUB_VERSION = "2.3.3"
 TELEGRAM_TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]{20,}")
 
 

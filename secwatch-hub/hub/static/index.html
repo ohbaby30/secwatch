@@ -393,6 +393,10 @@
   .drawer-body { padding: 16px 18px; overflow-y: auto; flex: 1; }
   .kv-grid { display: grid; grid-template-columns: 95px 1fr; gap: 8px 10px; margin-bottom: 14px; font-size: 12px; }
   .kv-grid > div { min-width: 0; word-break: break-word; }
+  .detail-section { margin-bottom: 16px; overflow-wrap: anywhere; }
+  .detail-section strong { display: block; margin-bottom: 5px; }
+  #d-steps { margin: 0; padding-left: 20px; line-height: 1.65; }
+  #d-clues { white-space: pre-line; line-height: 1.6; }
   .kv-k { color: var(--text-muted); }
   .pre-box {
     background: var(--bg);
@@ -536,7 +540,7 @@
       <div class="kpi-card">
         <div class="kpi-label">待审核高危告警</div>
         <div id="kpi-high" class="kpi-val" style="color:var(--high)">—</div>
-        <div class="kpi-sub">Critical + High 未处理</div>
+        <div class="kpi-sub">严重和高风险 · 待审核</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">近 24 小时更新的安全事件</div>
@@ -544,9 +548,9 @@
         <div class="kpi-sub">去重后近 24 小时活跃事件数</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">24h 活跃攻击源 IP</div>
+        <div class="kpi-label">24h 安全事件来源 IP</div>
         <div id="kpi-ips" class="kpi-val">—</div>
-        <div class="kpi-sub">去重公网 / 异常源地址</div>
+        <div class="kpi-sub">按来源 IP 去重，排除解封记录</div>
       </div>
     </section>
 
@@ -573,7 +577,7 @@
           </div>
         </div>
         <div id="view-tabs" class="tabs" style="flex-wrap:wrap">
-          <button class="tab-btn active" data-view="harmful" type="button">高危待处理（有害）</button>
+          <button class="tab-btn active" data-view="harmful" type="button">高危待处理（需核实）</button>
           <button class="tab-btn" data-view="scans" type="button">外围扫描/拦截</button>
           <button class="tab-btn" data-view="normal" type="button">常规行为记录</button>
           <button class="tab-btn" data-view="all" type="button">全部事件</button>
@@ -581,12 +585,12 @@
         <div class="filters">
           <select id="f-node" class="select"><option value="">全部主机</option></select>
           <select id="f-sev" class="select">
-            <option value="critical,high" selected>高危 (CRITICAL+HIGH)</option>
+            <option value="critical,high" selected>严重和高风险</option>
             <option value="">全部级别</option>
-            <option value="critical">CRITICAL</option>
-            <option value="high">HIGH</option>
-            <option value="medium">MEDIUM</option>
-            <option value="info">INFO</option>
+            <option value="critical">严重 (CRITICAL)</option>
+            <option value="high">高风险 (HIGH)</option>
+            <option value="medium">中风险 (MEDIUM)</option>
+            <option value="info">信息 (INFO)</option>
           </select>
           <select id="f-cat" class="select">
             <option value="">全部类别</option>
@@ -594,12 +598,13 @@
             <option value="privilege">提权与账号</option>
             <option value="fim">文件防篡改</option>
             <option value="process">进程异常</option>
-            <option value="network">端口与外连</option>
+            <option value="network">监听端口与流量</option>
             <option value="firewall">防火墙拦截</option>
             <option value="web">Web 扫描</option>
             <option value="docker">Docker 容器</option>
             <option value="frp">FRP 穿透</option>
             <option value="service">服务访客</option>
+            <option value="system">采集状态</option>
             <option value="hub">看板与节点</option>
           </select>
           <select id="f-rule" class="select"><option value="">全部规则编号</option></select>
@@ -652,7 +657,7 @@
         </div>
 
         <div class="panel">
-          <div class="panel-head"><span style="font-weight:600">24h Top 攻击源 IP</span><span class="muted">点击筛选</span></div>
+          <div class="panel-head"><span style="font-weight:600">24h 主要事件来源 IP</span><span class="muted">点击筛选</span></div>
           <div id="top-ips-list" class="side-body"></div>
         </div>
       </aside>
@@ -687,11 +692,22 @@
         <button id="d-btn-resolve" class="btn btn-sm btn-primary" type="button">标记已处理</button>
         <button id="d-btn-ignore" class="btn btn-sm" type="button">忽略</button>
         <button id="d-btn-reopen" class="btn btn-sm" type="button">重开待审核</button>
-        <button id="d-btn-whitelist" class="btn btn-sm" type="button">加白名单(忽略该IP)</button>
+        <button id="d-btn-whitelist" class="btn btn-sm" type="button">加白名单(当前节点和规则)</button>
       </div>
 
-      <div style="font-weight:600;margin-bottom:6px">处置与排查命令（只读看板 · 请复制后到 SSH 复核执行）</div>
-      <div id="d-cmds" style="margin-bottom:16px"></div>
+      <section class="detail-section">
+        <strong>怎么处理</strong>
+        <ol id="d-steps"></ol>
+      </section>
+      <section id="d-clue-section" class="detail-section hidden">
+        <strong>同源近期线索 <small class="muted">同一节点 · 前后 30 分钟</small></strong>
+        <div id="d-clues"></div>
+        <small id="d-clue-note" class="muted"></small>
+      </section>
+      <section id="d-command-section" class="detail-section hidden">
+        <strong>处置与排查命令 <small class="muted">仅供复制，看板不会执行</small></strong>
+        <div id="d-cmds"></div>
+      </section>
 
       <div style="font-weight:600;margin-bottom:6px">原始取证载荷</div>
       <pre id="d-raw" class="pre-box"></pre>
@@ -1439,7 +1455,7 @@
   function renderTopIps(ips) {
     const box = $("top-ips-list");
     if (!ips.length) {
-      box.innerHTML = '<div class="muted">24 小时内暂无攻击源记录</div>';
+      box.innerHTML = '<div class="muted">24 小时内暂无事件来源 IP</div>';
       return;
     }
     box.innerHTML = ips.map((item) => {
@@ -1542,10 +1558,10 @@
           <td class="mono muted">${fmtTime(ev.ts)}</td>
           <td class="cell-ellipsis" title="${esc(ev.node_name || ev.node_id)}">${esc(ev.node_name || ev.node_id)}</td>
           <td><span class="rule-code">${esc(ev.rule_id)}</span></td>
-          <td><span class="badge sev-${esc(ev.severity)}">${esc(ev.severity.toUpperCase())}</span></td>
+          <td><span class="badge sev-${esc(ev.severity)}">${esc(severityLabel(ev.severity))}</span></td>
           <td>
-            <div style="font-weight:500">${esc(ev.title)}</div>
-            <div class="muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ev.summary)}</div>
+            <div style="font-weight:500">${esc(ev.display_title || ev.title)}</div>
+            <div class="muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ev.display_summary || ev.summary)}</div>
           </td>
           <td>
             <div class="mono">${esc(ev.src_ip || "-")}</div>
@@ -1568,20 +1584,43 @@
     });
   }
 
+  function severityLabel(level) {
+    const name = {critical:"严重",high:"高风险",medium:"中风险",info:"信息"}[level];
+    return name ? name + " (" + level.toUpperCase() + ")" : level;
+  }
+
+  function renderClues(clues) {
+    $("d-clue-section").classList.toggle("hidden", !clues);
+    $("d-clue-note").textContent = clues?.note || "";
+    const lines = [];
+    if (clues) {
+      for (const row of clues.events) {
+        const end = row.last_ts === row.first_ts ? "" : " 至 " + fmtTime(row.last_ts);
+        lines.push(row.name + " × " + row.count + " · " + fmtTime(row.first_ts) + end);
+      }
+      if (!lines.length) lines.push("未查到该 IP 的其他事件。");
+      for (const gap of clues.gaps) {
+        lines.push("同节点采集缺口 · " + (gap.target || "日志源未知") + " · " + fmtTime(gap.ts));
+      }
+      if (clues.degraded.length) lines.push("事发时采集异常 · " + clues.degraded.join("、"));
+    }
+    $("d-clues").textContent = lines.join("\n");
+  }
+
   async function openDrawer(eventId) {
     const data = await api(`/api/events/${eventId}`);
     const ev = data.event;
     state.currentEvent = ev;
     $("d-rule").textContent = ev.rule_id;
-    $("d-title").textContent = ev.title;
+    $("d-title").textContent = ev.display_title || ev.title;
     $("d-node").textContent = `${ev.node_name || ev.node_id} (${ev.node_id})`;
     $("d-time").textContent = fmtTime(ev.ts);
-    $("d-sev").innerHTML = `<span class="badge sev-${esc(ev.severity)}">${esc(ev.severity.toUpperCase())}</span>`;
+    $("d-sev").innerHTML = `<span class="badge sev-${esc(ev.severity)}">${esc(severityLabel(ev.severity))}</span>`;
     $("d-status").textContent = ev.status_badge || (ev.status === "open" ? "待审核" : (ev.status === "resolved" ? "已处理" : "已忽略"));
     $("d-ip").textContent = ev.src_ip || "-";
     $("d-geo").textContent = fmtGeo(ev.geo) || "-";
     $("d-target").textContent = ev.target || "-";
-    $("d-summary").textContent = ev.summary || "-";
+    $("d-summary").textContent = ev.display_summary || ev.summary || "-";
     if (presenceLabel(ev)) $("d-status").textContent += " · " + presenceLabel(ev);
     $("d-reason").textContent = (ev.status_reason || "-") + (ev.reviewed_at ? `（审核时间 ${fmtTime(ev.reviewed_at)}）` : "");
     $("d-raw").textContent = JSON.stringify({
@@ -1591,12 +1630,16 @@
         最近实例: ev.instance_samples} : {})
     }, null, 2);
 
+    $("d-steps").innerHTML = (ev.action_steps || []).map(step => "<li>" + esc(step) + "</li>").join("");
+    renderClues(ev.recent_clues);
     const cmdsBox = $("d-cmds");
     const cmds = ev.remediation_commands || [];
-    if (!cmds.length) {
-      cmdsBox.innerHTML = '<div class="muted">此事件无关联 IP 封禁或复核命令</div>';
-    } else {
+    $("d-command-section").classList.toggle("hidden", !cmds.length);
+    cmdsBox.innerHTML = "";
+    if (cmds.length) {
+      const firstChange = cmds.findIndex(c => c.kind === "mutation");
       cmdsBox.innerHTML = cmds.map((c, i) => `
+        ${i === firstChange ? '<strong>封禁参考 · 执行前复核来源和管理 IP，避免误封。只选适用的一条。</strong>' : ""}
         <div class="cmd-card">
           <div class="cmd-top"><span>${esc(c.label)}</span><button class="btn btn-sm" data-copy-idx="${i}" type="button">复制</button></div>
           <div class="cmd-line">${esc(c.command)}</div>
@@ -1610,7 +1653,7 @@
         });
       });
     }
-    $("d-btn-whitelist").classList.toggle("hidden", !ev.src_ip);
+    $("d-btn-whitelist").classList.toggle("hidden", !ev.can_whitelist);
     $("drawer-backdrop").classList.remove("hidden");
   }
 
@@ -1621,7 +1664,7 @@
       body: JSON.stringify({ status }),
     });
     $("drawer-backdrop").classList.add("hidden");
-    showToast("状态已更新");
+    showToast("仅更新审核记录，未更改服务器");
     await refreshAll();
   }
 
@@ -2061,6 +2104,14 @@
         refreshAll();
         return;
       }
+      if (id === "f-cat" && $("f-cat").value === "system") {
+        $("f-sev").value = "";
+        $("f-status").value = "";
+        $("f-rule").value = "";
+        $("view-tabs").querySelectorAll("[data-view]").forEach((b) => {
+          b.classList.toggle("active", b.getAttribute("data-view") === "all");
+        });
+      }
       if (id === "f-sev" || id === "f-cat" || id === "f-rule" || id === "f-status") {
         state.viewRuleIds = "";
         if (id === "f-sev" || id === "f-status") {
@@ -2156,7 +2207,7 @@
   $("d-btn-reopen").addEventListener("click", () => setCurrentEventStatus("open"));
   $("d-btn-whitelist").addEventListener("click", async () => {
     const ev = state.currentEvent;
-    if (!ev || !ev.src_ip) return;
+    if (!ev || !ev.can_whitelist) return;
     const scopeName = ev.node_name || ev.node_id || "当前节点";
     if (!window.confirm(`确认仅在节点「${scopeName}」的规则 ${ev.rule_id} 下加白 IP ${ev.src_ip}，并忽略此事件？`)) return;
     const btn = $("d-btn-whitelist");

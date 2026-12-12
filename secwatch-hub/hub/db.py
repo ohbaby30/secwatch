@@ -15,9 +15,9 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from hub import collector_health
 from hub.redaction import redact_fields, redact_node_secret
 from hub.rules import (
-    AUTO_RESOLVED_PERIMETER_RULES, HUB_ONLY_RULES, MAX_EVENT_COUNT, MAX_SAFE_INTEGER,
+    AUTO_RESOLVED_PERIMETER_RULES, MAX_EVENT_COUNT, MAX_SAFE_INTEGER, RULE_CATALOG,
     TARGET_GONE_HINT, describe_event_resolution, is_valid_metric, is_valid_service_client,
-    parse_ip, web_probe_succeeded,
+    can_whitelist_source, gap_source, parse_ip, web_probe_succeeded,
 )
 
 
@@ -171,6 +171,8 @@ CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at);
 CREATE INDEX IF NOT EXISTS idx_events_severity_created_at ON events(severity, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_filter ON events(status, severity, category, node_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_events_source_window ON events(node_id, src_ip, ts);
+CREATE INDEX IF NOT EXISTS idx_events_gap_window ON events(node_id, ts) WHERE rule_id='AGENT-801';
 CREATE INDEX IF NOT EXISTS idx_events_rule_ip ON events(rule_id, src_ip, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_login_attempts_ip_ts ON login_attempts(ip, ts DESC);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
@@ -191,6 +193,12 @@ def _safe_json_loads(raw: str, fallback: Any) -> Any:
 def _finite_or_none(raw: str) -> Optional[float]:
     value = float(raw)
     return value if math.isfinite(value) else None
+
+
+# Read only the relevant JSON rows, including on databases with malformed legacy evidence.
+FAIL2BAN_ACTION_SQL = """CASE WHEN rule_id='FW-401' AND json_valid(raw_json)
+    THEN lower(json_extract(raw_json, '$.action')) END"""
+EXCLUDE_UNBAN_SQL = f" AND ({FAIL2BAN_ACTION_SQL}) IS NOT 'unban'"
 
 
 def _event_count_sql(column: str) -> str:
@@ -1291,6 +1299,49 @@ class Database:
             ).fetchone()
             return self._serialize_event(row) if row else None
 
+    def recent_clues(self, event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Only called for one drawer. Group by rule so bursts cannot bury a successful login."""
+        if not event.get("src_ip") or not event.get("node_id"):
+            return None
+        node, ts = event["node_id"], event["ts"]
+        window = (ts - 1800, ts + 1800)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""SELECT rule_id, {FAIL2BAN_ACTION_SQL} AS action,
+                           MIN(ts) AS first_ts, MAX(ts) AS last_ts, SUM({_event_count_sql('count')}) AS count
+                    FROM events WHERE node_id=? AND src_ip=? AND ts BETWEEN ? AND ? AND id!=?
+                    GROUP BY rule_id, action ORDER BY first_ts, rule_id""",
+                (node, event["src_ip"], *window, event["id"]),
+            ).fetchall()
+            # SQLite takes title and raw_json from the row with the single MAX(ts).
+            gaps = self._conn.execute(
+                """SELECT target, title, raw_json, MAX(ts) AS ts FROM events
+                   WHERE node_id=? AND rule_id='AGENT-801' AND ts BETWEEN ? AND ?
+                   GROUP BY target, CASE WHEN json_valid(raw_json) THEN json_extract(raw_json, '$.collector') END
+                   ORDER BY ts DESC LIMIT 5""", (node, *window)
+            ).fetchall()
+            health = self._conn.execute(
+                "SELECT collector_health_json FROM nodes WHERE id=?", (node,)
+            ).fetchone()
+
+        events = []
+        for row in rows:
+            meta = RULE_CATALOG.get(row["rule_id"])
+            name = meta.name if meta else row["rule_id"]
+            if row["rule_id"] == "FW-401":
+                name = {"ban": "Fail2ban 封禁记录", "unban": "Fail2ban 解封记录"}.get(row["action"], name)
+            events.append(dict(rule_id=row["rule_id"], name=name, count=row["count"],
+                               first_ts=row["first_ts"], last_ts=row["last_ts"]))
+        records = _safe_json_loads(health[0], {}) if health else {}
+        covered = set()
+        for gap in gaps:
+            raw = _safe_json_loads(gap["raw_json"], {})
+            source, _ = gap_source(dict(gap), raw if isinstance(raw, dict) else {})
+            covered.add(source)
+        degraded = [label for label in collector_health.log_issues_at(records, ts) if label not in covered]
+        return {"events": events, "gaps": [dict(target=g["target"], ts=g["ts"]) for g in gaps], "degraded": degraded,
+                "note": "仅基于当前已采集记录，未发现相关记录不代表未发生，同 IP 不代表同一人"}
+
     def query_events(
         self,
         *,
@@ -1391,11 +1442,9 @@ class Database:
                 return "already_handled", self.get_event(event_id), None
             node_id = str(row["node_id"] or "").strip()
             rule_id = str(row["rule_id"] or "").strip()
-            addr = parse_ip(row["src_ip"])
-            effective = addr.ipv4_mapped if getattr(addr, "ipv4_mapped", None) is not None else addr
-            if (not node_id or not rule_id or rule_id in HUB_ONLY_RULES or effective is None
-                    or effective.is_loopback or effective.is_unspecified):
+            if not can_whitelist_source(node_id, rule_id, row["src_ip"]):
                 return "unsupported", self.get_event(event_id), None
+            addr = parse_ip(row["src_ip"])
             src_ip = str(addr)
             existing = conn.execute(
                 """SELECT id, node_id, src_ip_or_cidr, rule_id, category, keyword, action, note, created_at
@@ -1417,6 +1466,7 @@ class Database:
                 }
             if not self.update_event_status_if_open(event_id, "ignored"):
                 raise RuntimeError("Event whitelist status update failed")
+            conn.execute("UPDATE events SET whitelisted=1 WHERE id=?", (event_id,))
             return "ok", self.get_event(event_id), matched
 
     def batch_update_event_status(self, event_ids: List[int], status: str) -> int:
@@ -1649,11 +1699,11 @@ class Database:
                 node_params,
             ).fetchone()
             attacks_24h_row = self._conn.execute(
-                f"SELECT COUNT(*) AS s FROM events WHERE ts BETWEEN ? AND ? AND status != 'ignored' AND severity != 'info' AND NOT (rule_id = 'SSH-102' AND status = 'resolved') AND rule_id IN ({attack_rules}){node_filter_sql}",
+                f"SELECT COUNT(*) AS s FROM events WHERE ts BETWEEN ? AND ? AND status != 'ignored' AND severity != 'info' AND NOT (rule_id = 'SSH-102' AND status = 'resolved') AND rule_id IN ({attack_rules}){EXCLUDE_UNBAN_SQL}{node_filter_sql}",
                 (since_24h, latest_ts, *node_params),
             ).fetchone()
             unique_ips_row = self._conn.execute(
-                f"SELECT COUNT(DISTINCT src_ip) AS c FROM events WHERE ts BETWEEN ? AND ? AND src_ip != '' AND status != 'ignored' AND severity != 'info' AND NOT (rule_id = 'SSH-102' AND status = 'resolved') AND rule_id IN ({attack_rules}){node_filter_sql}",
+                f"SELECT COUNT(DISTINCT src_ip) AS c FROM events WHERE ts BETWEEN ? AND ? AND src_ip != '' AND status != 'ignored' AND severity != 'info' AND NOT (rule_id = 'SSH-102' AND status = 'resolved') AND rule_id IN ({attack_rules}){EXCLUDE_UNBAN_SQL}{node_filter_sql}",
                 (since_24h, latest_ts, *node_params),
             ).fetchone()
 
@@ -1668,7 +1718,7 @@ class Database:
                 f"""
                 SELECT (ts / 3600) * 3600 AS h, severity, COUNT(*) AS total
                 FROM events
-                WHERE ts BETWEEN ? AND ? AND status != 'ignored'{node_filter_sql}
+                WHERE ts BETWEEN ? AND ? AND status != 'ignored'{EXCLUDE_UNBAN_SQL}{node_filter_sql}
                 GROUP BY h, severity
                 """,
                 (start_hour, latest_ts, *node_params),
@@ -1690,7 +1740,7 @@ class Database:
                        g.country_code, g.country_name, g.asn, g.org, g.is_private
                 FROM events e
                 LEFT JOIN geoip_cache g ON g.ip = e.src_ip
-                WHERE e.ts BETWEEN ? AND ? AND e.src_ip != '' AND e.status != 'ignored' AND e.severity != 'info' AND NOT (e.rule_id = 'SSH-102' AND e.status = 'resolved') AND e.rule_id IN ({attack_rules}){node_filter_e_sql}
+                WHERE e.ts BETWEEN ? AND ? AND e.src_ip != '' AND e.status != 'ignored' AND e.severity != 'info' AND NOT (e.rule_id = 'SSH-102' AND e.status = 'resolved') AND e.rule_id IN ({attack_rules}){EXCLUDE_UNBAN_SQL}{node_filter_e_sql}
                 GROUP BY e.src_ip
                 ORDER BY hits DESC
                 LIMIT 12
