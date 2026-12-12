@@ -2,7 +2,9 @@
 
 from contextlib import contextmanager, nullcontext
 import calendar
+import hashlib
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -10,15 +12,24 @@ import threading
 import time
 from typing import Any, Dict, Iterator, List, Optional, Tuple
 
+from hub import collector_health
+from hub.redaction import redact_fields, redact_node_secret
 from hub.rules import (
-    AUTO_RESOLVED_PERIMETER_RULES, MAX_EVENT_COUNT, MAX_SAFE_INTEGER, TARGET_GONE_HINT,
-    is_valid_metric, is_valid_service_client, web_probe_succeeded,
+    AUTO_RESOLVED_PERIMETER_RULES, HUB_ONLY_RULES, MAX_EVENT_COUNT, MAX_SAFE_INTEGER,
+    TARGET_GONE_HINT, is_valid_metric, is_valid_service_client, parse_ip, web_probe_succeeded,
 )
 
 
+LOG = logging.getLogger(__name__)
+OUTBOX_MAX_AGE = 24 * 3600
+OUTBOX_HISTORY_DAYS = 7
+# Retained from Hub commit, regardless of the Agent's clock or event retention.
+REPLAY_WINDOW_DAYS = 30
+RECEIPT_DAYS = REPLAY_WINDOW_DAYS + 1
+
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
-PRAGMA synchronous=NORMAL;
+PRAGMA synchronous=FULL;
 PRAGMA foreign_keys=ON;
 PRAGMA busy_timeout=5000;
 
@@ -65,6 +76,33 @@ CREATE TABLE IF NOT EXISTS nodes (
     sort_order INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS ingest_receipts (
+    node_id TEXT NOT NULL,
+    event_uid TEXT NOT NULL,
+    received_at INTEGER NOT NULL,
+    PRIMARY KEY(node_id, event_uid)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_receipts_age ON ingest_receipts(received_at);
+
+CREATE TABLE IF NOT EXISTS notification_outbox (
+    id INTEGER PRIMARY KEY,
+    event_id INTEGER NOT NULL,
+    channel TEXT NOT NULL,
+    destination TEXT NOT NULL,
+    cooldown_key TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    due_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    finished_at INTEGER,
+    UNIQUE(event_id, channel)
+);
+CREATE INDEX IF NOT EXISTS idx_outbox_due ON notification_outbox(channel, state, due_at, id);
+CREATE INDEX IF NOT EXISTS idx_outbox_cooldown ON notification_outbox(channel, cooldown_key, state, finished_at);
+CREATE INDEX IF NOT EXISTS idx_outbox_finished ON notification_outbox(finished_at);
+CREATE INDEX IF NOT EXISTS idx_outbox_age ON notification_outbox(created_at) WHERE state='pending';
 
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -198,11 +236,34 @@ def calc_traffic_used_bytes(rx: int, tx: int, offset: int, mode: str) -> int:
     return max(0, int(base) + int(offset))
 
 
+def finding_key(rule_id: str, target: str, raw: dict) -> str:
+    # A shared interpreter can run unrelated commands. Never persist the clear command in the key.
+    if rule_id == "PROC-302" and raw.get("cmdline"):
+        return hashlib.sha256((target + "\0" + str(raw["cmdline"])).encode()).hexdigest()
+    return target
+
+
+def _instance_evidence(rule_id, raw, identities=b"", samples=None):
+    """Only fingerprints survive eviction from the five detailed samples."""
+    samples = samples or []
+    boot, pid, start = (raw.get(k) for k in ("boot_id", "pid", "start_time"))
+    if (rule_id not in ("PROC-301", "PROC-302") or not isinstance(boot, str) or not 0 < len(boot) <= 64
+            or type(pid) is not int or pid <= 0 or type(start) is not int or start < 0):
+        return identities, samples
+    fingerprint = hashlib.blake2b(json.dumps([boot, pid, start]).encode(), digest_size=16).digest()
+    if not any(identities[i:i+16] == fingerprint for i in range(0, len(identities), 16)):
+        identities += fingerprint
+    samples = [s for s in samples if (s["boot_id"], s["pid"], s["start_time"]) != (boot, pid, start)]
+    sample = {k:raw[k] for k in ("boot_id", "pid", "start_time", "exe", "cmdline") if k in raw}
+    return identities, (samples + [sample])[-5:]
+
+
 class Database:
     """Thread-safe SQLite database wrapper for SecWatch Hub."""
 
     def __init__(self, db_path: str) -> None:
         self.db_path = db_path
+        self.offline_seconds = 90
         parent = os.path.dirname(os.path.abspath(db_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -253,6 +314,32 @@ class Database:
             self._conn.execute("ALTER TABLE nodes ADD COLUMN agent_version TEXT NOT NULL DEFAULT ''")
         if "sort_order" not in node_cols:
             self._conn.execute("ALTER TABLE nodes ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
+        if "collector_health_json" not in node_cols:
+            self._conn.execute("ALTER TABLE nodes ADD COLUMN collector_health_json TEXT NOT NULL DEFAULT '{}'")
+        event_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(events)")}
+        with self.tx(immediate=True) as conn:
+            for name, spec in (
+                ("presence_state", "TEXT NOT NULL DEFAULT 'na'"),
+                ("first_seen_at", "INTEGER"), ("first_raw_json", "TEXT"),
+                ("finding_key", "TEXT"), ("reviewed_at", "INTEGER"),
+                ("instance_ids", "BLOB NOT NULL DEFAULT X''"),
+                ("instance_samples_json", "TEXT NOT NULL DEFAULT '[]'"),
+            ):
+                if name not in event_cols:
+                    conn.execute(f"ALTER TABLE events ADD COLUMN {name} {spec}")
+            if "presence_state" not in event_cols:
+                # Old rows contain the latest sample only. Leave both first_* fields NULL.
+                for row in conn.execute("""SELECT id,rule_id,target,summary,raw_json FROM events
+                        WHERE rule_id IN ('PROC-301','PROC-302','DOCK-501','NODE-902')"""):
+                    raw = _safe_json_loads(row["raw_json"], {})
+                    raw = redact_fields(raw) if isinstance(raw, dict) else {}
+                    key = finding_key(row["rule_id"], row["target"], raw)
+                    gone = (raw.get("target_gone_at_ingest") or raw.get("recovered")
+                            or "[已自动复核恢复]" in row["summary"] or "[节点已恢复上线]" in row["summary"])
+                    conn.execute("UPDATE events SET presence_state=?, finding_key=? WHERE id=?",
+                                 ("gone" if gone else "unknown", key, row["id"]))
+            conn.execute("""CREATE INDEX IF NOT EXISTS idx_events_finding
+                            ON events(node_id,rule_id,finding_key,id DESC)""")
         traffic_cols = (
             ("traffic_quota_gb", "REAL NOT NULL DEFAULT 0"),
             ("traffic_mode", "TEXT NOT NULL DEFAULT 'both'"),
@@ -898,8 +985,27 @@ class Database:
                 ))
             return events
 
-    @staticmethod
-    def _serialize_node(row: sqlite3.Row, mask_ip: bool = False) -> Dict[str, Any]:
+    def healthy(self):
+        if not self._lock.acquire(timeout=0.5):
+            return False
+        try:
+            self._conn.execute("SELECT id FROM events LIMIT 1").fetchone()
+            self._conn.execute("SELECT id FROM notification_outbox LIMIT 1").fetchone()
+            return True
+        except sqlite3.Error:
+            return False
+        finally:
+            self._lock.release()
+
+    def record_health(self, node_id, reports):
+        now = int(time.time())
+        with self.tx() as conn:
+            row = conn.execute("SELECT collector_health_json FROM nodes WHERE id=?", (node_id,)).fetchone()
+            records = collector_health.merge(_safe_json_loads(row[0], {}), reports, now)
+            conn.execute("UPDATE nodes SET collector_health_json=? WHERE id=?", (json.dumps(records), node_id))
+            return collector_health.describe(records, now, now, self.offline_seconds)["collector_health"]
+
+    def _serialize_node(self, row: sqlite3.Row, mask_ip: bool = False) -> Dict[str, Any]:
         keys = set(row.keys())
         raw_metrics = _safe_json_loads(row["metrics_json"], {})
         metrics = {
@@ -946,6 +1052,8 @@ class Database:
             "sort_order": int(row["sort_order"]) if "sort_order" in keys else 0,
             "metrics": metrics,
             "collectors": collectors,
+            **collector_health.describe(_safe_json_loads(row["collector_health_json"], {}),
+                                        row["last_seen_at"], int(time.time()), self.offline_seconds),
             "listening_ports": listening_ports,
             "service_clients": service_clients,
             "traffic": {
@@ -972,6 +1080,62 @@ class Database:
 
     STATEFUL_RULES = ("PROC-301", "PROC-302", "DOCK-501")
 
+    def enqueue_delivery(self, event: dict, channel: str, destination: str,
+                         cooldown_key: str, cooldown: int) -> None:
+        # The caller owns the event transaction. Store a snapshot, never channel secrets.
+        now = int(time.time())
+        with self.tx() as conn:
+            if cooldown and conn.execute(
+                """SELECT 1 FROM notification_outbox WHERE channel=? AND cooldown_key=?
+                   AND ((state='pending' AND created_at>?) OR (state='sent' AND finished_at>?))
+                   LIMIT 1""",
+                (channel, cooldown_key, now - cooldown, now - cooldown),
+            ).fetchone():
+                return
+            conn.execute(
+                """INSERT INTO notification_outbox
+                   (event_id,channel,destination,cooldown_key,payload,due_at,created_at)
+                   VALUES (?,?,?,?,?,?,?) ON CONFLICT(event_id,channel) DO NOTHING""",
+                (event["id"], channel, destination, cooldown_key,
+                 json.dumps(event, ensure_ascii=False), now, now),
+            )
+
+    def claim_delivery(self, channel: str, now: int) -> Optional[dict]:
+        # A process interrupted during network I/O leaves a short, recoverable lease.
+        with self._lock:
+            if not self._conn.execute(
+                "SELECT 1 FROM notification_outbox WHERE channel=? AND state='pending' AND due_at<=? LIMIT 1",
+                (channel, now),
+            ).fetchone():
+                return None
+        with self.tx(immediate=True) as conn:
+            row = conn.execute(
+                """UPDATE notification_outbox SET due_at=? WHERE id=(
+                       SELECT id FROM notification_outbox WHERE channel=? AND state='pending'
+                       AND due_at<=? ORDER BY due_at,id LIMIT 1
+                   ) RETURNING *""", (now + 90, channel, now),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def finish_delivery(self, task: dict, state: str, due_at: int, attempted: bool) -> None:
+        with self.tx() as conn:
+            conn.execute(
+                """UPDATE notification_outbox SET state=?, attempts=attempts+?, due_at=?,
+                   finished_at=?, payload=CASE WHEN ?='pending' THEN payload ELSE '' END
+                   WHERE id=? AND state='pending' AND due_at=?""",
+                (state, int(attempted), due_at, None if state == "pending" else int(time.time()),
+                 state, task["id"], task["due_at"]),
+            )
+
+    def accept_event_once(self, node_id: str, uid: str, now: int) -> bool:
+        """Always called inside the heartbeat/event transaction."""
+        with self.tx() as conn:
+            result = conn.execute(
+                """INSERT INTO ingest_receipts(node_id,event_uid,received_at) VALUES (?,?,?)
+                   ON CONFLICT(node_id,event_uid) DO NOTHING""", (node_id, uid, now),
+            )
+            return result.rowcount == 1
+
     def upsert_stateful_event(
         self,
         *,
@@ -991,113 +1155,68 @@ class Database:
         raw: Dict[str, Any],
         target_gone: bool = False,
     ) -> Tuple[Dict[str, Any], bool]:
-        """Deduplicate active stateful findings by (node_id, rule_id, target). Returns (event, is_new)."""
-        with self.tx() as conn:
-            existing = conn.execute(
-                """
-                SELECT id, raw_json, summary, severity, title FROM events
-                WHERE node_id = ? AND rule_id = ? AND target = ? AND status = 'open'
-                ORDER BY id DESC LIMIT 1
-                """,
-                (node_id, rule_id[:32], target[:300]),
+        """Merge one continuous episode independently of the operator's review."""
+        title, summary, target = map(redact_node_secret, (title, summary, target))
+        raw = redact_fields(raw)
+        key = finding_key(rule_id, target, raw)
+        with self.tx(immediate=True) as conn:
+            previous = conn.execute(
+                """SELECT id,presence_state,instance_ids,instance_samples_json FROM events
+                   WHERE node_id=? AND rule_id=? AND finding_key=? ORDER BY id DESC LIMIT 1""",
+                (node_id, rule_id, key),
             ).fetchone()
-            if existing:
-                eid = int(existing["id"])
-                previous_raw = _safe_json_loads(existing["raw_json"], {})
-                if target_gone:
-                    ev = self.get_event(eid)
-                    assert ev is not None
-                    return ev, False
-                if isinstance(previous_raw, dict) and previous_raw.get("target_gone_at_ingest") is True:
-                    raw = previous_raw
-                    summary = existing["summary"]
-                    severity = existing["severity"]
-                    title = existing["title"]
-                conn.execute(
-                    f"""
-                    UPDATE events SET ts = ?, severity = ?, title = ?, summary = ?,
-                        count = MIN({MAX_EVENT_COUNT}, {_event_count_sql("count")} + ?), raw_json = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        ts,
-                        severity,
-                        title[:200],
-                        summary[:1000],
-                        max(1, min(MAX_EVENT_COUNT, int(count))),
-                        json.dumps(raw, ensure_ascii=False),
-                        eid,
-                    ),
-                )
-                ev = self.get_event(eid)
-                assert ev is not None
-                return ev, False
-
             if target_gone:
                 raw = {**raw, "target_gone_at_ingest": True}
                 summary = summary[:1000 - len(TARGET_GONE_HINT)] + TARGET_GONE_HINT
-            ev = self.insert_event(
-                node_id=node_id,
-                node_name=node_name,
-                rule_id=rule_id,
-                ts=ts,
-                severity=severity,
-                category=category,
-                title=title,
-                summary=summary,
-                src_ip=src_ip,
-                target=target,
-                count=count,
-                status=status,
-                whitelisted=whitelisted,
-                raw=raw,
-            )
-            return ev, True
+            if previous and previous["presence_state"] != "gone":
+                ids, samples = _instance_evidence(rule_id, raw, previous["instance_ids"],
+                                                  json.loads(previous["instance_samples_json"]))
+                conn.execute(
+                    f"""UPDATE events SET ts=?, severity=?, title=?, summary=?, raw_json=?,
+                        count=MIN({MAX_EVENT_COUNT}, {_event_count_sql("count")} + ?),
+                        presence_state=?, instance_ids=?, instance_samples_json=? WHERE id=?""",
+                    (ts, severity, title[:200], summary[:1000], json.dumps(raw, ensure_ascii=False),
+                     _read_event_count(count), "gone" if target_gone else "active",
+                     ids, json.dumps(samples, ensure_ascii=False), previous["id"]),
+                )
+                return self.get_event(previous["id"]), False
 
-    def reconcile_stateful_events(self, node_id: str, active_findings: Dict[str, Any]) -> int:
-        """Auto-resolve open stateful events when the agent confirms those targets are gone."""
-        resolved_total = 0
+            ev = self.insert_event(node_id=node_id, node_name=node_name, rule_id=rule_id, ts=ts,
+                                   severity=severity, category=category, title=title, summary=summary,
+                                   src_ip=src_ip, target=target, count=count, status=status,
+                                   whitelisted=whitelisted, raw=raw)
+            if previous:
+                ev["reappeared"] = True
+            return ev, status == "open"
+
+    def reconcile_stateful_events(self, node_id: str, active_findings: Dict[str, Any],
+                                  *, finding_keys=None) -> int:
+        """Only a complete snapshot proves absence. Never edit the review decision."""
+        changed = 0
         with self.tx() as conn:
-            for rule_id in self.STATEFUL_RULES:
-                if rule_id not in active_findings:
+            for rule in self.STATEFUL_RULES:
+                targets = active_findings.get(rule)
+                if not isinstance(targets, (list, set)):
+                    changed += conn.execute("""UPDATE events SET presence_state='unknown'
+                        WHERE node_id=? AND rule_id=? AND presence_state='active'""", (node_id, rule)).rowcount
                     continue
-                raw_targets = active_findings.get(rule_id)
-                if not isinstance(raw_targets, (list, set)):
-                    continue
-                active_set = {str(t)[:300] for t in raw_targets if t}
-                rows = conn.execute(
-                    "SELECT id, target, summary, raw_json FROM events WHERE node_id = ? AND rule_id = ? AND status = 'open'",
-                    (node_id, rule_id),
-                ).fetchall()
-                for r in rows:
-                    raw = _safe_json_loads(r["raw_json"], {})
-                    if isinstance(raw, dict) and raw.get("target_gone_at_ingest") is True:
-                        continue
-                    if r["target"] not in active_set:
-                        old_sum = r["summary"] or ""
-                        new_sum = old_sum if "[已自动复核恢复]" in old_sum else f"{old_sum} [已自动复核恢复]".strip()
-                        conn.execute(
-                            "UPDATE events SET status = 'resolved', summary = ? WHERE id = ?",
-                            (new_sum[:1000], int(r["id"])),
-                        )
-                        resolved_total += 1
-        return resolved_total
+                keys = (finding_keys or {}).get(rule)
+                rows = conn.execute("""SELECT id,target,finding_key,presence_state FROM events
+                        WHERE node_id=? AND rule_id=? AND presence_state IN ('active','unknown')""",
+                                    (node_id, rule)).fetchall()
+                for row in rows:
+                    present = row["finding_key"] in keys if keys is not None else row["target"] in targets
+                    state = "active" if present else "gone"
+                    if row["presence_state"] != state:
+                        conn.execute("UPDATE events SET presence_state=? WHERE id=?", (state, row["id"]))
+                        changed += 1
+        return changed
 
     def auto_resolve_offline_events(self, node_id: str) -> int:
-        """Auto-resolve open NODE-902 offline alerts when the node recovers."""
         with self.tx() as conn:
-            rows = conn.execute(
-                "SELECT id, summary FROM events WHERE node_id = ? AND rule_id = 'NODE-902' AND status = 'open'",
-                (node_id,),
-            ).fetchall()
-            for r in rows:
-                old_sum = r["summary"] or ""
-                new_sum = old_sum if "[节点已恢复上线]" in old_sum else f"{old_sum} [节点已恢复上线]".strip()
-                conn.execute(
-                    "UPDATE events SET status = 'resolved', summary = ? WHERE id = ?",
-                    (new_sum[:1000], int(r["id"])),
-                )
-            return len(rows)
+            return conn.execute("""UPDATE events SET presence_state='gone'
+                WHERE node_id=? AND rule_id='NODE-902' AND presence_state IN ('active','unknown')""",
+                                (node_id,)).rowcount
 
     def insert_event(
         self,
@@ -1118,13 +1237,23 @@ class Database:
         raw: Dict[str, Any],
     ) -> Dict[str, Any]:
         now = int(time.time())
+        title, summary, target, node_name = map(redact_node_secret, (title, summary, target, node_name))
+        raw = redact_fields(raw)
+        stateful = rule_id in self.STATEFUL_RULES or rule_id == "NODE-902"
+        presence = "active" if stateful else "na"
+        if stateful and (raw.get("target_gone_at_ingest") or (rule_id == "NODE-902" and raw.get("recovered"))):
+            presence = "gone"
+        key = finding_key(rule_id, target, raw) if stateful else None
+        evidence = json.dumps(raw, ensure_ascii=False)
+        ids, samples = _instance_evidence(rule_id, raw)
         with self.tx() as conn:
             cur = conn.execute(
                 """
                 INSERT INTO events(
                     node_id, node_name, rule_id, ts, severity, category,
-                    title, summary, src_ip, target, count, status, whitelisted, raw_json, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    title, summary, src_ip, target, count, status, whitelisted, raw_json, created_at,
+                    presence_state, finding_key, first_seen_at, first_raw_json, instance_ids, instance_samples_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     node_id,
@@ -1139,9 +1268,8 @@ class Database:
                     target[:300],
                     max(1, min(MAX_EVENT_COUNT, int(count))),
                     status,
-                    whitelisted,
-                    json.dumps(raw, ensure_ascii=False),
-                    now,
+                    whitelisted, evidence, now, presence, key, ts, evidence, ids,
+                    json.dumps(samples, ensure_ascii=False),
                 ),
             )
             event_id = int(cur.lastrowid)
@@ -1233,13 +1361,56 @@ class Database:
 
     def update_event_status(self, event_id: int, status: str) -> bool:
         with self.tx() as conn:
-            cur = conn.execute("UPDATE events SET status = ? WHERE id = ?", (status, event_id))
+            cur = conn.execute("UPDATE events SET status=?, reviewed_at=? WHERE id=?",
+                               (status, None if status == "open" else int(time.time()), event_id))
             return cur.rowcount > 0
 
     def update_event_status_if_open(self, event_id: int, status: str) -> bool:
         with self.tx() as conn:
-            cur = conn.execute("UPDATE events SET status = ? WHERE id = ? AND status = 'open'", (status, event_id))
+            cur = conn.execute("UPDATE events SET status=?, reviewed_at=? WHERE id=? AND status = 'open'",
+                               (status, None if status == "open" else int(time.time()), event_id))
             return cur.rowcount > 0
+
+    def whitelist_event_source(
+        self, event_id: int, *, note: str = "",
+    ) -> Tuple[str, Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+        """Atomically scope-whitelist an open event's source IP and mark it ignored."""
+        now = int(time.time())
+        with self.tx(immediate=True) as conn:
+            row = conn.execute("SELECT * FROM events WHERE id = ?", (event_id,)).fetchone()
+            if not row:
+                return "not_found", None, None
+            if row["status"] != "open":
+                return "already_handled", self.get_event(event_id), None
+            node_id = str(row["node_id"] or "").strip()
+            rule_id = str(row["rule_id"] or "").strip()
+            addr = parse_ip(row["src_ip"])
+            effective = addr.ipv4_mapped if getattr(addr, "ipv4_mapped", None) is not None else addr
+            if (not node_id or not rule_id or rule_id in HUB_ONLY_RULES or effective is None
+                    or effective.is_loopback or effective.is_unspecified):
+                return "unsupported", self.get_event(event_id), None
+            src_ip = str(addr)
+            existing = conn.execute(
+                """SELECT id, node_id, src_ip_or_cidr, rule_id, category, keyword, action, note, created_at
+                   FROM whitelist_rules WHERE node_id = ? AND rule_id = ? AND action = 'ignore'""",
+                (node_id, rule_id),
+            ).fetchall()
+            matched = next((dict(r) for r in existing if parse_ip(r["src_ip_or_cidr"]) == addr), None)
+            if matched is None:
+                clean_note = redact_node_secret(note or "")[:300]
+                cur = conn.execute(
+                    """INSERT INTO whitelist_rules(node_id, src_ip_or_cidr, rule_id, category, keyword, action, note, created_at)
+                       VALUES (?, ?, ?, '', '', 'ignore', ?, ?)""",
+                    (node_id, src_ip, rule_id, clean_note, now),
+                )
+                matched = {
+                    "id": int(cur.lastrowid), "node_id": node_id, "src_ip_or_cidr": src_ip,
+                    "rule_id": rule_id, "category": "", "keyword": "", "action": "ignore",
+                    "note": clean_note, "created_at": now,
+                }
+            if not self.update_event_status_if_open(event_id, "ignored"):
+                raise RuntimeError("Event whitelist status update failed")
+            return "ok", self.get_event(event_id), matched
 
     def batch_update_event_status(self, event_ids: List[int], status: str) -> int:
         if not event_ids:
@@ -1247,8 +1418,8 @@ class Database:
         placeholders = ",".join("?" for _ in event_ids)
         with self.tx() as conn:
             cur = conn.execute(
-                f"UPDATE events SET status = ? WHERE id IN ({placeholders})",
-                [status, *event_ids],
+                f"UPDATE events SET status=?, reviewed_at=? WHERE id IN ({placeholders})",
+                [status, None if status == "open" else int(time.time()), *event_ids],
             )
             return int(cur.rowcount)
 
@@ -1278,6 +1449,15 @@ class Database:
             "target": row["target"],
             "count": _read_event_count(row["count"]),
             "status": row["status"],
+            "review_status": row["status"],
+            "reviewed_at": row["reviewed_at"],
+            "presence_state": row["presence_state"],
+            "finding_key": row["finding_key"],
+            "first_seen_at": row["first_seen_at"],
+            "first_raw": _safe_json_loads(row["first_raw_json"], None) if row["first_raw_json"] else None,
+            "instance_count": len(row["instance_ids"]) // 16,
+            "instances_truncated": len(row["instance_ids"]) > 5 * 16,
+            "instance_samples": json.loads(row["instance_samples_json"]),
             "whitelisted": bool(row["whitelisted"]),
             "raw": _safe_json_loads(row["raw_json"], {}),
             "geo": geo,
@@ -1458,7 +1638,7 @@ class Database:
                 node_params,
             ).fetchone()
             attacks_24h_row = self._conn.execute(
-                f"SELECT COALESCE(SUM({_event_count_sql('count')}), 0) AS s FROM events WHERE ts BETWEEN ? AND ? AND status != 'ignored' AND severity != 'info' AND NOT (rule_id = 'SSH-102' AND status = 'resolved') AND rule_id IN ({attack_rules}){node_filter_sql}",
+                f"SELECT COUNT(*) AS s FROM events WHERE ts BETWEEN ? AND ? AND status != 'ignored' AND severity != 'info' AND NOT (rule_id = 'SSH-102' AND status = 'resolved') AND rule_id IN ({attack_rules}){node_filter_sql}",
                 (since_24h, latest_ts, *node_params),
             ).fetchone()
             unique_ips_row = self._conn.execute(
@@ -1475,7 +1655,7 @@ class Database:
             }
             bucket_rows = self._conn.execute(
                 f"""
-                SELECT (ts / 3600) * 3600 AS h, severity, COALESCE(SUM({_event_count_sql('count')}), 0) AS total
+                SELECT (ts / 3600) * 3600 AS h, severity, COUNT(*) AS total
                 FROM events
                 WHERE ts BETWEEN ? AND ? AND status != 'ignored'{node_filter_sql}
                 GROUP BY h, severity
@@ -1529,7 +1709,7 @@ class Database:
         for n in nodes:
             if node_id and n["id"] != node_id:
                 continue
-            if n["status"] != "online":
+            if not n["enabled"] or n["status"] != "online":
                 continue
             for client in n.get("service_clients", []):
                 ip = client.get("ip", "")
@@ -1591,11 +1771,53 @@ class Database:
         info_cutoff = now - info_days * 86400
         attempt_cutoff = now - 7 * 86400
 
+        # Keep write locks short even on the first cleanup after an extended outage.
+        for _ in range(64):
+            if stop_event is not None and stop_event.is_set():
+                return 0
+            with self.tx() as conn:
+                removed = conn.execute(
+                    """DELETE FROM ingest_receipts WHERE (node_id,event_uid) IN
+                       (SELECT node_id,event_uid FROM ingest_receipts WHERE received_at < ?
+                        ORDER BY received_at LIMIT 2000)""", (now - RECEIPT_DAYS * 86400,),
+                ).rowcount
+            if removed < 2000:
+                break
+            time.sleep(0.01)
+        # Expire stale work even when dispatch is backed up. Don't race a live lease.
+        for _ in range(32):
+            if stop_event is not None and stop_event.is_set():
+                return 0
+            with self.tx() as conn:
+                expired = conn.execute(
+                    """UPDATE notification_outbox SET state='expired', payload='', finished_at=?
+                       WHERE id IN (SELECT id FROM notification_outbox WHERE state='pending'
+                         AND created_at<=? AND due_at<=? ORDER BY created_at LIMIT 1000)""",
+                    (now, now - OUTBOX_MAX_AGE, now),
+                ).rowcount
+            if expired:
+                LOG.error("Expired %d overdue notification tasks", expired)
+            if expired < 1000:
+                break
+            time.sleep(0.01)
+        for _ in range(32):
+            if stop_event is not None and stop_event.is_set():
+                return 0
+            with self.tx() as conn:
+                removed = conn.execute(
+                    """DELETE FROM notification_outbox WHERE id IN (
+                       SELECT id FROM notification_outbox WHERE finished_at < ? LIMIT 1000)""",
+                    (now - OUTBOX_HISTORY_DAYS * 86400,),
+                ).rowcount
+            if removed < 1000:
+                break
+            time.sleep(0.01)
         deleted = 0
         for table, condition, params in (
-            ("events", "severity IN ('critical', 'high') AND created_at < ?", (high_cutoff,)),
-            ("events", "severity = 'medium' AND created_at < ?", (medium_cutoff,)),
-            ("events", "severity = 'info' AND created_at < ?", (info_cutoff,)),
+            ("events", "severity IN ('critical', 'high') AND status IN ('resolved','ignored') "
+             "AND presence_state IN ('na','gone') AND created_at < ?", (high_cutoff,)),
+            ("events", "severity = 'medium' AND presence_state IN ('na','gone') AND created_at < ?", (medium_cutoff,)),
+            ("events", "severity = 'info' AND presence_state IN ('na','gone') AND created_at < ?", (info_cutoff,)),
             ("sessions", "expires_at <= ?", (now,)),
             ("login_attempts", "ts < ?", (attempt_cutoff,)),
             ("geoip_cache", "updated_at < ?", (now - 30 * 86400,)),

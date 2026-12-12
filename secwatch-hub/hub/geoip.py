@@ -183,7 +183,8 @@ class GeoIPWorker:
                     is_private=False,
                 )
             return True
-        except Exception:
+        except Exception as exc:
+            LOG.warning("GeoIP lookup failed (%s)", type(exc).__name__)
             return False
 
     def _run(self) -> None:

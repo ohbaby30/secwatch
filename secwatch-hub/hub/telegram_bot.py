@@ -360,16 +360,13 @@ class TelegramBotWorker:
             return partial(answer, None, partial(self._cancel_whitelist, key, token, message_ref, event))
 
         node_id, ip, rule_id = scope
-        address = parse_ip(ip)
-        if not any(
-            row["node_id"] == node_id and row["rule_id"] == rule_id
-            and row["action"] == "ignore" and parse_ip(row["src_ip_or_cidr"]) == address
-            for row in self.db.list_whitelist()
-        ):
-            self.db.create_whitelist(node_id=node_id, src_ip_or_cidr=ip, rule_id=rule_id,
-                                     action="ignore", note="通过 Telegram 告警加白")
-        if not self.db.update_event_status_if_open(event_id, "ignored"):
-            raise RuntimeError("Telegram whitelist event was not updated")
+        outcome, _, _ = self.db.whitelist_event_source(event_id, note="通过 Telegram 告警加白")
+        if outcome == "already_handled":
+            return partial(answer, "此事件已处理", partial(self._edit_markup, token, message_ref, EMPTY_KEYBOARD))
+        if outcome == "not_found":
+            return partial(answer, "此事件已失效", partial(self._edit_markup, token, message_ref, EMPTY_KEYBOARD))
+        if outcome != "ok":
+            return partial(answer, "此事件不支持来源 IP 加白", partial(self._restore_markup, token, message_ref, event))
         note = f"已为当前节点的 {rule_id} 加白 {ip}，事件已忽略"
         return partial(self._publish_and_edit, answer, token, message_ref, message, event_id, "ignored", note)
 

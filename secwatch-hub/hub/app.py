@@ -13,6 +13,7 @@ import re
 import secrets
 import signal
 import socket
+import sqlite3
 import stat
 import threading
 import time
@@ -31,10 +32,12 @@ from hub.auth import (
     verify_totp,
 )
 from hub.config import HUB_VERSION, TELEGRAM_TOKEN_PATTERN, HubConfig, load_config, parse_telegram_user_ids
-from hub.db import TOTP_SETUP_TTL, Database
+from hub.collector_health import RULES as COLLECTOR_RULES
+from hub.db import TOTP_SETUP_TTL, Database, finding_key
 from hub.geoip import GeoIPWorker
 from hub.notifier import Notifier, is_http_url
 from hub.qrcode_svg import make_qr_svg
+from hub.redaction import redact_fields, redact_node_secret
 from hub.rules import (
     AUTO_RESOLVED_PERIMETER_RULES,
     HUB_ONLY_RULES,
@@ -165,7 +168,22 @@ class HubRuntime:
     def __init__(self, config: Optional[HubConfig] = None) -> None:
         self.config = config or load_config()
         self.db = Database(self.config.db_path)
-        self.generated_password = ensure_initial_admin(self.db, self.config)
+        self.db.offline_seconds = self.config.offline_seconds
+        self.initial_password_path = None
+        try:
+            with self.db.tx(immediate=True):
+                password = ensure_initial_admin(self.db, self.config)
+                if password:
+                    path = self.config.db_path + ".initial-password"
+                    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                    with os.fdopen(os.open(path, flags, 0o600), "w", encoding="ascii") as fh:
+                        fh.write(password + "\n")
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    self.initial_password_path = path
+        except Exception:
+            self.db.close()
+            raise
         self._stop = threading.Event()
         self.geoip = GeoIPWorker(self.db, self.config, stop_event=self._stop)
         self.notifier = Notifier(self.db, self.config, stop_event=self._stop)
@@ -175,6 +193,7 @@ class HubRuntime:
         self._ingest_window = -1
         self._ingest_usage: Dict[str, Tuple[int, int]] = {}
         self._bg_threads: List[threading.Thread] = []
+        self._worker_errors = set()
         self.server = None
         with open(STATIC_INDEX_PATH, "r", encoding="utf-8") as fh:
             self.index_html_bytes = fh.read().encode("utf-8")
@@ -208,7 +227,19 @@ class HubRuntime:
             self._ingest_usage[node_id] = (total_requests, total_events)
             return 0
 
+    def healthy(self) -> bool:
+        if self._stop.is_set() or not self.db.healthy():
+            return False
+        workers = self._bg_threads + self.notifier._dispatchers
+        workers += [t for t in (self.geoip._thread, self.telegram_bot._thread) if t is not None]
+        return all(worker.is_alive() for worker in workers) and not self._worker_errors
+
+    def publish_event(self, event, notify):
+        alert = bool(notify and event.get("status") == "open" and event.get("severity") in ("critical", "high"))
+        self.sse.publish("event", {**event, "notify": alert})
+
     def start_background(self) -> None:
+        self.notifier.start()
         self.geoip.start()
         self.telegram_bot.start()
         t_offline = threading.Thread(target=self._offline_loop, name="offline-watchdog", daemon=True)
@@ -232,9 +263,12 @@ class HubRuntime:
         with self.db.active(self._stop) as active:
             if not active:
                 return []
-            events = self.db.record_offline_alerts(self.config.offline_seconds)
+            with self.db.tx(immediate=True):
+                events = self.db.record_offline_alerts(self.config.offline_seconds)
+                for event in events:
+                    self.notifier.stage(event)
         for event in events:
-            self.sse.publish("event", event)
+            self.publish_event(event, True)
             self.notifier.notify_event_async(event)
         if events:
             self.sse.publish("node_update", {"offline": [ev["node_id"] for ev in events]})
@@ -244,8 +278,10 @@ class HubRuntime:
         while not self._stop.wait(30.0):
             try:
                 self.check_offline_nodes_once()
-            except Exception:
-                pass
+                self._worker_errors.discard("offline")
+            except Exception as exc:
+                self._worker_errors.add("offline")
+                LOG.error("Offline watchdog failed (%s)", type(exc).__name__)
 
     def _cleanup_loop(self) -> None:
         while not self._stop.wait(3600.0):
@@ -256,11 +292,19 @@ class HubRuntime:
                     info_days=self.config.retention_info_days,
                     stop_event=self._stop,
                 )
-            except Exception:
-                pass
+                self._worker_errors.discard("cleanup")
+            except Exception as exc:
+                self._worker_errors.add("cleanup")
+                LOG.error("Retention cleanup failed (%s)", type(exc).__name__)
+
+    def store_hub_event(self, **fields) -> dict:
+        with self.db.tx(immediate=True):
+            event = self.db.insert_event(**fields)
+            self.notifier.stage(event)
+        return event
 
     def emit_hub_lockout_event(self, ip: str, failures: int) -> None:
-        ev = self.db.insert_event(
+        ev = self.store_hub_event(
             node_id="hub",
             node_name="SecWatch Hub",
             rule_id="HUB-901",
@@ -277,7 +321,7 @@ class HubRuntime:
             raw={"ip": ip, "failures": failures},
         )
         self.geoip.enqueue(ip)
-        self.sse.publish("event", ev)
+        self.publish_event(ev, True)
         self.notifier.notify_event_async(ev)
 
 
@@ -353,7 +397,7 @@ def make_handler(runtime: HubRuntime):
             kind = "ordinary"
             if self.command == "GET" and path == "/healthz" and not self._body_length:
                 kind = "health"
-            elif self.command == "POST" and path == "/api/v1/ingest":
+            elif self.command == "POST" and path in ("/api/v1/ingest", "/api/v2/ingest"):
                 self._ingest_node = self._authenticated_agent()
                 if self._ingest_node is not None:
                     kind = "ingest"
@@ -570,7 +614,8 @@ def make_handler(runtime: HubRuntime):
                 self._send_static_bytes(icon_asset[0], icon_asset[1])
                 return
             if path == "/healthz":
-                self._send_json(200, {"status": "ok"})
+                healthy = runtime.healthy()
+                self._send_json(200 if healthy else 503, {"status": "ok" if healthy else "degraded"})
                 return
             if path == "/api/auth/me":
                 user = self._require_user(check_csrf=False)
@@ -592,6 +637,7 @@ def make_handler(runtime: HubRuntime):
                 )
                 latest_ver = get_latest_agent_version()
                 _annotate_nodes_version(summary.get("nodes", []), latest_ver)
+                summary["generated_at"] = int(time.time())
                 summary["hub_version"] = HUB_VERSION
                 summary["latest_agent_version"] = latest_ver
                 self._send_json(200, summary)
@@ -696,8 +742,11 @@ def make_handler(runtime: HubRuntime):
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
 
-            if path == "/api/v1/ingest":
-                self._handle_ingest()
+            if path in ("/api/v1/ingest", "/api/v2/ingest"):
+                try:
+                    self._handle_ingest()
+                except RecursionError:
+                    self._send_json(400, {"error": "上报内容嵌套过深"})
                 return
             if path == "/api/auth/login":
                 self._handle_login()
@@ -729,6 +778,12 @@ def make_handler(runtime: HubRuntime):
                 if self._require_user(check_csrf=True):
                     self._handle_batch_status()
                 return
+            if path.endswith("/whitelist"):
+                event_id = _match_row_id(path[:-10], "/api/events")
+                if event_id is not None:
+                    if self._require_user(check_csrf=True):
+                        self._handle_event_whitelist(event_id)
+                    return
             if path == "/api/nodes":
                 if self._require_user(check_csrf=True):
                     self._handle_create_node()
@@ -790,6 +845,7 @@ def make_handler(runtime: HubRuntime):
             if node_match:
                 if self._require_user(check_csrf=True):
                     if self._admin_write(runtime.db.delete_node, node_match[1]):
+                        LOG.info("Admin action=delete_node target=%s", node_match[1])
                         self._send_json(200, {"ok": True})
                     else:
                         self._send_json(404, {"error": "节点不存在"})
@@ -798,6 +854,7 @@ def make_handler(runtime: HubRuntime):
             if rule_id is not None:
                 if self._require_user(check_csrf=True):
                     if self._admin_write(runtime.db.delete_whitelist, rule_id):
+                        LOG.info("Admin action=delete_whitelist target=%s", rule_id)
                         self._send_json(200, {"ok": True})
                     else:
                         self._send_json(404, {"error": "规则不存在"})
@@ -819,7 +876,7 @@ def make_handler(runtime: HubRuntime):
                 return
 
             client_ip = self._client_ip()
-            ua = self.headers.get("User-Agent", "")
+            ua = redact_node_secret(self.headers.get("User-Agent", ""))
             res = attempt_login(
                 runtime.db,
                 runtime.config,
@@ -842,7 +899,7 @@ def make_handler(runtime: HubRuntime):
             if client_ip:
                 runtime.geoip.enqueue(client_ip)
             is_new_ip = bool(res.get("is_new_ip"))
-            ev = runtime.db.insert_event(
+            ev = runtime.store_hub_event(
                 node_id="hub",
                 node_name="SecWatch Hub",
                 rule_id="HUB-900",
@@ -858,7 +915,7 @@ def make_handler(runtime: HubRuntime):
                 whitelisted=0,
                 raw={"username": username, "ip": client_ip, "is_new_ip": is_new_ip, "user_agent": ua[:200]},
             )
-            runtime.sse.publish("event", ev)
+            runtime.publish_event(ev, is_new_ip)
             if is_new_ip:
                 runtime.notifier.notify_event_async(ev)
 
@@ -916,6 +973,7 @@ def make_handler(runtime: HubRuntime):
             ):
                 self._send_json(409, {"error": "此两步验证设置页已失效，请重新生成密钥和二维码"})
                 return
+            LOG.info("Admin action=2fa_enable target=%s", user["username"])
             self._send_json(
                 200, {"ok": True, "enabled": True, "relogin_required": True},
                 extra_headers={"Set-Cookie": self._build_session_cookie("", 0)},
@@ -938,6 +996,7 @@ def make_handler(runtime: HubRuntime):
             if not self._admin_write(runtime.db.set_user_totp, db_user["id"], "", enabled=False, auth_version=user["auth_version"]):
                 self._send_json(409, {"error": "账号认证设置已变更，请刷新后再试"})
                 return
+            LOG.info("Admin action=2fa_disable target=%s", user["username"])
             self._send_json(
                 200, {"ok": True, "enabled": False, "relogin_required": True},
                 extra_headers={"Set-Cookie": self._build_session_cookie("", 0)},
@@ -973,6 +1032,7 @@ def make_handler(runtime: HubRuntime):
             if not self._admin_write(runtime.db.update_user_password, db_user["id"], hash_password(new_pw), auth_version=user["auth_version"]):
                 self._send_json(409, {"error": "账号认证设置已变更，请刷新后再试"})
                 return
+            LOG.info("Admin action=change_password target=%s", user["username"])
             self._send_json(
                 200,
                 {"ok": True, "relogin_required": True},
@@ -1016,7 +1076,8 @@ def make_handler(runtime: HubRuntime):
             if not auth_header.startswith("Bearer "):
                 self._send_json(401, {"error": "缺少 Agent Bearer Token"})
                 return
-            token_hash = sha256_hex(auth_header[7:].strip())
+            node_secret = auth_header[7:].strip()
+            token_hash = sha256_hex(node_secret)
             node = self._ingest_node
             if node is None:
                 self._send_json(401, {"error": "无效或已禁用的节点 Token"})
@@ -1033,7 +1094,7 @@ def make_handler(runtime: HubRuntime):
                 return
 
             os_info = str(body.get("os_info") or "")
-            metrics = body.get("metrics", {})
+            metrics = redact_fields(body.get("metrics", {}), node_secret)
             collectors = body.get("collectors") if isinstance(body.get("collectors"), list) else []
             listening_ports = body.get("listening_ports", [])
             service_clients = body.get("service_clients", [])
@@ -1066,11 +1127,27 @@ def make_handler(runtime: HubRuntime):
             if retry_after:
                 self._send_json(429, {"error": "节点事件上报频率超限"}, {"Retry-After": str(retry_after)})
                 return
-            events = [normalize_event(item) for item in raw_events]
+            strict_ack = urllib.parse.urlsplit(self.path).path == "/api/v2/ingest"
+            batch_id = body.get("batch_id")
+            def valid_id(value):
+                return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", value)
+            if (strict_ack or "batch_id" in body) and not valid_id(batch_id):
+                self._send_json(400, {"error": "无效 batch_id"})
+                return
+            events = []
+            for item in raw_events:
+                event = normalize_event(redact_fields(item, node_secret))
+                if strict_ack or "event_uid" in item:
+                    if not valid_id(item.get("event_uid")):
+                        self._send_json(400, {"error": "无效 event_uid"})
+                        return
+                    event["event_uid"] = item["event_uid"]
+                events.append(event)
             if any(event["rule_id"].upper() in HUB_ONLY_RULES for event in events):
                 self._send_json(400, {"error": "上报包含 Hub 专属规则"})
                 return
-            client_ip = str(body.get("host_ip") or self._client_ip())
+            observed_ip = self._client_ip()
+            client_ip = observed_ip or str(body.get("host_ip") or "")
             agent_version = str(body.get("agent_version") or "").strip()[:32]
 
             raw_findings = body.get("active_findings")
@@ -1079,13 +1156,20 @@ def make_handler(runtime: HubRuntime):
                 for rule_id in runtime.db.STATEFUL_RULES:
                     targets = raw_findings.get(rule_id)
                     if isinstance(targets, list) and all(isinstance(t, str) and t.strip() for t in targets):
-                        active_findings[rule_id] = {t.strip()[:300] for t in targets}
+                        active_findings[rule_id] = {redact_node_secret(t, node_secret).strip()[:300] for t in targets}
 
             node_id = node["id"]
-            published = self._store_ingest(
-                node_id, token_hash, os_info, client_ip, metrics, collectors, listening_ports,
-                service_clients, agent_version, events, active_findings,
-            )
+            try:
+                published = self._store_ingest(
+                    node_id, token_hash, redact_node_secret(os_info, node_secret), redact_node_secret(client_ip, node_secret),
+                    metrics, redact_fields(collectors, node_secret), redact_fields(listening_ports, node_secret),
+                    redact_fields(service_clients, node_secret), redact_node_secret(agent_version, node_secret),
+                    events, active_findings, body.get("collector_health"), body.get("active_finding_keys"),
+                )
+            except sqlite3.Error as exc:
+                LOG.error("Ingest transaction failed (%s)", type(exc).__name__)
+                self._send_json(503, {"error": "上报暂时无法持久化，请稍后重试"})
+                return
             if published is None:
                 self._send_json(401, {"error": "无效或已禁用的节点 Token"})
                 return
@@ -1094,17 +1178,21 @@ def make_handler(runtime: HubRuntime):
             for event, should_notify in published:
                 if event.get("src_ip"):
                     runtime.geoip.enqueue(event["src_ip"], node_id=node_id)
-                runtime.sse.publish("event", event)
+                runtime.publish_event(event, should_notify)
                 if should_notify:
                     runtime.notifier.notify_event_async(event)
             runtime.sse.publish("heartbeat", {"node_id": node_id, "ingested": len(events)})
-            self._send_json(200, {"ok": True, "ingested": len(events)})
+            # ingested counts acknowledged items, including durable duplicates.
+            ack = {"ok": True, "ingested": len(events)}
+            if batch_id is not None:
+                ack["batch_id"] = batch_id
+            self._send_json(200, ack)
 
         def _store_ingest(
             self, node_id: str, token_hash: str, os_info: str, client_ip: str,
             metrics: Dict[str, Any], collectors: List[Any], listening_ports: List[Dict[str, Any]],
             service_clients: List[Dict[str, Any]], agent_version: str, events: List[Dict[str, Any]],
-            active_findings: Dict[str, set[str]],
+            active_findings: Dict[str, set[str]], reports=None, key_lists=None,
         ) -> Optional[List[Tuple[Dict[str, Any], bool]]]:
             # The heartbeat rechecks the token inside the transaction that writes the entire batch.
             published = []
@@ -1125,6 +1213,17 @@ def make_handler(runtime: HubRuntime):
                 if heartbeat is None:
                     return None
                 was_offline, node_name, traffic_alert = heartbeat
+                health = runtime.db.record_health(node_id, reports)
+                active_findings = {rule:targets for rule, targets in active_findings.items()
+                                   if health.get(COLLECTOR_RULES[rule], {}).get("status") == "ok"
+                                   and not health[COLLECTOR_RULES[rule]]["stale"]}
+                keys = {}
+                if isinstance(key_lists, dict) and "PROC-302" in key_lists and "PROC-302" in active_findings:
+                    values = key_lists["PROC-302"]
+                    if isinstance(values, list) and all(isinstance(k, str) and 0 < len(k) <= 300 for k in values):
+                        keys["PROC-302"] = set(values)
+                    else:
+                        active_findings.pop("PROC-302")
 
                 if traffic_alert:
                     mode_labels = {"both": "双向合计", "out": "仅出站", "in": "仅入站", "max": "出入站取大值"}
@@ -1174,10 +1273,15 @@ def make_handler(runtime: HubRuntime):
                     whitelist_rules = runtime.db.list_whitelist()
                     now = int(time.time())
                     for norm in events:
+                        uid = norm.get("event_uid")
+                        if uid and not runtime.db.accept_event_once(node_id, uid, now):
+                            continue
                         ev_ts = min(norm["ts"], now + 300) if norm["ts"] is not None else now
                         sev, status, wl_flag = apply_whitelist(norm, node_id, whitelist_rules)
                         active_targets = active_findings.get(norm["rule_id"])
                         recovered = active_targets is not None and norm["target"] not in active_targets
+                        if norm["rule_id"] in keys:
+                            recovered = finding_key(norm["rule_id"], norm["target"], norm["raw"]) not in keys[norm["rule_id"]]
                         rule_id = norm["rule_id"]
                         raw = dict(norm["raw"])
                         raw.pop("target_gone_at_ingest", None)
@@ -1187,7 +1291,7 @@ def make_handler(runtime: HubRuntime):
                         should_archive = sev == "info" or (recovered and not target_gone) or perimeter_noise
                         if status == "open" and should_archive and not web_success:
                             status = "resolved"
-                        if norm["rule_id"] in runtime.db.STATEFUL_RULES and status == "open":
+                        if norm["rule_id"] in runtime.db.STATEFUL_RULES:
                             stored, should_notify = runtime.db.upsert_stateful_event(
                                 node_id=node_id,
                                 node_name=node_name,
@@ -1225,9 +1329,12 @@ def make_handler(runtime: HubRuntime):
                             should_notify = not recovered
                         published.append((stored, should_notify))
 
-                auto_resolved = runtime.db.reconcile_stateful_events(node_id, active_findings)
+                auto_resolved = runtime.db.reconcile_stateful_events(node_id, active_findings, finding_keys=keys)
                 if auto_resolved:
                     published.append(({"reconciled": auto_resolved, "node_id": node_id}, False))
+                for event, should_notify in published:
+                    if should_notify:
+                        runtime.notifier.stage(event)
             return published
 
         def _handle_list_events(self, qs: Dict[str, List[str]]) -> None:
@@ -1275,6 +1382,7 @@ def make_handler(runtime: HubRuntime):
             if not self._admin_write(runtime.db.update_event_status, event_id, status):
                 self._send_json(404, {"error": "事件不存在"})
                 return
+            runtime.sse.publish("event_update", {"id": event_id, "status": status, "notify": False})
             self._send_json(200, {"ok": True, "status": status})
 
         def _handle_batch_status(self) -> None:
@@ -1296,6 +1404,7 @@ def make_handler(runtime: HubRuntime):
                 if 1 <= event_id <= MAX_SQLITE_ID:
                     ids.append(event_id)
             updated = self._admin_write(runtime.db.batch_update_event_status, ids, status)
+            runtime.sse.publish("event_update", {"updated": updated, "notify": False})
             self._send_json(200, {"ok": True, "updated": updated})
 
         def _handle_create_node(self) -> None:
@@ -1310,6 +1419,7 @@ def make_handler(runtime: HubRuntime):
             node_id = f"node-{secrets.token_hex(4)}"
             plain_token, token_hash = generate_agent_token()
             node = self._admin_write(runtime.db.create_node, node_id, name, token_hash)
+            LOG.info("Admin action=create_node target=%s", node_id)
             self._send_json(201, {"node": node, "token": plain_token})
 
         def _handle_patch_node(self, node_id: str) -> None:
@@ -1322,6 +1432,7 @@ def make_handler(runtime: HubRuntime):
             if not self._admin_write(runtime.db.update_node_meta, node_id, name=name, enabled=enabled):
                 self._send_json(404, {"error": "节点不存在或无更新项"})
                 return
+            LOG.info("Admin action=patch_node target=%s enabled=%s", node_id, enabled)
             self._send_json(200, {"ok": True})
 
         def _handle_reorder_nodes(self) -> None:
@@ -1392,7 +1503,25 @@ def make_handler(runtime: HubRuntime):
             if rotation is None:
                 self._send_json(404, {"error": "节点不存在"})
                 return
+            LOG.info("Admin action=rotate_token target=%s", node_id)
             self._send_json(200, {"ok": True, "node_id": node_id, "token": plain_token, **rotation})
+
+        def _handle_event_whitelist(self, event_id: int) -> None:
+            outcome, ev, rule = self._admin_write(
+                runtime.db.whitelist_event_source, event_id, note=f"从事件 #{event_id} 一键加白",
+            )
+            if outcome == "not_found":
+                self._send_json(404, {"error": "事件不存在"})
+                return
+            if outcome == "already_handled":
+                self._send_json(409, {"error": "此事件已处理"})
+                return
+            if outcome != "ok":
+                self._send_json(400, {"error": "此事件不支持来源 IP 加白"})
+                return
+            LOG.info("Admin action=event_whitelist target=%s rule_id=%s", event_id, rule["rule_id"])
+            runtime.sse.publish("event_update", {"id": event_id, "status": "ignored", "notify": False})
+            self._send_json(200, {"ok": True, "event": ev, "rule": rule})
 
         def _handle_create_whitelist(self) -> None:
             body, code = self._read_json_body()
@@ -1416,6 +1545,7 @@ def make_handler(runtime: HubRuntime):
                 action=str(body.get("action") or "ignore"),
                 note=str(body.get("note") or ""),
             )
+            LOG.info("Admin action=create_whitelist target=%s", created["id"])
             self._send_json(201, {"rule": created})
 
         def _handle_put_notifications(self) -> None:
@@ -1462,6 +1592,7 @@ def make_handler(runtime: HubRuntime):
                 except (TypeError, ValueError):
                     pass
             self._admin_write(runtime.db.set_settings, updates)
+            LOG.info("Admin action=put_notifications keys=%s", ",".join(sorted(updates)))
             runtime.telegram_bot.wake()
             self._send_json(200, {"ok": True})
 
@@ -1654,12 +1785,9 @@ def main() -> None:
     signal.signal(signal.SIGINT, request_shutdown)
     runtime.start_background()
     print(f"[SecWatch Hub] Listening on http://{runtime.config.host}:{runtime.config.port}", flush=True)
-    if runtime.generated_password:
-        print(
-            f"[SecWatch Hub] Initial admin user: {runtime.config.admin_user} | "
-            f"Generated password (shown once): {runtime.generated_password}",
-            flush=True,
-        )
+    if runtime.initial_password_path:
+        print(f"[SecWatch Hub] Retrieve initial password from {runtime.initial_password_path} "
+              "and remove that file after changing the password.", flush=True)
     try:
         server.serve_forever()
     finally:

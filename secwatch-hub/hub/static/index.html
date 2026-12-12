@@ -525,25 +525,26 @@
 
   <main class="container">
     <!-- KPI Row -->
+    <div id="coverage-banner" role="status" style="margin-bottom:10px;color:var(--high)">正在读取监控状态…</div>
     <section class="kpi-grid">
       <div class="kpi-card">
         <div class="kpi-label">受控服务器</div>
-        <div id="kpi-nodes" class="kpi-val">0 / 0</div>
+        <div id="kpi-nodes" class="kpi-val">—</div>
         <div id="kpi-nodes-sub" class="kpi-sub">在线 / 总计</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">待审核高危告警</div>
-        <div id="kpi-high" class="kpi-val" style="color:var(--high)">0</div>
+        <div id="kpi-high" class="kpi-val" style="color:var(--high)">—</div>
         <div class="kpi-sub">Critical + High 未处理</div>
       </div>
       <div class="kpi-card">
-        <div class="kpi-label">24h 疑似攻击次数</div>
-        <div id="kpi-attacks" class="kpi-val">0</div>
-        <div class="kpi-sub">已聚合爆破 / 扫描 / 入侵信号</div>
+        <div class="kpi-label">近 24 小时更新的安全事件</div>
+        <div id="kpi-attacks" class="kpi-val">—</div>
+        <div class="kpi-sub">去重后近 24 小时活跃事件数</div>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">24h 活跃攻击源 IP</div>
-        <div id="kpi-ips" class="kpi-val">0</div>
+        <div id="kpi-ips" class="kpi-val">—</div>
         <div class="kpi-sub">去重公网 / 异常源地址</div>
       </div>
     </section>
@@ -564,7 +565,7 @@
         <div class="panel-head">
           <div style="font-weight:600">实时风险与行为事件流</div>
           <div style="display:flex;gap:8px;align-items:center">
-            <span id="ev-total-badge" class="muted">共 0 条</span>
+            <span id="ev-total-badge" class="muted">读取中…</span>
             <button id="btn-clear-selection" class="btn btn-sm hidden" type="button">清除选择</button>
             <button id="btn-batch-resolve" class="btn btn-sm" type="button">批量标记已处理</button>
             <button id="btn-refresh" class="btn btn-sm" type="button">刷新</button>
@@ -964,12 +965,22 @@
       }
     }
     const sessionVersion = state.sessionVersion;
-    const resp = await fetch(url, Object.assign({}, opts, { headers, credentials: "same-origin" }));
-    if (resp.status === 401 && url !== "/api/auth/login" && sessionVersion === state.sessionVersion) {
-      showLogin();
-      throw new Error("未登录");
+    const controller = method === "GET" && typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller && setTimeout(() => controller.abort(), 10000);
+    let resp, data;
+    try {
+      const init = Object.assign({}, opts, { headers, credentials: "same-origin", cache: "no-store" });
+      if (controller) init.signal = controller.signal;
+      resp = await fetch(url, init);
+      if (resp.status === 401 && url !== "/api/auth/login" && sessionVersion === state.sessionVersion) {
+        showLogin();
+        throw new Error("未登录");
+      }
+      data = await resp.json();
+      if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("数据格式异常");
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    const data = await resp.json().catch(() => ({}));
     if (sessionVersion !== state.sessionVersion) throw new Error("会话已变更");
     if (!resp.ok) {
       const error = new Error(data.error || `请求失败 (${resp.status})`);
@@ -1004,12 +1015,15 @@
 
   async function showApp() {
     state.appActive = true;
-    const sessionVersion = ++state.sessionVersion;
+    state.sessionVersion++;
     $("login-screen").classList.add("hidden");
     $("app-screen").classList.remove("hidden");
-    await loadRules();
-    await refreshAll();
-    if (sessionVersion === state.sessionVersion) connectSSE();
+    state.feeds = {};
+    state.kpi = null;
+    updateFeed("summary", "loading");
+    updateFeed("events", "loading");
+    connectSSE();
+    await Promise.allSettled([loadRules().catch(() => showToast("规则列表读取失败")), refreshAll()]);
   }
 
   async function loadRules() {
@@ -1037,7 +1051,36 @@
     }, 250);
   }
 
-  function createRefresher(getUrl, render, getVersion = () => 0) {
+  function updateFeed(name, status) {
+    const feeds = state.feeds ||= {};
+    feeds[name] = status;
+    const k = state.kpi;
+    const nodes = (state.nodes || []).filter(n => n.enabled);
+    const messages = [];
+    if (feeds.summary === "error" || feeds.events === "error") messages.push("读取失败，已有数据可能过期");
+    else if (feeds.summary === "stale" || feeds.events === "stale") messages.push("监控数据已过期");
+    else if (!k || feeds.summary !== "ok" || feeds.events !== "ok") messages.push("正在读取监控状态…");
+    if (k && !nodes.length) messages.push("暂无启用的节点");
+    if (k && k.offline_nodes) messages.push(k.offline_nodes + " 台失联");
+    if (nodes.some(n => n.coverage_state === "stale")) messages.push("采集数据已过期");
+    if (nodes.some(n => n.coverage_state === "degraded")) messages.push("监控覆盖降级");
+    if (nodes.some(n => n.status !== "online" || !["ok","stale","degraded"].includes(n.coverage_state)))
+      messages.push("部分节点状态待确认");
+    if (nodes.some(n => n.last_issue_at && Date.now()/1000 - n.last_issue_at < 86400))
+      messages.push("近一天存在监控缺口，请查看节点记录");
+    const warning = messages.join(" · ");
+    $("coverage-banner").textContent = warning;
+    $("coverage-banner").classList.toggle("hidden", !warning);
+    $("kpi-nodes-sub").textContent = warning || "全部受控主机正常";
+    const available = k && feeds.summary === "ok";
+    $("kpi-nodes").textContent = available ? k.online_nodes + " / " + k.total_nodes : "—";
+    for (const [id, key] of [["high","open_high_alerts"],["attacks","attacks_24h"],["ips","unique_attack_ips_24h"]]) {
+      $("kpi-" + id).textContent = available && (k[key] || !warning) ? String(k[key]) : "—";
+    }
+    if (feeds.events !== "ok") $("ev-total-badge").textContent = "事件数据待确认";
+  }
+
+  function createRefresher(getUrl, render, getVersion = () => 0, feed = "") {
     let inflight = null;
     let pending = false;
     let targetUrl;
@@ -1057,10 +1100,18 @@
             if (session === state.sessionVersion && version === getVersion() &&
                 query === queryVersion && url === getUrl()) {
               render(data);
+              if (feed) {
+                state[feed + "At"] = Date.now();
+                updateFeed(feed, "ok");
+              }
             }
             error = null;
           } catch (err) {
-            error = err;
+            if (session === state.sessionVersion && version === getVersion() &&
+                query === queryVersion && url === getUrl()) {
+              if (feed) updateFeed(feed, "error");
+              error = err;
+            }
           }
         }
         if (error) throw error;
@@ -1087,22 +1138,24 @@
     return `/api/dashboard/summary${qs}`;
   }
 
-  const loadSummary = createRefresher(summaryUrl, renderSummary, () => state.nodeOrderVersion);
+  const loadSummary = createRefresher(summaryUrl, renderSummary, () => state.nodeOrderVersion, "summary");
 
   function renderSummary(data) {
     if (data.hub_version) {
       $("hub-ver-tag").textContent = `Hub v${data.hub_version}`;
       $("hub-ver-tag").classList.remove("hidden");
     }
-    const k = data.kpi || {};
-    $("kpi-nodes").textContent = `${k.online_nodes || 0} / ${k.total_nodes || 0}`;
-    $("kpi-nodes-sub").textContent = k.offline_nodes > 0 ? `${k.offline_nodes} 台失联` : "全部受控主机正常";
-    $("kpi-high").textContent = String(k.open_high_alerts || 0);
-    $("kpi-attacks").textContent = String(k.attacks_24h || 0);
-    $("kpi-ips").textContent = String(k.unique_attack_ips_24h || 0);
-
+    const k = data.kpi;
+    const fields = ["online_nodes","offline_nodes","total_nodes","open_high_alerts","attacks_24h","unique_attack_ips_24h"];
+    if (!k || fields.some(key => !Number.isSafeInteger(k[key]) || k[key] < 0) ||
+        ![data.nodes,data.trend_24h,data.top_ips,data.active_service_visitors].every(Array.isArray) ||
+        k.total_nodes !== data.nodes.length || k.online_nodes + k.offline_nodes > k.total_nodes ||
+        data.nodes.some(n => !n || !n.id || typeof n.enabled !== "boolean") ||
+        !Number.isFinite(data.generated_at) || Math.abs(Date.now()/1000 - data.generated_at) > 60)
+      throw new Error("监控摘要无效或已过期");
+    state.kpi = k;
     if (state.savingNodeOrder) return;
-    state.nodes = data.nodes || [];
+    state.nodes = data.nodes;
     if (state.pendingToken) {
       const { nodeId, lastSeenAt } = state.pendingToken;
       const pendingNode = state.nodes.find((n) => n.id === nodeId);
@@ -1234,13 +1287,19 @@
       const cpu = Math.min(100, Math.round(m.cpu_pct || 0));
       const mem = Math.min(100, Math.round(m.mem_pct || 0));
       const disk = Math.min(100, Math.round(m.disk_pct || 0));
-      const dotCls = !n.enabled ? "dot-warn" : (n.status === "online" ? "dot-ok" : "dot-bad");
+      const dotCls = !n.enabled || (n.status === "online" && n.coverage_state !== "ok") ? "dot-warn" : (n.status === "online" ? "dot-ok" : "dot-bad");
       const visitors = (n.service_clients || []).length;
       const activeCls = state.selectedNodeId === n.id ? "active" : "";
       const sortCls = state.sortMode ? "sort-mode" : "";
       const highBadge = n.open_high_count > 0
         ? `<span class="badge sev-high node-status">${n.open_high_count} 高危</span>`
         : `<span class="muted node-status">${n.status === "online" ? "在线" : "失联"}</span>`;
+      const coverage = { ok:"覆盖正常", degraded:"监控覆盖降级", stale:"数据过期", unknown:"覆盖未知" };
+      const details = Object.entries(n.collector_health || {}).filter(([,v]) => v.degraded || v.last_issue_at)
+        .map(([name,v]) => name + " · " + (v.stale ? "过期" : v.status) +
+          (v.last_issue_reason ? " · " + v.last_issue_reason : "") +
+          (v.last_issue_at ? " · 最近异常 " + fmtTime(v.last_issue_at) : "") +
+          (v.recovered_at ? " · 恢复 " + fmtTime(v.recovered_at) : ""));
       const tags = (n.collectors || []).map((c) => `<span class="tag">${esc(c)}</span>`).join("");
       const tr = n.traffic || {};
       let trafficHtml = "";
@@ -1273,6 +1332,10 @@
             ${highBadge}
           </div>
           <div class="node-meta">${esc(n.os_info || "等待首次心跳")}${n.ip ? ` · ${esc(n.ip)}` : ""}</div>
+          <div class="node-meta" style="color: ${n.coverage_state === "ok" ? "var(--text-muted)" : "var(--high)"}">
+            ${esc(coverage[n.coverage_state] || "覆盖未知")}
+            ${details.map(text => "<div>" + esc(text) + "</div>").join("")}
+          </div>
           <div class="bars">
             <div class="bar-item">CPU ${cpu}%<div class="bar-track"><div class="bar-fill" style="width:${cpu}%"></div></div></div>
             <div class="bar-item">内存 ${mem}%<div class="bar-track"><div class="bar-fill" style="width:${mem}%"></div></div></div>
@@ -1432,17 +1495,24 @@
     return `/api/events?${params.toString()}`;
   }
 
-  const loadEvents = createRefresher(eventsUrl, renderEventPage);
+  const loadEvents = createRefresher(eventsUrl, renderEventPage, undefined, "events");
 
   function renderEventPage(data) {
-    state.total = data.total || 0;
+    if (!Array.isArray(data.events) || !Number.isSafeInteger(data.total) ||
+        data.total < data.events.length || data.events.some(e => !e || !Number.isSafeInteger(e.id)))
+      throw new Error("事件数据无效");
+    state.total = data.total;
     $("ev-total-badge").textContent = `共 ${state.total} 条`;
     const curPage = Math.floor(state.offset / state.limit) + 1;
     const totalPages = Math.max(1, Math.ceil(state.total / state.limit));
     $("page-info").textContent = `第 ${curPage} / ${totalPages} 页`;
     $("btn-prev").disabled = state.offset <= 0;
     $("btn-next").disabled = state.offset + state.limit >= state.total;
-    renderEventsTable(data.events || []);
+    renderEventsTable(data.events);
+  }
+
+  function presenceLabel(ev) {
+    return ({active:"风险仍在", gone:"已消失", unknown:"存在状态未知"})[ev.presence_state] || "";
   }
 
   function renderEventsTable(events) {
@@ -1471,7 +1541,7 @@
             ${geoTxt ? `<div class="muted">${esc(geoTxt)}</div>` : ""}
           </td>
           <td class="mono">${ev.count > 1 ? `×${ev.count}` : "1"}</td>
-          <td><span class="badge st-${esc(ev.status)}">${stLabel}</span></td>
+          <td><span class="badge st-${esc(ev.status)}">${stLabel}</span><div class="muted">${esc(presenceLabel(ev))}</div></td>
           <td>
             <button class="btn btn-sm" type="button" title="查看取证详情">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
@@ -1501,7 +1571,13 @@
     $("d-geo").textContent = fmtGeo(ev.geo) || "-";
     $("d-target").textContent = ev.target || "-";
     $("d-summary").textContent = ev.summary || "-";
-    $("d-raw").textContent = JSON.stringify(ev.raw || {}, null, 2);
+    if (presenceLabel(ev)) $("d-status").textContent += " · " + presenceLabel(ev);
+    $("d-raw").textContent = JSON.stringify({
+      首次观测: fmtTime(ev.first_seen_at), 首次证据: ev.first_raw, 最近证据: ev.raw,
+      审核时间: fmtTime(ev.reviewed_at),
+      ...(ev.instance_count ? {独立实例数: ev.instance_count, 样本已截断: ev.instances_truncated,
+        最近实例: ev.instance_samples} : {})
+    }, null, 2);
 
     const cmdsBox = $("d-cmds");
     const cmds = ev.remediation_commands || [];
@@ -1567,7 +1643,7 @@
     es.addEventListener("event", (e) => {
       try {
         const ev = JSON.parse(e.data);
-        if ((ev.severity === "critical" || ev.severity === "high") && ev.status === "open") {
+        if (ev.notify === true && (ev.severity === "critical" || ev.severity === "high") && ev.status === "open") {
           if (state.sound) beepAlert();
           if (state.notifyPerm && "Notification" in window && Notification.permission === "granted") {
             new Notification(`[SecWatch ${ev.severity.toUpperCase()}] ${ev.title}`, {
@@ -1582,7 +1658,12 @@
     es.addEventListener("node_update", scheduleRefresh);
     es.addEventListener("event_update", scheduleRefresh);
     if (!state.pollTimer) {
-      state.pollTimer = setInterval(scheduleRefresh, 20000);
+      state.pollTimer = setInterval(() => {
+        for (const feed of ["summary", "events"]) {
+          if (Date.now() - state[feed + "At"] > 45000) updateFeed(feed, "stale");
+        }
+        scheduleRefresh();
+      }, 20000);
     }
   }
 
@@ -1665,8 +1746,8 @@
           <button class="btn btn-sm" data-m-move="${esc(n.id)}" data-delta="1" type="button" ${idx === list.length - 1 ? "disabled" : ""} title="下移">↓</button>
           <button class="btn btn-sm" data-traffic-node="${esc(n.id)}" type="button">流量</button>
           <button class="btn btn-sm" data-rotate="${esc(n.id)}" data-name="${esc(n.name)}" type="button">轮换Token</button>
-          <button class="btn btn-sm" data-toggle="${esc(n.id)}" data-en="${n.enabled ? "0" : "1"}" type="button">${n.enabled ? "禁用" : "启用"}</button>
-          <button class="btn btn-sm btn-danger" data-del-node="${esc(n.id)}" type="button">删除</button>
+          <button class="btn btn-sm" data-toggle="${esc(n.id)}" data-en="${n.enabled ? "0" : "1"}" data-name="${esc(n.name)}" type="button">${n.enabled ? "禁用" : "启用"}</button>
+          <button class="btn btn-sm btn-danger" data-del-node="${esc(n.id)}" data-name="${esc(n.name)}" type="button">删除</button>
         </div>
       </div>
     `).join("");
@@ -1707,15 +1788,21 @@
     box.querySelectorAll("[data-rotate]").forEach((b) => {
       b.addEventListener("click", async () => {
         const nid = b.getAttribute("data-rotate");
+        const name = b.getAttribute("data-name") || nid;
+        if (!window.confirm(`确认轮换节点「${name}」的密钥？旧密钥将立即失效，需在目标服务器更新配置。`)) return;
         const res = await api(`/api/nodes/${nid}/rotate-token`, { method: "POST" });
-        showInstallCmd(nid, b.getAttribute("data-name"), res.token, res.last_seen_at);
+        showInstallCmd(nid, name, res.token, res.last_seen_at);
       });
     });
     box.querySelectorAll("[data-toggle]").forEach((b) => {
       b.addEventListener("click", async () => {
-        await api(`/api/nodes/${b.getAttribute("data-toggle")}`, {
+        const nid = b.getAttribute("data-toggle");
+        const name = b.getAttribute("data-name") || nid;
+        const nextEnabled = b.getAttribute("data-en") === "1";
+        if (!window.confirm(`确认${nextEnabled ? "启用" : "禁用"}节点「${name}」？`)) return;
+        await api(`/api/nodes/${nid}`, {
           method: "PATCH",
-          body: JSON.stringify({ enabled: b.getAttribute("data-en") === "1" }),
+          body: JSON.stringify({ enabled: nextEnabled }),
         });
         await loadNodesManage();
         await loadSummary();
@@ -1723,7 +1810,10 @@
     });
     box.querySelectorAll("[data-del-node]").forEach((b) => {
       b.addEventListener("click", async () => {
-        await api(`/api/nodes/${b.getAttribute("data-del-node")}`, { method: "DELETE" });
+        const nid = b.getAttribute("data-del-node");
+        const name = b.getAttribute("data-name") || nid;
+        if (!window.confirm(`确认删除节点「${name}」？删除后节点配置不可恢复。`)) return;
+        await api(`/api/nodes/${nid}`, { method: "DELETE" });
         await loadNodesManage();
         await loadSummary();
       });
@@ -1906,11 +1996,17 @@
     renderNodes(state.nodes);
   });
 
+  function clearEventSelection() {
+    state.selectedEventIds.clear();
+    syncEventSelection();
+  }
+
   $("btn-clear-node").addEventListener("click", () => {
     state.selectedNodeId = "";
     $("f-node").value = "";
     $("btn-clear-node").classList.add("hidden");
     state.offset = 0;
+    clearEventSelection();
     refreshAll();
   });
 
@@ -1933,6 +2029,7 @@
         $("f-status").value = "";
       }
       state.offset = 0;
+      clearEventSelection();
       loadEvents();
     });
   });
@@ -1943,6 +2040,7 @@
         state.selectedNodeId = $("f-node").value;
         $("btn-clear-node").classList.toggle("hidden", !state.selectedNodeId);
         state.offset = 0;
+        clearEventSelection();
         refreshAll();
         return;
       }
@@ -1952,6 +2050,7 @@
         });
       }
       state.offset = 0;
+      clearEventSelection();
       loadEvents();
     });
   });
@@ -1960,6 +2059,7 @@
   $("f-q").addEventListener("input", () => {
     syncTopIpActive();
     state.offset = 0;
+    clearEventSelection();
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => loadEvents(), 250);
   });
@@ -2035,17 +2135,24 @@
   $("d-btn-ignore").addEventListener("click", () => setCurrentEventStatus("ignored"));
   $("d-btn-reopen").addEventListener("click", () => setCurrentEventStatus("open"));
   $("d-btn-whitelist").addEventListener("click", async () => {
-    if (!state.currentEvent || !state.currentEvent.src_ip) return;
-    await api("/api/whitelist", {
-      method: "POST",
-      body: JSON.stringify({
-        src_ip_or_cidr: state.currentEvent.src_ip,
-        action: "ignore",
-        note: `从事件 #${state.currentEvent.id} 一键加白`,
-      }),
-    });
-    await setCurrentEventStatus("ignored");
-    showToast(`已将 ${state.currentEvent.src_ip} 加入白名单`);
+    const ev = state.currentEvent;
+    if (!ev || !ev.src_ip) return;
+    const scopeName = ev.node_name || ev.node_id || "当前节点";
+    if (!window.confirm(`确认仅在节点「${scopeName}」的规则 ${ev.rule_id} 下加白 IP ${ev.src_ip}，并忽略此事件？`)) return;
+    const btn = $("d-btn-whitelist");
+    btn.disabled = true;
+    try {
+      await api(`/api/events/${ev.id}/whitelist`, { method: "POST" });
+      if (state.currentEvent && state.currentEvent.id === ev.id) {
+        $("drawer-backdrop").classList.add("hidden");
+      }
+      showToast(`已为 ${scopeName} (${ev.rule_id}) 加白 ${ev.src_ip}`);
+      await refreshAll();
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      btn.disabled = false;
+    }
   });
 
   $("btn-manage").addEventListener("click", openManageModal);

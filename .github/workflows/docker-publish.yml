@@ -9,6 +9,7 @@ on:
     paths:
       - "secwatch-hub/**"
       - "secwatch-agent/**"
+      - "tests/**"
       - ".github/workflows/docker-publish.yml"
   workflow_dispatch:
     inputs:
@@ -26,7 +27,19 @@ concurrency:
   queue: max
 
 jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run release gate tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B -m unittest discover -s tests -p 'test_*.py' -v
+
   build-and-push:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository

@@ -2,6 +2,8 @@
 
 from collections import OrderedDict
 from email.utils import parsedate_to_datetime
+import hashlib
+import logging
 import ipaddress
 import json
 import math
@@ -15,9 +17,12 @@ import urllib.parse
 import urllib.request
 
 from hub.config import HubConfig
-from hub.db import Database
+from hub.db import Database, OUTBOX_MAX_AGE
+from hub.redaction import redact_fields
 from hub.rules import HUB_ONLY_RULES, parse_ip
 
+LOG = logging.getLogger(__name__)
+RETRY_DELAYS = (10, 60, 300, 1800, 7200, 21600)
 NOTIFICATION_QUEUE_SIZE = 128
 NOTIFICATION_WORKERS = 2
 NOTIFICATIONS_PER_NODE_PER_MINUTE = 12
@@ -54,6 +59,7 @@ def build_event_inline_keyboard(event: dict) -> dict | None:
 
 
 def format_event_text(event: dict) -> str:
+    event = redact_fields(event)
     sev = str(event.get("severity") or "").upper()
     node = event.get("node_name") or event.get("node_id") or "-"
     rule_id = event.get("rule_id") or "-"
@@ -126,7 +132,7 @@ def default_http_post(url: str, payload: Dict[str, Any], timeout: float = 5.0) -
 
 
 class Notifier:
-    """Dispatch high-severity alerts through a bounded queue and fixed worker pool."""
+    """Persist alert deliveries per recipient. One dispatcher owns each channel."""
 
     def __init__(
         self,
@@ -141,12 +147,16 @@ class Notifier:
         self._lock = threading.Lock()
         self._last_sent: OrderedDict[tuple, float] = OrderedDict()
         self._pending: set[tuple] = set()
+        # Legacy direct should_notify(enqueue=True) callers only. Hub events use stage().
         self._q = queue.Queue(NOTIFICATION_QUEUE_SIZE)
         self._telegram_lock = threading.Lock()
         self._chat_next: OrderedDict[str, float] = OrderedDict()
         self._last_delivery: Dict[str, Any] = {}
+        self._last_event_id = None
         self._workers: list[threading.Thread] = []
         self._stop = stop_event or threading.Event()
+        self._wake = {channel: threading.Event() for channel in ("telegram", "webhook")}
+        self._dispatchers: list[threading.Thread] = []
         self._minute = -1
         self._node_usage: Dict[str, int] = {}
         self._send_minute = -1
@@ -189,6 +199,23 @@ class Notifier:
         with self._lock:
             return dict(self._last_delivery)
 
+    @staticmethod
+    def cooldown_key(event: dict) -> tuple:
+        node_id = str(event.get("node_id") or "")
+        rule_id = str(event.get("rule_id") or "")
+        raw = event.get("raw")
+        if not isinstance(raw, dict):
+            raw = {}
+        if rule_id == "TRAF-701":
+            key = (node_id, rule_id, str(raw.get("period_key") or ""), str(raw.get("threshold") or ""))
+        elif event.get("reappeared"):
+            key = (node_id, rule_id, event["id"])
+        elif rule_id in {"PROC-301", "PROC-302", "FIM-201", "DOCK-501"} or raw.get("target_gone_at_ingest") is True:
+            key = (node_id, rule_id, str(event.get("src_ip") or ""), str(event.get("finding_key") or event.get("target") or ""))
+        else:
+            key = (node_id, rule_id, str(event.get("src_ip") or ""))
+        return key
+
     def should_notify(self, event: Dict[str, Any], *, enqueue: bool = False) -> bool:
         if event.get("status") in ("ignored", "resolved") or self._stop.is_set():
             return False
@@ -206,17 +233,7 @@ class Notifier:
 
         cooldown = int(cfg["notify_cooldown_seconds"])
         node_id = str(event.get("node_id") or "")
-        rule_id = str(event.get("rule_id") or "")
-        raw = event.get("raw")
-        if not isinstance(raw, dict):
-            raw = {}
-        if rule_id == "TRAF-701":
-            key = (node_id, rule_id, str(raw.get("period_key") or ""), str(raw.get("threshold") or ""))
-        elif raw.get("target_gone_at_ingest") is True:
-            key = (node_id, rule_id, str(event.get("src_ip") or ""), str(event.get("target") or ""))
-        else:
-            key = (node_id, rule_id, str(event.get("src_ip") or ""))
-        key = (cfg["version"], *key)
+        key = (cfg["version"], *self.cooldown_key(event))
         with self._lock:
             if self._stop.is_set():
                 return False
@@ -247,8 +264,93 @@ class Notifier:
                         self._workers.append(worker)
         return True
 
+    @staticmethod
+    def _destination(cfg: dict, channel: str) -> str:
+        # Bind to the effective recipient, not unrelated changes to the other channel.
+        parts = ([cfg["telegram_bot_token"], cfg["telegram_chat_id"]] if channel == "telegram"
+                 else [cfg["webhook_url"]])
+        return hashlib.sha256(json.dumps([channel, *parts]).encode()).hexdigest()
+
+    def stage(self, event: dict) -> None:
+        """Enqueue eligible channels inside the transaction that owns the event."""
+        if event.get("status") != "open" or event["severity"] not in ("critical", "high"):
+            return
+        cfg = self.get_effective_settings(include_version=True)
+        for channel, enabled in (("telegram", cfg["telegram_bot_token"] and cfg["telegram_chat_id"]),
+                                 ("webhook", is_http_url(cfg["webhook_url"]))):
+            if enabled:
+                destination = self._destination(cfg, channel)
+                key = hashlib.sha256(json.dumps([destination, self.cooldown_key(event)]).encode()).hexdigest()
+                self.db.enqueue_delivery(redact_fields(event), channel, destination, key, cfg["notify_cooldown_seconds"])
+
+    def start(self) -> None:
+        with self._lock:
+            if self._dispatchers or self._stop.is_set():
+                return
+            for channel in self._wake:
+                worker = threading.Thread(target=self._dispatch, args=(channel,),
+                                          name=f"outbox-{channel}", daemon=True)
+                worker.start()
+                self._dispatchers.append(worker)
+
     def notify_event_async(self, event: Dict[str, Any]) -> None:
-        self.should_notify(event, enqueue=True)
+        # Notification hints may be lost; the committed tasks are authoritative.
+        for wake in self._wake.values():
+            wake.set()
+
+    def _dispatch(self, channel: str) -> None:
+        wake = self._wake[channel]
+        while not self._stop.is_set():
+            wake.clear()
+            try:
+                if self.dispatch_one(channel):
+                    continue
+            except Exception as exc:
+                LOG.error("Outbox %s worker failed (%s)", channel, type(exc).__name__)
+            wake.wait(1.0)
+
+    def dispatch_one(self, channel: str) -> bool:
+        now = int(time.time())
+        with self.db.active(self._stop) as active:
+            if not active:
+                return False
+            task = self.db.claim_delivery(channel, now)
+            if not task:
+                return False
+            cfg = self.get_effective_settings(include_version=True)
+            if task["destination"] != self._destination(cfg, channel):
+                self.db.finish_delivery(task, "cancelled", now, False)
+                LOG.warning("Outbox %s task %d cancelled after settings change", channel, task["id"])
+                return True
+            if now - task["created_at"] >= OUTBOX_MAX_AGE:
+                self.db.finish_delivery(task, "expired", now, False)
+                LOG.error("Outbox %s task %d expired", channel, task["id"])
+                return True
+            event = json.loads(task["payload"])
+            if not self._take_send_slot(channel + ":" + event["node_id"]):
+                self.db.finish_delivery(task, "pending", now + 15, False)
+                return True
+
+        # No database lock or transaction is held during network I/O.
+        cfg["webhook_url" if channel == "telegram" else "telegram_bot_token"] = ""
+        result = self._send_all(event, cfg).get(channel)
+        with self.db.active(self._stop) as active:
+            if not active:
+                return False
+            now = int(time.time())
+            if result == "ok":
+                self.db.finish_delivery(task, "sent", now, True)
+            elif result is None:
+                # Settings changed during dispatch. Re-check this recipient on the next claim.
+                self.db.finish_delivery(task, "pending", now + 1, False)
+            elif task["attempts"] >= len(RETRY_DELAYS):
+                self.db.finish_delivery(task, "failed", now, True)
+                LOG.error("Outbox %s task %d exhausted retries", channel, task["id"])
+            else:
+                delay = RETRY_DELAYS[task["attempts"]]
+                self.db.finish_delivery(task, "pending", now + delay, True)
+                LOG.warning("Outbox %s task %d retry in %ds", channel, task["id"], delay)
+        return True
 
     def _run(self) -> None:
         while not self._stop.is_set():
@@ -260,6 +362,8 @@ class Notifier:
             try:
                 if self._is_current(cfg) and self._take_send_slot(str(event.get("node_id") or "")):
                     results = self._send_all(event, cfg)
+            except Exception as exc:
+                LOG.error("Notification worker failed (%s)", type(exc).__name__)
             finally:
                 with self._lock:
                     self._pending.discard(key)
@@ -288,7 +392,9 @@ class Notifier:
     def stop(self) -> None:
         self._stop.set()
         with self._lock:
-            workers = list(self._workers)
+            workers = self._workers + self._dispatchers
+        for wake in self._wake.values():
+            wake.set()
         for worker in workers:
             worker.join(timeout=0.3)
 
@@ -308,7 +414,8 @@ class Notifier:
             return f"failed: {msg}" if isinstance(msg, str) and re.fullmatch(r"HTTP [1-5][0-9]{2}", msg) else "failed"
         except RateLimited:
             raise
-        except Exception:
+        except Exception as exc:
+            LOG.warning("Notification transport failed (%s)", type(exc).__name__)
             return "failed"
 
     def _send_telegram(self, cfg, url, payload) -> str:
@@ -337,6 +444,7 @@ class Notifier:
 
     def _send_all(self, event: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, str]:
         results: Dict[str, str] = {}
+        event = redact_fields(event)
         text = format_event_text(event)
 
         if cfg["telegram_bot_token"] and cfg["telegram_chat_id"] and self._is_current(cfg):
@@ -366,7 +474,12 @@ class Notifier:
         delivered = {channel: status for channel, status in results.items() if status != "discarded"}
         if delivered:
             with self._lock:
-                self._last_delivery = {"at": int(time.time()), "channels": delivered}
+                event_id = event.get("id")
+                channels = delivered
+                if event_id and event_id == self._last_event_id:
+                    channels = {**self._last_delivery["channels"], **delivered}
+                self._last_event_id = event_id
+                self._last_delivery = {"at": int(time.time()), "channels": channels}
         return delivered
 
     def send_test(self) -> Dict[str, Any]:

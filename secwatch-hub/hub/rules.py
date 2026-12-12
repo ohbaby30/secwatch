@@ -33,7 +33,7 @@ RULE_CATALOG: Dict[str, RuleMeta] = {
     "WEB-403": RuleMeta("WEB-403", "Web 高频异常状态码", "medium", "web", "单 IP 短时间触发大量 401/403/404 响应"),
     "DOCK-501": RuleMeta("DOCK-501", "高危 Docker 容器", "critical", "docker", "检测到特权容器（Privileged）或挂载宿主机根目录的容器"),
     "DOCK-502": RuleMeta("DOCK-502", "Docker 容器状态变动", "medium", "docker", "检测到新容器启动或容器异常退出（非 0 / OOMKilled）"),
-    "SVC-501": RuleMeta("SVC-501", "新客户端连接受控服务", "info", "service", "新的公网客户端 IP 接入 Xray / sing-box / v2ray 等受监控服务"),
+    "SVC-501": RuleMeta("SVC-501", "受控服务持续连接", "info", "service", "公网 IP 在连续扫描中持续连接 Xray / sing-box / v2ray 等受监控服务（仅表示 TCP 持续存活，是否通过代理鉴权需结合服务日志核实）"),
     "FRP-601": RuleMeta("FRP-601", "frps 鉴权或 Token 失败", "high", "frp", "frps 服务端拦截到 Token 不匹配或客户端鉴权失败"),
     "FRP-602": RuleMeta("FRP-602", "FRP 登录或隧道上线", "info", "frp", "frps/frpc 客户端登录成功或新建隧道上线记录"),
     "FRP-603": RuleMeta("FRP-603", "frpc 登录或隧道异常", "high", "frp", "frpc 客户端连接服务端失败或隧道启动异常"),
@@ -234,7 +234,7 @@ def build_remediation_commands(event: Dict[str, Any], *, include_mutations: bool
     category = event.get("category", "")
     rule_id = event.get("rule_id", "")
 
-    if addr and include_mutations:
+    if addr and include_mutations and rule_id != "SVC-501":
         quoted_ip = shlex.quote(str(addr))
         iptables = "ip6tables" if addr.version == 6 else "iptables"
         nft_family = "ip6" if addr.version == 6 else "ip"
@@ -281,6 +281,16 @@ def build_remediation_commands(event: Dict[str, Any], *, include_mutations: bool
         commands.append({
             "label": "核查运行中容器与挂载信息",
             "command": "docker ps -a && docker inspect --format '{{.Name}} Privileged={{.HostConfig.Privileged}} Mounts={{.Mounts}}' $(docker ps -q)",
+        })
+    elif rule_id == "SVC-501" or category == "service":
+        if addr:
+            commands.append({
+                "label": "核查该 IP 当前连接状态",
+                "command": f"sudo ss -tunap | grep -F {shlex.quote(str(addr))}",
+            })
+        commands.append({
+            "label": "核查代理服务访问日志（确认是否通过鉴权）",
+            "command": "sudo journalctl -u xray -u sing-box -u v2ray -n 100 --no-pager",
         })
     elif category == "frp":
         commands.append({
