@@ -12,7 +12,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "secwatch-agent"), str(ROOT / "secwatch-hub")]
 import secwatch_agent as agent
-from hub import db, rules
+from hub import collector_health, db, rules
 
 
 class EvidenceTests(unittest.TestCase):
@@ -402,7 +402,7 @@ class FocusStateTests(unittest.TestCase):
 const assert = require('node:assert/strict'), elements = {};
 const state = {focus:true, feeds:{summary:'ok'}, nodes:[], limit:50, offset:0, selectedNodeId:''};
 const $ = id => elements[id] ||= {value:'',options:[],textContent:'',querySelectorAll:()=>[],
-  classList:{toggle(){},remove(name){this.removed=name}},add(o){this.options.push(o)}};
+  classList:{toggle(){},remove(name){this.removed=name}},add(o){this.options.push(o)},appendChild(o){this.options.push(o)}};
 function Option(text,value){Object.assign(this,{text,value})}
 const esc=String,fmtGeo=()=>'',focusSide=()=>{},loadEvents=async()=>{},focusGroups=()=>'';
 """ + assertions], check=True)
@@ -466,6 +466,368 @@ n.collector_health={network:{degraded:true}};
 check(/采集异常/);
 check(/摘要不可用/,'error');
 check(/摘要不可用/,'stale');
-n.collector_health.network.degraded=false;
+    n.collector_health.network.degraded=false;
 check(/未见持续连接/);
 """)
+
+    def test_node_health_chinese_reasons_retry_and_recovery_tip(self):
+        # Verify collector_health.merge keeps only latest reason across cursor_reset -> command_timeout -> ok.
+        now = 1000
+        merged = collector_health.merge({}, {"ssh": {
+            "status": "partial", "reason": "cursor_reset", "interval": 15,
+            "last_run_ts": now, "last_ok_ts": now - 15,
+        }}, now)
+        merged = collector_health.merge(merged, {"ssh": {
+            "status": "partial", "reason": "command_timeout", "interval": 15,
+            "last_run_ts": now + 15, "last_ok_ts": now - 15,
+        }}, now + 15)
+        merged = collector_health.merge(merged, {"ssh": {
+            "status": "ok", "reason": "", "interval": 15,
+            "last_run_ts": now + 30, "last_ok_ts": now + 30,
+        }}, now + 30)
+        self.assertEqual(merged["ssh"]["last_issue_reason"], "command_timeout")
+        self.assertEqual(merged["ssh"]["issue_started_at"], now)
+        self.assertEqual(merged["ssh"]["recovered_at"], now + 30)
+        payload = json.dumps({
+            "ssh": dict(merged["ssh"], degraded=False, stale=False),
+            "web": {"status": "ok", "degraded": False, "stale": False,
+                    "last_issue_reason": "truncated", "issue_started_at": 100,
+                    "last_issue_at": 100, "recovered_at": 100 + 3599},
+            "frp": {"status": "ok", "degraded": False, "stale": False,
+                    "last_issue_reason": "cursor_reset", "issue_started_at": 100,
+                    "last_issue_at": 100, "recovered_at": 100 + 7199},
+            "fim": {"status": "ok", "degraded": False, "stale": False,
+                    "last_issue_reason": "command_failed", "issue_started_at": 100,
+                    "last_issue_at": 100, "recovered_at": 100},
+            "proc": {"status": "ok", "degraded": False, "stale": False,
+                     "last_issue_reason": "command_failed", "last_issue_at": 100},
+        })
+        self.run_ui("""
+const fmtTime=t=>'T'+t,fmtBytes=String,trafficModeLabel=String,renderNodeVersionBadge=()=>'',document={createElement:()=>({})};
+renderNodes([{
+  id:'n1',seq:1,name:'tokyo',enabled:true,status:'online',coverage_state:'degraded',
+  metrics:{},collectors:[],service_clients:[],traffic:{},
+  collector_health:{
+    ssh:{status:'partial',degraded:true,stale:false,last_issue_reason:'command_timeout',last_issue_at:100},
+    docker:{status:'failed',degraded:false,stale:false,last_issue_reason:'cursor_reset',issue_started_at:100,last_issue_at:120,recovered_at:220},
+    frp:{status:'ok',degraded:false,stale:false,last_issue_reason:'command_timeout',issue_started_at:100,last_issue_at:115,recovered_at:130},
+  },
+}]);
+const degradedHtml=$('nodes-grid').innerHTML;
+assert.match(degradedHtml,/SSH · 采集超时（自动重试中） · T100/);
+renderNodes([{
+  id:'n2',seq:2,name:'seoul',enabled:true,status:'online',coverage_state:'ok',
+  metrics:{},collectors:[],service_clients:[],traffic:{},
+  collector_health:""" + payload + """,
+}]);
+const okHtml=$('nodes-grid').innerHTML;
+assert.doesNotMatch(okHtml,/监控覆盖降级/);
+assert.doesNotMatch(okHtml,/自动重试中/);
+assert.doesNotMatch(okHtml,/未触发游标重置/);
+assert.doesNotMatch(okHtml,/已记录 AGENT-801/);
+assert.match(okHtml,/SSH · 采集超时 · 持续 30 秒 · 恢复 T1030 · 采集已恢复，期间日志完整性待核实/);
+assert.match(okHtml,/Web · 日志洪峰熔断 · 持续 1 小时 · 恢复 T3699 · 已触发日志熔断，部分记录可能缺失/);
+assert.match(okHtml,/FRP · 游标重置续读 · 持续 2 小时 · 恢复 T7299 · 已重置游标续读，较早日志可能缺失/);
+assert.match(okHtml,/文件完整性 · 命令执行失败 · 恢复 T100 · 采集已恢复，期间日志完整性待核实/);
+assert.match(okHtml,/进程 · 命令执行失败 · 采集已恢复，期间日志完整性待核实/);
+""")
+
+
+class AgentReliabilityFixTests(unittest.TestCase):
+    def test_post_ingest_reuses_ssl_context(self):
+        class FakeResp:
+            status = 200
+            def __init__(self, batch_id):
+                self._raw = json.dumps({"ok": True, "batch_id": batch_id, "ingested": 0}).encode()
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self, _n):
+                return self._raw
+
+        class FakeOpener:
+            def open(self, req, timeout=8):
+                return FakeResp(json.loads(req.data)["batch_id"])
+
+        saved = dict(agent._SSL_CONTEXTS)
+        agent._SSL_CONTEXTS.clear()
+        try:
+            seen_ctx = []
+            def fake_handler(context=None):
+                seen_ctx.append(context)
+                return object()
+            with patch.object(agent.ssl, "create_default_context", side_effect=lambda: object()) as mk_safe, \
+                 patch.object(agent.ssl, "_create_unverified_context", side_effect=lambda: object()) as mk_insec, \
+                 patch.object(agent.urllib.request, "HTTPSHandler", side_effect=fake_handler), \
+                 patch.object(agent.urllib.request, "build_opener", return_value=FakeOpener()):
+                safe_cfg = agent.AgentConfig("https://hub.example", "tok", "node", insecure_tls=False)
+                upper_cfg = agent.AgentConfig("HTTPS://hub.example", "tok", "node", insecure_tls=False)
+                http_cfg = agent.AgentConfig("http://hub.example", "tok", "node", insecure_tls=False)
+                insec_cfg = agent.AgentConfig("https://hub.example", "tok", "node", insecure_tls=True)
+                self.assertTrue(agent.post_ingest(safe_cfg, {"events": []}))
+                self.assertTrue(agent.post_ingest(safe_cfg, {"events": []}))
+                self.assertTrue(agent.post_ingest(upper_cfg, {"events": []}))
+                self.assertTrue(agent.post_ingest(http_cfg, {"events": []}))
+                self.assertTrue(agent.post_ingest(insec_cfg, {"events": []}))
+                self.assertTrue(agent.post_ingest(insec_cfg, {"events": []}))
+                self.assertEqual(mk_safe.call_count, 1)
+                self.assertEqual(mk_insec.call_count, 1)
+                self.assertTrue(all(ctx is not None for ctx in seen_ctx))
+                self.assertIs(seen_ctx[0], seen_ctx[1])
+                self.assertIs(seen_ctx[0], seen_ctx[2])
+                self.assertIs(seen_ctx[0], seen_ctx[3])
+                self.assertIs(seen_ctx[4], seen_ctx[5])
+                self.assertIsNot(seen_ctx[0], seen_ctx[4])
+        finally:
+            agent._SSL_CONTEXTS.clear()
+            agent._SSL_CONTEXTS.update(saved)
+
+        # Keep sender contract compatible: None for default TLS, cached context for insecure_tls.
+        cfg_safe = agent.AgentConfig("https://hub.example", "tok", "node", insecure_tls=False)
+        cfg_insec = agent.AgentConfig("https://hub.example", "tok", "node", insecure_tls=True)
+        got = []
+        def sender(_url, data, _headers, ctx):
+            got.append(ctx)
+            return 200, json.dumps({"ok": True, "batch_id": json.loads(data)["batch_id"], "ingested": 0}).encode()
+        self.assertTrue(agent.post_ingest(cfg_safe, {"events": []}, sender=sender))
+        self.assertTrue(agent.post_ingest(cfg_insec, {"events": []}, sender=sender))
+        self.assertIsNone(got[0])
+        self.assertIsNotNone(got[1])
+
+    def test_partial_output_timeout_preserves_records_and_reports_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # SSH journald: 1 valid record then timeout -> keeps event & cursor, records command_timeout, no failure bump.
+            state = agent.StateStore(tmp)
+            state.data["journal_auth_cursor"] = "c0"
+            ssh_rec = json.dumps({
+                "__CURSOR": "c1", "__REALTIME_TIMESTAMP": "1700000000000000",
+                "SYSLOG_IDENTIFIER": "sshd", "_UID": "0",
+                "MESSAGE": "Accepted publickey for root from 203.0.113.10 port 22 ssh2",
+            }).encode()
+            def stream_ssh(_cmd, accept, **_kw):
+                accept(ssh_rec)
+                return "timeout"
+            issues = []
+            with patch.object(agent.shutil, "which", return_value="/usr/bin/journalctl"), \
+                 patch.object(agent, "_stream_log_lines", side_effect=stream_ssh):
+                events = agent.collect_ssh_auth(state, 50, issues=issues)
+            self.assertEqual([e["rule_id"] for e in events], ["SSH-102"])
+            self.assertEqual(state.data["journal_auth_cursor"], "c1")
+            self.assertEqual(state.journal_failures, {})
+            self.assertEqual(issues, ["command_timeout"])
+
+            # limit with 1 valid record must NOT report command_timeout.
+            ssh_rec2 = json.dumps({
+                "__CURSOR": "c2", "__REALTIME_TIMESTAMP": "1700000000000000",
+                "SYSLOG_IDENTIFIER": "sshd", "_UID": "0",
+                "MESSAGE": "Accepted publickey for root from 203.0.113.11 port 22 ssh2",
+            }).encode()
+            def stream_ssh_limit(_cmd, accept, **_kw):
+                accept(ssh_rec2)
+                return "limit"
+            issues = []
+            with patch.object(agent.shutil, "which", return_value="/usr/bin/journalctl"), \
+                 patch.object(agent, "_stream_log_lines", side_effect=stream_ssh_limit):
+                events = agent.collect_ssh_auth(state, 50, issues=issues)
+            self.assertEqual([e["rule_id"] for e in events], ["SSH-102"])
+            self.assertEqual(issues, [])
+
+            # FRP journald: 1 valid record then timeout -> keeps event & cursor, records command_timeout.
+            state.data["journal_frp_frps.service_cursor"] = "f0"
+            cfg = agent.AgentConfig("", "", "fixture", state_dir=tmp)
+            frp_rec = json.dumps({
+                "__CURSOR": "f1", "__REALTIME_TIMESTAMP": "1700000000000000",
+                "MESSAGE": "client login info: ip [203.0.113.20:1234] version [0.58.0]",
+            }).encode()
+            def stream_frp_j(_cmd, accept, **_kw):
+                accept(frp_rec)
+                return "timeout"
+            issues = []
+            with patch.object(agent, "discover_frp_systemd_units", return_value=["frps.service"]), \
+                 patch.object(agent, "discover_frp_logs", return_value=[]), \
+                 patch.object(agent.shutil, "which", return_value="/usr/bin/journalctl"), \
+                 patch.object(agent, "_stream_log_lines", side_effect=stream_frp_j):
+                events, roles = agent.collect_frp(state, cfg, issues=issues)
+            self.assertEqual([e["rule_id"] for e in events], ["FRP-602"])
+            self.assertEqual(roles, ["frps"])
+            self.assertEqual(state.data["journal_frp_frps.service_cursor"], "f1")
+            self.assertEqual(issues, ["command_timeout"])
+
+            # FRP docker logs: 1 valid line then timeout -> keeps event & cursor, records command_timeout.
+            dock_line = b"2026-12-13T01:02:03.000000000Z client login info: ip [203.0.113.21:1234] version [0.58.0]\n"
+            def stream_frp_d(_cmd, accept, **_kw):
+                accept(dock_line)
+                return "timeout"
+            issues = []
+            with patch.object(agent, "discover_frp_systemd_units", return_value=[]), \
+                 patch.object(agent, "discover_frp_logs", return_value=[]), \
+                 patch.object(agent, "_stream_log_lines", side_effect=stream_frp_d):
+                events, roles = agent.collect_frp(state, cfg, [("cid-frps", "frps")], issues=issues)
+            self.assertEqual([e["rule_id"] for e in events], ["FRP-602"])
+            self.assertEqual(state.data["frp_docker_cursors"]["cid-frps"], {
+                "timestamp": "2026-12-13T01:02:03.000000000Z", "count": 1,
+            })
+            self.assertEqual(issues, ["command_timeout"])
+
+            # limit on docker logs must NOT report command_timeout.
+            dock_line2 = b"2026-12-13T01:02:04.000000000Z client login info: ip [203.0.113.22:1234] version [0.58.0]\n"
+            def stream_frp_d_limit(_cmd, accept, **_kw):
+                accept(dock_line2)
+                return "limit"
+            issues = []
+            with patch.object(agent, "discover_frp_systemd_units", return_value=[]), \
+                 patch.object(agent, "discover_frp_logs", return_value=[]), \
+                 patch.object(agent, "_stream_log_lines", side_effect=stream_frp_d_limit):
+                events, _ = agent.collect_frp(state, cfg, [("cid-frps", "frps")], issues=issues)
+            self.assertEqual([e["rule_id"] for e in events], ["FRP-602"])
+            self.assertEqual(issues, [])
+
+    def test_docker_inspect_failure_reasons_and_active_finding_protection(self):
+        ps_ok = SimpleNamespace(
+            returncode=0,
+            stdout="cid123456789|frps|running|Up 1 hour|snowdreamtech/frps:latest\n",
+            stderr="",
+        )
+        cases = (
+            ("timeout", agent.subprocess.TimeoutExpired("docker", 5), "command_timeout"),
+            ("nonzero", SimpleNamespace(returncode=1, stdout="", stderr="err"), "command_failed"),
+            ("bad_json", SimpleNamespace(returncode=0, stdout="{invalid", stderr=""), "incomplete"),
+            ("mismatch", SimpleNamespace(returncode=0, stdout="[]", stderr=""), "incomplete"),
+        )
+        for label, inspect_effect, expected_reason in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as tmp:
+                inst = agent.SecWatchAgent(agent.AgentConfig("", "", "fixture", state_dir=tmp))
+                self.addCleanup(inst.close)
+                def fake_run(cmd, **_kw):
+                    if cmd[1] == "ps":
+                        return ps_ok
+                    if isinstance(inspect_effect, BaseException):
+                        raise inspect_effect
+                    return inspect_effect
+                with patch.object(agent.shutil, "which", return_value="/usr/bin/docker"), \
+                     patch.object(agent.subprocess, "run", side_effect=fake_run), \
+                     patch.object(agent, "collect_ssh_auth", return_value=[]), \
+                     patch.object(agent, "collect_firewall", return_value=([], False)), \
+                     patch.object(agent, "collect_frp", return_value=([], [])), \
+                     patch.object(agent, "collect_web", return_value=([], False)), \
+                     patch.object(agent, "collect_fim", return_value=[]), \
+                     patch.object(agent, "scan_proc_anomalies", return_value=[]), \
+                     patch.object(agent, "collect_network_and_services", return_value=([], [], [])):
+                    inst._collect_events(50)
+                self.assertEqual(inst._docker_frp_containers, [("cid123456789", "frps")])
+                self.assertEqual(inst._collector_health["docker"]["status"], "partial")
+                self.assertEqual(inst._collector_health["docker"]["reason"], expected_reason)
+                self.assertNotIn("DOCK-501", inst._active_findings)
+
+    def test_ssh_and_docker_reason_classification_and_hub_whitelist(self):
+        import builtins
+        import io
+        real_open = builtins.open
+
+        def auth_open_stub(behavior):
+            def _open(path, *args, **kwargs):
+                if path == "/var/log/auth.log":
+                    if isinstance(behavior, BaseException):
+                        raise behavior
+                    return behavior()
+                return real_open(path, *args, **kwargs)
+            return _open
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = agent.StateStore(tmp)
+            # journalctl timeout + FileNotFoundError on /var/log/auth.log -> command_timeout (isolated from host)
+            issues = []
+            with patch.object(builtins, "open", side_effect=auth_open_stub(FileNotFoundError())), \
+                 patch.object(agent.shutil, "which", return_value="/usr/bin/journalctl"), \
+                 patch.object(agent, "_stream_log_lines", return_value="timeout"), \
+                 patch.object(agent.os.path, "exists", return_value=False):
+                self.assertEqual(agent.collect_ssh_auth(state, 50, issues=issues), [])
+            self.assertEqual(issues, ["command_timeout"])
+
+            # journalctl error + FileNotFoundError on /var/log/auth.log -> command_failed
+            issues = []
+            with patch.object(builtins, "open", side_effect=auth_open_stub(FileNotFoundError())), \
+                 patch.object(agent.shutil, "which", return_value="/usr/bin/journalctl"), \
+                 patch.object(agent, "_stream_log_lines", return_value="error"), \
+                 patch.object(agent.os.path, "exists", return_value=False):
+                self.assertEqual(agent.collect_ssh_auth(state, 50, issues=issues), [])
+            self.assertEqual(issues, ["command_failed"])
+
+            # no journalctl + FileNotFoundError on /var/log/auth.log -> source_missing
+            issues = []
+            with patch.object(builtins, "open", side_effect=auth_open_stub(FileNotFoundError())), \
+                 patch.object(agent.shutil, "which", return_value=None), \
+                 patch.object(agent.os.path, "exists", return_value=False):
+                self.assertEqual(agent.collect_ssh_auth(state, 50, issues=issues), [])
+            self.assertEqual(issues, ["source_missing"])
+
+            # PermissionError on /var/log/auth.log -> permission_denied
+            issues = []
+            with patch.object(builtins, "open", side_effect=auth_open_stub(PermissionError("denied"))), \
+                 patch.object(agent.shutil, "which", return_value="/usr/bin/journalctl"), \
+                 patch.object(agent, "_stream_log_lines", return_value="timeout"):
+                self.assertEqual(agent.collect_ssh_auth(state, 50, issues=issues), [])
+            self.assertEqual(issues, ["permission_denied"])
+
+            # Other OSError when /var/log/auth.log exists -> io_error
+            issues = []
+            with patch.object(builtins, "open", side_effect=auth_open_stub(OSError("disk"))), \
+                 patch.object(agent.shutil, "which", return_value="/usr/bin/journalctl"), \
+                 patch.object(agent, "_stream_log_lines", return_value="timeout"), \
+                 patch.object(agent.os.path, "exists", return_value=True):
+                self.assertEqual(agent.collect_ssh_auth(state, 50, issues=issues), [])
+            self.assertEqual(issues, ["io_error"])
+
+            # Readable fallback /var/log/auth.log after journalctl failure -> issues=[] and parses event
+            sample = b"Dec 13 01:00:00 host sshd[1]: Accepted publickey for root from 203.0.113.30 port 22 ssh2\n"
+            state.data["files"]["/var/log/auth.log"] = {"device": 1, "inode": 2, "offset": 0, "fingerprint": ""}
+            fake_stat = SimpleNamespace(st_size=len(sample), st_ino=2, st_dev=1)
+            class FakeAuthFile(io.BytesIO):
+                def fileno(self):
+                    return 99
+            issues = []
+            with patch.object(builtins, "open", side_effect=auth_open_stub(lambda: FakeAuthFile(sample))), \
+                 patch.object(agent.os, "fstat", return_value=fake_stat), \
+                 patch.object(agent.shutil, "which", return_value="/usr/bin/journalctl"), \
+                 patch.object(agent, "_stream_log_lines", return_value="error"):
+                events = agent.collect_ssh_auth(state, 50, issues=issues)
+            self.assertEqual(issues, [])
+            self.assertEqual([e["rule_id"] for e in events], ["SSH-102"])
+
+            # docker ps -a timeout vs non-zero exit code
+            issues = []
+            with patch.object(agent.shutil, "which", return_value="/usr/bin/docker"), \
+                 patch.object(agent.subprocess, "run", side_effect=agent.subprocess.TimeoutExpired("docker", 5)):
+                self.assertEqual(agent.collect_docker(state, issues=issues), ([], False, [], None))
+            self.assertEqual(issues, ["command_timeout", "failed"])
+
+            issues = []
+            with patch.object(agent.shutil, "which", return_value="/usr/bin/docker"), \
+                 patch.object(agent.subprocess, "run", return_value=SimpleNamespace(returncode=1, stdout="", stderr="")):
+                self.assertEqual(agent.collect_docker(state, issues=issues), ([], False, [], None))
+            self.assertEqual(issues, ["command_failed", "failed"])
+
+            # _journal_recovery_event propagated as cursor_reset in _collect_events
+            inst = agent.SecWatchAgent(agent.AgentConfig("", "", "fixture", state_dir=tmp))
+            self.addCleanup(inst.close)
+            with patch.object(agent, "collect_ssh_auth", return_value=[agent._journal_recovery_event("journald")]), \
+                 patch.object(agent, "collect_firewall", return_value=([], False)), \
+                 patch.object(agent, "collect_frp", return_value=([], [])), \
+                 patch.object(agent, "collect_web", return_value=([], False)), \
+                 patch.object(agent, "collect_fim", return_value=[]), \
+                 patch.object(agent, "scan_proc_anomalies", return_value=[]), \
+                 patch.object(agent, "collect_network_and_services", return_value=([], [], [])), \
+                 patch.object(agent, "collect_docker", return_value=([], False, [], None)):
+                inst._collect_events(50)
+            self.assertEqual(inst._collector_health["ssh"]["reason"], "cursor_reset")
+            self.assertEqual(inst._collector_health["ssh"]["last_issue_reason"], "cursor_reset")
+
+        # Hub collector_health preserves command_timeout without mapping to invalid.
+        now = int(time.time())
+        merged = collector_health.merge({}, {"ssh": {
+            "status": "partial", "reason": "command_timeout", "interval": 15,
+            "last_run_ts": now, "last_ok_ts": now - 15,
+        }}, now)
+        self.assertEqual(merged["ssh"]["reason"], "command_timeout")
+        self.assertEqual(merged["ssh"]["last_issue_reason"], "command_timeout")

@@ -3,7 +3,7 @@
 CORE = ("ssh", "fim", "proc", "network")
 COLLECTORS = CORE + ("docker", "web", "firewall", "frp")
 REASONS = ("", "permission_denied", "io_error", "not_installed", "not_configured", "source_missing",
-           "truncated", "command_failed", "incomplete", "hash_pending", "cursor_reset", "invalid")
+           "truncated", "command_timeout", "command_failed", "incomplete", "hash_pending", "cursor_reset", "invalid")
 RULES = {"PROC-301": "proc", "PROC-302": "proc", "DOCK-501": "docker"}
 
 

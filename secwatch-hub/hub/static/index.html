@@ -1430,12 +1430,43 @@
         ? `<span class="badge sev-high node-status">${n.open_high_count} 高危</span>`
         : `<span class="muted node-status">${n.status === "online" ? "在线" : "失联"}</span>`;
       const coverage = { ok:"覆盖正常", degraded:"监控覆盖降级", stale:"数据过期", unknown:"覆盖未知" };
-      const formatHealth = ([name, v]) => name + " · " + (v.stale ? "过期" : v.status) +
-        (v.last_issue_reason ? " · " + v.last_issue_reason : "") +
-        (v.last_issue_at ? " · 最近异常 " + fmtTime(v.last_issue_at) : "") +
-        (v.recovered_at ? " · 恢复 " + fmtTime(v.recovered_at) : "");
-      const activeIssues = Object.entries(n.collector_health || {}).filter(([,v]) => v.degraded).map(formatHealth);
-      const historyIssues = Object.entries(n.collector_health || {}).filter(([,v]) => !v.degraded && v.last_issue_at).map(formatHealth);
+      const collectorNames = { ssh:"SSH", fim:"文件完整性", proc:"进程", network:"网络", docker:"Docker", web:"Web", firewall:"防火墙", frp:"FRP" };
+      const reasonNames = {
+        command_timeout:"采集超时", command_failed:"命令执行失败", io_error:"日志读取异常",
+        permission_denied:"权限不足", source_missing:"日志源缺失", not_installed:"未安装",
+        not_configured:"未配置", truncated:"日志洪峰熔断", cursor_reset:"游标重置续读",
+        incomplete:"采集不完整", hash_pending:"哈希计算排队", stale:"上报超时", invalid:"状态异常",
+      };
+      const fmtSpan = (start, end) => {
+        if (!start || !end || end <= start) return "";
+        const s = Math.max(1, Math.round(end - start));
+        if (s < 60) return s + " 秒";
+        const totalMin = Math.round(s / 60);
+        if (totalMin < 60) return totalMin + " 分钟";
+        const h = Math.floor(totalMin / 60), m = totalMin % 60;
+        return m ? h + " 小时 " + m + " 分钟" : h + " 小时";
+      };
+      const activeIssues = Object.entries(n.collector_health || {}).filter(([,v]) => v.degraded).map(([name, v]) => {
+        const label = collectorNames[name] || name;
+        const reason = v.stale ? "上报超时" : (reasonNames[v.last_issue_reason || v.reason] || v.last_issue_reason || v.status);
+        const retrying = !v.stale && v.status !== "unavailable" ? "（自动重试中）" : "";
+        return label + " · " + reason + retrying + (v.last_issue_at ? " · " + fmtTime(v.last_issue_at) : "");
+      });
+      const historyIssues = Object.entries(n.collector_health || {}).filter(([,v]) => !v.degraded && v.last_issue_at).map(([name, v]) => {
+        const label = collectorNames[name] || name;
+        const code = v.last_issue_reason || "";
+        const reason = reasonNames[code] || code || "异常";
+        const span = fmtSpan(v.issue_started_at || v.last_issue_at, v.recovered_at);
+        const gap = code === "cursor_reset"
+          ? "已重置游标续读，较早日志可能缺失"
+          : (code === "truncated"
+            ? "已触发日志熔断，部分记录可能缺失"
+            : "采集已恢复，期间日志完整性待核实");
+        return label + " · " + reason +
+          (span ? " · 持续 " + span : "") +
+          (v.recovered_at ? " · 恢复 " + fmtTime(v.recovered_at) : "") +
+          " · " + gap;
+      });
       const dotTip = n.coverage_state === "ok"
         ? (historyIssues.length ? `监控覆盖正常（近期曾恢复：${historyIssues.join("；")}）` : "监控覆盖正常")
         : (coverage[n.coverage_state] || "覆盖未知");

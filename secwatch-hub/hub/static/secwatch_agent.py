@@ -31,7 +31,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "2.3.3"
+AGENT_VERSION = "2.3.5"
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
 MAX_FIM_SCAN_BYTES = 8 * 1024 * 1024
@@ -657,6 +657,7 @@ def _journal_record(raw: bytes) -> Optional[Dict[str, Any]]:
 
 def _read_journal(
     state: StateStore, key: str, filters: List[str], max_lines: int,
+    *, issues: Optional[List[str]] = None,
 ) -> Tuple[Optional[List[Dict[str, Any]]], bool]:
     cursor = state.data.get(key)
     positions = state.data.get("journal_positions", {})
@@ -700,8 +701,14 @@ def _read_journal(
     result = _stream_log_lines(cmd, accept, timeout=3 if initialize else 5)
     if result == "error" or (result != "ok" and not records):
         state.journal_failures[key] = failures + 1
+        if issues is not None:
+            code = "command_timeout" if result == "timeout" else "command_failed"
+            if code not in issues:
+                issues.append(code)
         return None, False
     state.journal_failures.pop(key, None)
+    if result == "timeout" and issues is not None and "command_timeout" not in issues:
+        issues.append("command_timeout")
     if initialize and not records:
         return None, False
     if records:
@@ -750,21 +757,29 @@ def _journal_recovery_event(target: str) -> Dict[str, Any]:
         "rule_id": "AGENT-801", "ts": int(time.time()), "severity": "medium",
         "category": "system", "title": "journald 游标恢复",
         "summary": "连续读取失败后从最近 15 分钟内的可信时间续读，较早记录可能缺失",
-        "src_ip": "", "target": target, "count": 1, "raw": {},
+        "src_ip": "", "target": target, "count": 1, "raw": {"reason": "cursor_reset"},
     }
 
 
 def collect_ssh_auth(state: StateStore, max_lines: int, *, issues=None) -> List[Dict[str, Any]]:
     """Read SSH/sudo events via journalctl cursor or fallback to /var/log/auth.log."""
     events: List[Dict[str, Any]] = []
-    if shutil.which("journalctl"):
+    has_journalctl = bool(shutil.which("journalctl"))
+    journal_issues: List[str] = []
+    if has_journalctl:
         filters = [
             "-t", "sshd", "-t", "sshd-session", "-t", "ssh", "-t", "sudo", "-t", "su",
         ]
         for tool in ACCOUNT_TOOLS:
             filters.extend(["-t", tool])
-        records, recovered = _read_journal(state, "journal_auth_cursor", filters, max_lines)
+        records, recovered = _read_journal(
+            state, "journal_auth_cursor", filters, max_lines, issues=journal_issues,
+        )
         if records is not None:
+            if journal_issues and issues is not None:
+                for code in journal_issues:
+                    if code not in issues:
+                        issues.append(code)
             if recovered:
                 events.append(_journal_recovery_event("journald"))
             lines = filter(None, map(_trusted_auth_line, records))
@@ -772,7 +787,21 @@ def collect_ssh_auth(state: StateStore, max_lines: int, *, issues=None) -> List[
             return events
 
     # Fallback to /var/log/auth.log
-    lines, truncated = read_incremental_lines("/var/log/auth.log", state, max_lines, issues=issues)
+    file_issues: List[str] = []
+    lines, truncated = read_incremental_lines("/var/log/auth.log", state, max_lines, issues=file_issues)
+    if file_issues and issues is not None:
+        fallback_missing = file_issues == ["io_error"] and not os.path.exists("/var/log/auth.log")
+        if fallback_missing and journal_issues:
+            for code in journal_issues:
+                if code not in issues:
+                    issues.append(code)
+        elif fallback_missing:
+            if "source_missing" not in issues:
+                issues.append("source_missing")
+        else:
+            for code in file_issues:
+                if code not in issues:
+                    issues.append(code)
     if truncated:
         events.append({
             "rule_id": "AGENT-801",
@@ -1494,7 +1523,10 @@ def collect_web(state: StateStore, config: AgentConfig, *, issues=None) -> Tuple
     return events, True
 
 
-def collect_docker(state: StateStore) -> Tuple[List[Dict[str, Any]], bool, List[Tuple[str, str]], Optional[List[str]]]:
+def collect_docker(
+    state: StateStore,
+    *, issues: Optional[List[str]] = None,
+) -> Tuple[List[Dict[str, Any]], bool, List[Tuple[str, str]], Optional[List[str]]]:
     """Collect Docker container lifecycle & privilege events, FRP containers, and active DOCK-501 targets."""
     if not shutil.which("docker"):
         return [], False, [], None
@@ -1504,8 +1536,16 @@ def collect_docker(state: StateStore) -> Tuple[List[Dict[str, Any]], bool, List[
             capture_output=True, text=True, timeout=5, check=False,
         )
         if ps.returncode != 0:
+            if issues is not None:
+                issues.extend(("command_failed", "failed"))
             return [], False, [], None
+    except subprocess.TimeoutExpired:
+        if issues is not None:
+            issues.extend(("command_timeout", "failed"))
+        return [], False, [], None
     except Exception:
+        if issues is not None:
+            issues.extend(("command_failed", "failed"))
         return [], False, [], None
 
     ts = int(time.time())
@@ -1576,6 +1616,8 @@ def collect_docker(state: StateStore) -> Tuple[List[Dict[str, Any]], bool, List[
                 capture_output=True, text=True, timeout=5, check=False,
             )
             if result.returncode != 0:
+                if issues is not None and "command_failed" not in issues:
+                    issues.append("command_failed")
                 return events, True, frp_containers, None
             items = json.loads(result.stdout)
             if not isinstance(items, list) or len(items) != len(batch):
@@ -1589,7 +1631,15 @@ def collect_docker(state: StateStore) -> Tuple[List[Dict[str, Any]], bool, List[
                 if not name:
                     return events, True, frp_containers, None
                 inspected.append((item["Id"][:12], name, privileged, root_mount))
-        except (OSError, subprocess.TimeoutExpired, ValueError, TypeError, KeyError, AttributeError):
+        except subprocess.TimeoutExpired:
+            if issues is not None and "command_timeout" not in issues:
+                issues.append("command_timeout")
+            return events, True, frp_containers, None
+        except OSError:
+            if issues is not None and "command_failed" not in issues:
+                issues.append("command_failed")
+            return events, True, frp_containers, None
+        except (ValueError, TypeError, KeyError, AttributeError):
             return events, True, frp_containers, None
 
     active_targets = set()
@@ -1774,7 +1824,10 @@ def discover_frp_logs(custom_paths: Tuple[str, ...]) -> List[str]:
     return sorted(candidates)
 
 
-def _read_docker_logs(cid: str, position: Any, max_lines: int) -> Tuple[Optional[List[str]], Optional[Dict[str, Any]]]:
+def _read_docker_logs(
+    cid: str, position: Any, max_lines: int,
+    *, issues: Optional[List[str]] = None,
+) -> Tuple[Optional[List[str]], Optional[Dict[str, Any]]]:
     cmd = ["docker", "logs", "--timestamps"]
     last_ts, last_count = "", 0
     if isinstance(position, dict):
@@ -1811,7 +1864,13 @@ def _read_docker_logs(cid: str, position: Any, max_lines: int) -> Tuple[Optional
 
     result = _stream_log_lines(cmd, accept, merge_stderr=True)
     if result == "error" or (result != "ok" and not lines):
+        if issues is not None:
+            code = "command_timeout" if result == "timeout" else "command_failed"
+            if code not in issues:
+                issues.append(code)
         return None, None
+    if result == "timeout" and issues is not None and "command_timeout" not in issues:
+        issues.append("command_timeout")
     if not lines:
         return [], position if isinstance(position, dict) else None
     return lines, {"timestamp": timestamp, "count": count}
@@ -1834,12 +1893,22 @@ def collect_frp(
         for unit in units:
             role = "frps" if "frps" in unit.lower() else ("frpc" if "frpc" in unit.lower() else "frp")
             roles_found.add(role)
-            records, recovered = _read_journal(state, f"journal_frp_{_state_path(unit)}_cursor", ["-u", unit], config.max_lines_per_tick)
+            journal_issues: List[str] = []
+            records, recovered = _read_journal(
+                state, f"journal_frp_{_state_path(unit)}_cursor", ["-u", unit],
+                config.max_lines_per_tick, issues=journal_issues,
+            )
             if records is not None:
+                if journal_issues and issues is not None:
+                    for code in journal_issues:
+                        if code not in issues:
+                            issues.append(code)
                 messages = (item.get("MESSAGE") for item in records)
                 events.extend(parse_frp_lines((msg for msg in messages if isinstance(msg, str)), role=role))
             elif issues is not None:
-                issues.append("command_failed")
+                for code in (journal_issues or ["command_failed"]):
+                    if code not in issues:
+                        issues.append(code)
             if recovered:
                 events.append(_journal_recovery_event(_safe_utf8(unit)))
 
@@ -1859,11 +1928,21 @@ def collect_frp(
         legacy = state.data.get("frp_docker_since", {})
         for cid, role in docker_frp_containers:
             roles_found.add(role)
-            lines, position = _read_docker_logs(cid, cursors.get(cid, legacy.get(cid)), config.max_lines_per_tick)
+            docker_issues: List[str] = []
+            lines, position = _read_docker_logs(
+                cid, cursors.get(cid, legacy.get(cid)), config.max_lines_per_tick,
+                issues=docker_issues,
+            )
             if lines is None:
                 if issues is not None:
-                    issues.append("command_failed")
+                    for code in (docker_issues or ["command_failed"]):
+                        if code not in issues:
+                            issues.append(code)
             else:
+                if docker_issues and issues is not None:
+                    for code in docker_issues:
+                        if code not in issues:
+                            issues.append(code)
                 if lines:
                     events.extend(parse_frp_lines(lines, role=role))
                 if position is not None:
@@ -2256,6 +2335,17 @@ class SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
+_SSL_CONTEXTS: Dict[bool, ssl.SSLContext] = {}
+
+
+def _ssl_context(insecure_tls: bool) -> ssl.SSLContext:
+    ctx = _SSL_CONTEXTS.get(insecure_tls)
+    if ctx is None:
+        ctx = ssl._create_unverified_context() if insecure_tls else ssl.create_default_context()
+        _SSL_CONTEXTS[insecure_tls] = ctx
+    return ctx
+
+
 def post_ingest(
     config: AgentConfig,
     payload: Dict[str, Any],
@@ -2272,13 +2362,16 @@ def post_ingest(
         "Authorization": f"Bearer {config.token}",
         "User-Agent": f"SecWatch-Agent/{AGENT_VERSION}",
     }
-    ctx = ssl._create_unverified_context() if config.insecure_tls else None
+    ctx = _ssl_context(True) if config.insecure_tls else None
     try:
         if sender is not None:
             status, raw = sender(url, data, headers, ctx)
         else:
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-            opener = urllib.request.build_opener(SameOriginRedirectHandler(), urllib.request.HTTPSHandler(context=ctx))
+            opener = urllib.request.build_opener(
+                SameOriginRedirectHandler(),
+                urllib.request.HTTPSHandler(context=_ssl_context(config.insecure_tls)),
+            )
             with opener.open(req, timeout=8) as resp:
                 status, raw = resp.status, resp.read(4097)
         if status != 200 or len(raw) > 4096:
@@ -2382,10 +2475,11 @@ class SecWatchAgent:
             enabled = bool((name == "web" and cfg.web_logs) or (name == "frp" and cfg.frp_logs))
             try:
                 if name == "docker":
-                    result = fn(*args)
+                    result = fn(*args, issues=issues)
                     if not result[1]:
-                        issues.extend(("command_failed", "failed") if shutil.which("docker") else ("not_installed",))
-                    elif result[3] is None:
+                        if not issues:
+                            issues.extend(("command_failed", "failed") if shutil.which("docker") else ("not_installed",))
+                    elif result[3] is None and not issues:
                         issues.append("incomplete")
                 else:
                     result = fn(*args, issues=issues)
@@ -2398,9 +2492,12 @@ class SecWatchAgent:
             events.extend(rows)
             for event in rows:
                 if event.get("rule_id") == "AGENT-801":
-                    event.setdefault("raw", {})["collector"] = name
-                    if "truncated" not in issues:
-                        issues.append("truncated")
+                    raw = event.setdefault("raw", {})
+                    raw["collector"] = name
+                    code = raw.get("reason")
+                    issue_code = code if code in ("truncated", "cursor_reset") else "truncated"
+                    if issue_code not in issues:
+                        issues.append(issue_code)
             if name in ("firewall", "web", "frp") and not result[1] and not issues:
                 issues.append("source_missing" if enabled else "not_configured")
             status = "ok"
