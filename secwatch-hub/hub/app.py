@@ -1364,6 +1364,9 @@ def make_handler(runtime: HubRuntime):
             )
             for item in items:
                 presentation = event_presentation(item)
+                if "oracle_action" in presentation:
+                    item["oracle_action"] = presentation["oracle_action"]
+                    item["oracle_revision"] = presentation["oracle_revision"]
                 item["display_title"] = presentation["display_title"]
                 item["display_summary"] = presentation["display_summary"]
             self._send_json(200, {"events": items, "total": total})

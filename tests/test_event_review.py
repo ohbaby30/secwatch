@@ -2,6 +2,7 @@
 from pathlib import Path
 import json
 import sys
+import shutil
 import tempfile
 import time
 from types import SimpleNamespace
@@ -296,3 +297,175 @@ class ClueTests(unittest.TestCase):
             self.assertEqual(dashboard["kpi"]["unique_attack_ips_24h"],1)
             self.assertEqual(sum(b["other"] for b in dashboard["trend_24h"]),1)
             self.assertEqual([(v["ip"],v["hits"]) for v in dashboard["top_ips"]],[("192.0.2.1",1)])
+
+
+class OraclePresentationTests(unittest.TestCase):
+    def sample(self, cmd, user="root"):
+        line = ("sudo: snap_daemon :  PWD=/var/snap/oracle-cloud-agent/42 ; USER="
+                + user + " ; COMMAND=" + cmd)
+        return agent.parse_ssh_auth_lines([line])[0]
+
+    def test_exact_commands_only_annotate_evidence(self):
+        for cmd, user in [
+            ("/usr/bin/apt update", "root"),
+            ("/usr/bin/kill -9 -- -12345", "root"),
+            ("/usr/bin/gpg --import /etc/oracle-cloud-agent/plugins/unifiedmonitoring/rpm-gpg-pub-key-centos8", "root"),
+            ("/snap/oracle-cloud-agent/42/plugins/runcommand/runcommand", "ocarun"),
+        ]:
+            event = dict(self.sample(cmd, user), status="open")
+            snapshot = json.dumps(event)
+            view = rules.event_presentation(event)
+            self.assertEqual(view["oracle_revision"], "42")
+            self.assertIn("疑似", view["display_summary"])
+            self.assertIn(cmd, view["display_summary"])
+            self.assertEqual(len(view["action_steps"]), 2)
+            self.assertEqual(json.dumps(event), snapshot)
+            self.assertEqual(event["severity"], "high")
+
+    def test_no_grouping_hint_for_incomplete_or_unrelated_evidence(self):
+        event = self.sample("/usr/bin/apt update")
+        raw = event["raw"]
+        line = raw["line"]
+        for changed in [
+            dict(raw, actor="other"), dict(raw, truncated=True), dict(raw, command_truncated=True),
+            dict(raw, line=line.replace("/42", "/other")), dict(raw, line=line + " extra"),
+            dict(raw, line=line.replace("USER=root", "USER=ocarun")),
+            dict(raw, line="x" * 400 + line), dict(raw, line="COMMAND=x ; " + line),
+            self.sample("/usr/bin/apt update ; id")["raw"],
+            self.sample("/snap/oracle-cloud-agent/23/plugins/runcommand/runcommand", "ocarun")["raw"],
+            self.sample("/usr/bin/gpg --import /tmp/other")["raw"],
+            self.sample("/usr/bin/kill -9 -- -1")["raw"],
+        ]:
+            self.assertNotIn("oracle_action", rules.event_presentation(dict(event, raw=changed)))
+
+    @unittest.skipUnless(shutil.which("node"), "node unavailable")
+    def test_grouping_boundaries_and_escaping(self):
+        import subprocess
+        html = (ROOT / "secwatch-hub/hub/static/index.html").read_text()
+        js = html[html.index("  function focusRow("):html.index("  function updateList(")]
+        subprocess.run(["node", "-e", js + """
+const assert = require('node:assert/strict');
+const esc = x => String(x).replaceAll('<','&lt;'), severityLabel = String, fmtTime = String;
+const a = {id:1,oracle_action:'A',oracle_revision:'4',ts:102,node_id:'node',node_name:'<bad>',status:'open'};
+const b = {...a,id:2,oracle_action:'B',status:'resolved'};
+const scan = {id:5,ts:3000,node_id:'n',src_ip:'192.0.2.6',rule_id:'FW-402'};
+const login = {...scan,id:6,ts:4800,rule_id:'SSH-102'};
+const hint = x => focusGroups([scan,x]).includes('同 IP 有 SSH 登录成功记录');
+assert.ok(hint(login));
+for (const diff of [{node_id:'other'},{ts:4801},{src_ip:'192.0.2.8'}]) assert.ok(!hint({...login,...diff}));
+assert.ok(!focusGroups([scan]).includes('未见登录'));
+const out = focusGroups([a,b]);
+const head = focusGroups([a,b,{...b,id:3}]).split('</summary>')[0];
+assert.ok(head.includes('data-risk="high"') && head.includes('A、B') && !head.includes('B、B'));
+const closed = focusGroups([{...a,status:'ignored'},b]).split('</summary>')[0];
+assert.ok(closed.includes('已全部审核') && !closed.includes('data-risk') && !closed.includes('sev-high'));
+assert.ok(out.includes('<details') && out.includes('1 待审核') && !out.includes('<bad>'));
+assert.equal(out.match(/data-fx-id=/g).length,2);
+for (const diff of [{node_id:'other'},{ts:103},{oracle_revision:'5'},{oracle_action:'A'},{oracle_action:null}]) {
+  assert.ok(!focusGroups([a,{...b,...diff}]).includes('<details'));
+}
+"""], check=True)
+
+    def test_oracle_prefix_is_anchored(self):
+        event = self.sample("/usr/bin/apt update")
+        line = event["raw"]["line"]
+
+        def recognized(value):
+            raw = dict(event["raw"], line=value)
+            return "oracle_action" in rules.event_presentation(dict(event, raw=raw))
+
+        for prefix in ("sudo: snap_daemon : TTY=pts/0 ; PWD=/tmp/",
+                       "sudo: snap_daemon : PWD=/tmp/ ; ",
+                       "Dec 13 09:00:00 host my-", "extra "):
+            self.assertFalse(recognized(prefix + line), prefix)
+        self.assertFalse(recognized(line.replace("PWD=", "TTY=pts/0 ; PWD=")))
+        for prefix in ("Dec 13 09:00:00 host ", "Jan  3 09:00:00 host-1 ",
+                       "2026-12-13T06:25:21.853264+08:00 host.example ",
+                       "2026-12-12T22:25:21Z host "):
+            self.assertTrue(recognized(prefix + line), prefix)
+            self.assertTrue(recognized(prefix + line.replace("sudo:", "sudo[42]:")), prefix)
+
+
+@unittest.skipUnless(shutil.which("node"), "node unavailable")
+class FocusStateTests(unittest.TestCase):
+    def run_ui(self, assertions):
+        import re
+        import subprocess
+        html = (ROOT / "secwatch-hub/hub/static/index.html").read_text()
+        names = ("updateFeed", "renderNodes", "summaryUrl", "focusUrl", "eventsUrl",
+                 "focusSummary", "resetFocus", "renderFocusVisitors", "updateList",
+                 "changeFocusPage", "renderFocusPage")
+        functions = [re.search(r"^  function " + name + r"\([\s\S]*?^  }$", html, re.M)[0]
+                     for name in names]
+        loading = re.search(r"^  const focusLoading = .*;$", html, re.M)[0]
+        subprocess.run(["node", "-e", "\n".join(functions) + loading + """
+const assert = require('node:assert/strict'), elements = {};
+const state = {focus:true, feeds:{summary:'ok'}, nodes:[], limit:50, offset:0, selectedNodeId:''};
+const $ = id => elements[id] ||= {value:'',options:[],textContent:'',querySelectorAll:()=>[],
+  classList:{toggle(){},remove(name){this.removed=name}},add(o){this.options.push(o)}};
+function Option(text,value){Object.assign(this,{text,value})}
+const esc=String,fmtGeo=()=>'',focusSide=()=>{},loadEvents=async()=>{},focusGroups=()=>'';
+""" + assertions], check=True)
+
+    def test_page_failure_and_recovery(self):
+        self.run_ui("""
+renderFocusPage({total:120,events:[]});
+changeFocusPage(50);
+assert.ok($('fx-prev').disabled && $('fx-next').disabled);
+updateFeed('events','error');
+assert.match($('fx-events').innerHTML,/读取失败/);
+assert.equal($('fx-total').textContent,'事件数据待确认');
+assert.ok(!$('fx-prev').disabled && $('fx-next').disabled);
+changeFocusPage(0);
+updateFeed('events','error');
+assert.ok($('fx-prev').disabled && $('fx-next').disabled);
+renderFocusPage({total:120,events:[]});
+updateFeed('events','ok');
+assert.ok($('fx-prev').disabled && !$('fx-next').disabled);
+assert.match($('fx-total').textContent,/第 1 页/);
+""")
+
+    def test_removed_node_scope_and_matrix_reset(self):
+        self.run_ui("""
+state.selectedNodeId='node-a';
+renderNodes([]);
+focusSummary({nodes:[],active_service_visitors:[]});
+for (const id of ['fx-node','f-node']) {
+  assert.equal($(id).options[0].text,'节点已移除');
+  assert.equal($(id).value,'node-a');
+}
+const scope = url => new URL(url,'http://localhost').searchParams.get('node_id');
+assert.equal(scope(eventsUrl()),'node-a');
+state.focus=false;
+$('f-node').value='';
+assert.equal(scope(eventsUrl()),'node-a');
+assert.equal(scope(summaryUrl()),'node-a');
+resetFocus();
+assert.equal($('app-screen').classList.removed,'matrix');
+assert.equal($('fx-matrix').textContent,'查看节点与采集状态');
+""")
+
+    def test_empty_visitor_health_and_service_options(self):
+        self.run_ui("""
+focusSummary({nodes:[],active_service_visitors:[{service:''},{service:'Xray'}]});
+assert.equal($('fx-service').innerHTML.match(/value=""/g).length,1);
+state.visitors=[];
+state.selectedNodeId='a';
+const check=(pattern,status='ok')=>{
+  updateFeed('summary',status);
+  assert.match($('fx-visitors').innerHTML,pattern);
+};
+check(/已移除/);
+const n={id:'a',enabled:false,status:'offline'};
+state.nodes=[n];
+check(/禁用/);
+n.enabled=true;
+check(/失联/);
+n.status='online';
+n.collector_health={network:{degraded:true}};
+check(/采集异常/);
+check(/摘要不可用/,'error');
+check(/摘要不可用/,'stale');
+n.collector_health.network.degraded=false;
+check(/未见持续连接/);
+""")

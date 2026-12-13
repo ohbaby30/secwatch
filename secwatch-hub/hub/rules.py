@@ -264,6 +264,40 @@ def gap_source(event, raw):
     return "系统", path
 
 
+def _oracle_operation(raw, target):
+    """Identify a narrow set of sudo requests. Never infer success or trust."""
+    cmd, line = raw.get("command"), raw.get("line")
+    if (target != "snap_daemon" or raw.get("actor") != target
+            or not isinstance(cmd, str) or not isinstance(line, str)
+            or raw.get("truncated") or raw.get("command_truncated") or len(line) >= 400
+            or any(c in line for c in "\r\n\0") or line.count("COMMAND=") != 1
+            or not line.endswith("COMMAND=" + cmd)):
+        return None
+    # Anchor the entire prefix: a path or another program can contain "sudo:".
+    clock = r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+    syslog = rf"(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +(?:0?[1-9]|[12][0-9]|3[01]) {clock}"
+    iso = (rf"[0-9]{{4}}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12][0-9]|3[01])T{clock}"
+           r"(?:\.[0-9]+)?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])")
+    match = re.fullmatch(
+        rf"(?:(?:{syslog}|{iso}) [a-zA-Z0-9_.-]+ )?"
+        r"sudo(?:\[[0-9]+\])?: +snap_daemon +: +PWD=/var/snap/oracle-cloud-agent/([0-9]+)"
+        r" ; USER=(root|ocarun) ; ", line.split("COMMAND=", 1)[0])
+    if not match:
+        return None
+    revision, user = match.groups()
+    if user == "ocarun" and cmd == f"/snap/oracle-cloud-agent/{revision}/plugins/runcommand/runcommand":
+        return revision, "启动远程命令插件", "核对 OCI 命令历史。仅启动插件无法证明有人下发了命令。"
+    if user != "root":
+        return None
+    if cmd == "/usr/bin/apt update":
+        return revision, "刷新软件包索引", "核对插件日志及软件源。刷新索引不代表已经安装升级。"
+    if cmd == "/usr/bin/gpg --import /etc/oracle-cloud-agent/plugins/unifiedmonitoring/rpm-gpg-pub-key-centos8":
+        return revision, "导入监控插件密钥", "对照可信安装包核实密钥指纹，文件路径不能证明密钥可信。"
+    if re.fullmatch(r"/usr/bin/kill -9 -- -[1-9][0-9]{1,9}", cmd):
+        return revision, "强制终止进程组", "核对同期插件退出日志与进程组编号，确认目标属于预期任务。"
+    return None
+
+
 def _privilege_summary(raw, target):
     command = _text(raw.get("command"))
     line = _text(raw.get("line")).rstrip("\r\n")
@@ -301,6 +335,7 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
     count = event.get("count", 1)
     steps = ["核对事发时间、目标和原始记录，确认是否为预期操作。"]
 
+    extra = {}
     if rule == "SSH-101":
         title = f"SSH 认证异常 (×{count})"
         reasons = raw.get("reasons")
@@ -318,6 +353,13 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
     elif rule == "PRIV-103":
         summary = _privilege_summary(raw, target)
         steps = ["核对账号、完整命令和执行时间，查看是否由计划任务或监控服务触发。", "若来源不明，追查同一时段的登录和权限变更。"]
+        operation = _oracle_operation(raw, target)
+        if operation:
+            revision, label, check = operation
+            extra["oracle_revision"] = revision
+            extra["oracle_action"] = label
+            summary += f"。疑似 Oracle 云代理请求{label}，执行结果待核实。"
+            steps = [check, "对照 Oracle Cloud Agent 的启停记录和同期登录，确认来源后再逐条审核。"]
     elif rule == "ACCT-104":
         tool = _text(raw.get("operation"))
         kind = {"useradd": "创建账号", "adduser": "添加账号或组成员", "deluser": "移除账号或组成员",
@@ -416,7 +458,7 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
 
     if event.get("status") == "ignored" and event.get("whitelisted"):
         steps = steps[:1] + ["若不符合预期，检查命中的白名单规则并重开审核。"]
-    return {"display_title": title, "display_summary": summary, "action_steps": steps}
+    return {"display_title": title, "display_summary": summary, "action_steps": steps, **extra}
 
 
 def _safe_path(value):
