@@ -1,5 +1,7 @@
 """Rule catalog, whitelist matching, and read-only remediation command builder."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import ipaddress
 import json
@@ -26,6 +28,8 @@ RULE_CATALOG: Dict[str, RuleMeta] = {
     "PROC-301": RuleMeta("PROC-301", "可疑目录或已删除进程", "critical", "process", "进程从 /tmp、/var/tmp、/dev/shm 或 (deleted) 可执行路径运行"),
     "PROC-302": RuleMeta("PROC-302", "高危命令行特征", "critical", "process", "检测到疑似反弹 Shell、挖矿或管道下载执行等高危命令行"),
     "NET-303": RuleMeta("NET-303", "新增监听端口", "medium", "network", "检测到新增监听端口"),
+    "NET-304": RuleMeta("NET-304", "关键监听端口丢失", "high", "network", "用户声明的关键监听端口连续两次扫描缺失，服务可能已停止监听"),
+    "NET-305": RuleMeta("NET-305", "关键监听端口恢复", "info", "network", "此前丢失的关键监听端口已恢复监听"),
     "FW-401": RuleMeta("FW-401", "Fail2ban 封禁/解封", "medium", "firewall", "Fail2ban 触发封禁或解封动作"),
     "FW-402": RuleMeta("FW-402", "防火墙高频拦截", "medium", "firewall", "UFW / nftables / iptables 短时间高频拦截，疑似端口扫描"),
     "WEB-401": RuleMeta("WEB-401", "Web 敏感路径探测", "medium", "web", "Caddy / Nginx 捕获对 .env、.git、wp-login、phpmyadmin 等敏感路径扫描"),
@@ -349,7 +353,13 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
     elif rule == "SSH-102":
         method = {"publickey": "公钥", "password": "密码"}.get(_text(raw.get("method")), _text(raw.get("method")))
         summary = f"账号 {target} 已通过 SSH 认证" + (f"，使用{method}登录。" if method else "。")
-        steps = ["核对登录时间、来源和密钥指纹，确认是谁登录。", "若非本人或授权操作，检查会话和新增公钥，撤销泄露的凭据。"]
+        corr = raw.get("correlated_brute_force")
+        if isinstance(corr, dict) and type(corr.get("prior_explicit_fails")) is int and corr["prior_explicit_fails"] > 0:
+            title = f"疑似爆破后 SSH 登录成功 · {target}"
+            summary += f" 此前 15 分钟内同源存在 {corr['prior_explicit_fails']} 次明确认证失败，请立即核实是否为暴力破解成功。"
+            steps = ["立即核实该会话是否为本人操作，排查活跃 SSH 会话及新植入公钥。", "如非授权登录，立即断开会话、修改密码并轮换密钥。"]
+        else:
+            steps = ["核对登录时间、来源和密钥指纹，确认是谁登录。", "若非本人或授权操作，检查会话和新增公钥，撤销泄露的凭据。"]
     elif rule == "PRIV-103":
         summary = _privilege_summary(raw, target)
         steps = ["核对账号、完整命令和执行时间，查看是否由计划任务或监控服务触发。", "若来源不明，追查同一时段的登录和权限变更。"]
@@ -384,6 +394,12 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
     elif rule == "NET-303":
         summary = f"新增监听端口 {target}，进程为 {_text(raw.get('process')) or '未知'}。能否从公网访问还需核实。"
         steps = ["核对监听地址和所属服务。", "若无需对外开放，检查服务绑定地址与防火墙放行范围。"]
+    elif rule == "NET-304":
+        summary = f"关键监听端口 {target} 连续扫描未检测到监听" + ("（最新扫描已恢复）。" if gone else "，对应服务可能已停止或崩溃。")
+        steps = ["核对对应服务运行状态与系统日志。", "确认服务是否意外退出、配置变更或被防火墙/端口占用阻断。"]
+    elif rule == "NET-305":
+        summary = f"关键监听端口 {target} 已恢复监听。"
+        steps = ["确认服务功能正常，并回顾中断期间的日志。"]
     elif rule == "FW-401":
         action = {"ban": "封禁", "unban": "解封"}.get(_text(raw.get("action")).lower())
         if action:
@@ -409,12 +425,39 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
     elif rule == "DOCK-502":
         state = _text(raw.get("state"))
         status = _text(raw.get("status"))
-        if state or (event.get("severity") == "info" and not status.startswith("Exited")):
+        event_kind = _text(raw.get("event_kind"))
+        if event_kind == "auto_restart":
+            delta = raw.get("restart_delta")
+            rc = raw.get("restart_count")
+            title = f"检测到容器自动重启: {target}"
+            summary = f"检测到容器 {target} 发生自动重启" + (f"（重启次数 +{delta}，累计 {rc} 次）" if type(delta) is int else "") + "，退出原因未知（容器已重新运行）。"
+            steps = ["运行下方 docker logs --tail 50 命令检查重启前的容器日志。", "核对容器健康检查、内存限制及重启策略。"]
+        elif not event_kind and event.get("severity") == "info" and state:
+            summary = f"发现新容器 {target}，" + ("已启动" if state == "running" else "状态 " + state)
+            steps = ["核对部署记录、镜像来源和开放端口。"]
+        elif event_kind == "abnormal_exit" or status.startswith("Exited") or event.get("severity") == "medium":
+            exit_code = raw.get("exit_code")
+            oom = raw.get("oom_killed")
+            err_kind = _text(raw.get("error_kind"))
+            err_labels = {"oom": "内存不足", "permission": "权限错误", "not_found": "文件或命令不存在",
+                          "mount_error": "挂载异常", "runtime_error": "运行时错误"}
+            parts = []
+            if type(exit_code) is int:
+                parts.append(f"退出码 {exit_code}")
+            if oom is True:
+                parts.append("OOMKilled=true（触发内核内存杀手）")
+            elif exit_code == 137:
+                parts.append("收到 SIGKILL（OOMKilled 未置位，不直接断言 OOM）")
+            if err_kind and err_kind in err_labels:
+                parts.append(f"错误分类: {err_labels[err_kind]}")
+            elif err_kind == "unknown":
+                parts.append("存在运行时错误（请本地排查）")
+            detail = "，".join(parts) or status or "退出原因待核实"
+            summary = f"容器 {target} 异常退出（{detail}）。"
+            steps = ["运行下方 docker logs --tail 50 命令查看容器退出前日志。", "检查退出码、内存限制、配置与依赖服务，再决定是否重启。"]
+        elif state or event.get("severity") == "info":
             summary = f"发现新容器 {target}，" + ("已启动" if state == "running" else "状态 " + (state or "未记录"))
             steps = ["核对部署记录、镜像来源和开放端口。"]
-        elif status.startswith("Exited") or event.get("severity") == "medium":
-            summary = f"容器 {target} 异常退出，{status or '退出原因待核实'}。"
-            steps = ["核对退出码和容器日志。", "检查内存限制、配置和依赖服务，再决定是否重启。"]
         else:
             summary = f"容器 {target} 状态发生变化，具体状态待核实。"
             steps = ["查看容器状态和近期日志，核对部署记录。"]
@@ -443,8 +486,13 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
         summary = f"{source} 日志可能不完整（{path or '路径未知'}）。" + event.get("summary", "")
         steps = ["查原始日志，补查该时段的活动。", "检查采集权限、日志量和采集器恢复情况。"]
     elif rule == "HUB-900":
-        summary = "看板管理员登录成功。" + ("该来源 IP 首次出现。" if raw.get("is_new_ip") is True else "")
-        steps = ["核对登录时间、来源 IP 和设备。", "若非本人操作，退出陌生会话并更换看板密码。"]
+        if raw.get("via_recovery") is True:
+            title = "管理员使用恢复码登录看板"
+            summary = "管理员通过单次恢复码登录看板（受限恢复会话，需重新绑定两步验证）。" + ("该来源 IP 首次出现。" if raw.get("is_new_ip") is True else "")
+            steps = ["确认是否为本人发起的 2FA 恢复操作。", "若非本人操作，立即在宿主机通过 CLI 重新核查会话并修改密码。"]
+        else:
+            summary = "看板管理员登录成功。" + ("该来源 IP 首次出现。" if raw.get("is_new_ip") is True else "")
+            steps = ["核对登录时间、来源 IP 和设备。", "若非本人操作，退出陌生会话并更换看板密码。"]
     elif rule == "HUB-901":
         summary = f"看板登录累计失败 {count} 次，触发了看板自身的登录限制。"
         steps = ["检查是否为自己的设备反复输错密码。", "查看同期看板登录成功记录，核对陌生来源。"]
@@ -518,8 +566,9 @@ def build_remediation_commands(event: Dict[str, Any], *, include_mutations: bool
         name = _safe_name(raw.get("name") or target)
         check("核对容器状态", "docker ps -a")
         if name:
+            check("查看容器最近 50 行日志（人工排查）", f"docker logs --tail 50 -- {name}")
             check("核对容器权限、挂载与退出状态",
-                  "docker inspect --format '{{.HostConfig.Privileged}} {{.Mounts}} {{.State.Status}} {{.State.ExitCode}}' " + name)
+                  "docker inspect --format '{{.HostConfig.Privileged}} {{.Mounts}} {{.State.Status}} {{.State.ExitCode}} {{.State.OOMKilled}} {{.RestartCount}}' " + name)
     elif category == "service":
         if addr:
             check("核查该 IP 当前连接状态", f"sudo ss -tunap | grep -F {shlex.quote(str(addr))}")

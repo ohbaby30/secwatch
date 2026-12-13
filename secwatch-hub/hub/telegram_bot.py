@@ -1,5 +1,7 @@
 """Outbound Telegram long polling for Hub alerts and operator queries."""
 
+from __future__ import annotations
+
 from functools import partial
 import json
 import logging

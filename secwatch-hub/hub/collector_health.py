@@ -4,7 +4,7 @@ CORE = ("ssh", "fim", "proc", "network")
 COLLECTORS = CORE + ("docker", "web", "firewall", "frp")
 REASONS = ("", "permission_denied", "io_error", "not_installed", "not_configured", "source_missing",
            "truncated", "command_timeout", "command_failed", "incomplete", "hash_pending", "cursor_reset", "invalid")
-RULES = {"PROC-301": "proc", "PROC-302": "proc", "DOCK-501": "docker"}
+RULES = {"PROC-301": "proc", "PROC-302": "proc", "DOCK-501": "docker", "NET-304": "network"}
 
 
 def _timestamp(value, now):

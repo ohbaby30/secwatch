@@ -562,8 +562,18 @@
       <input id="login-pass" class="input" type="password" autocomplete="current-password" required>
     </div>
     <div id="login-totp-wrap" class="field hidden">
-      <label for="login-totp">两步验证码（6 位动态码）</label>
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
+        <label for="login-totp" style="margin:0">两步验证码（6 位动态码）</label>
+        <button id="btn-use-recovery" class="btn btn-sm" type="button" style="padding:2px 7px;font-size:11px">改用恢复码</button>
+      </div>
       <input id="login-totp" class="input mono" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="输入认证器 6 位数字">
+    </div>
+    <div id="login-recovery-wrap" class="field hidden">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
+        <label for="login-recovery" style="margin:0">一次性恢复码（登录后需重绑 2FA）</label>
+        <button id="btn-use-totp" class="btn btn-sm" type="button" style="padding:2px 7px;font-size:11px">返回动态码</button>
+      </div>
+      <input id="login-recovery" class="input mono" type="text" autocomplete="off" placeholder="如 XXXX-XXXX-XXXX-...">
     </div>
     <button class="btn btn-primary" style="width:100%;margin-top:4px" type="submit">登录看板</button>
   </form>
@@ -632,7 +642,7 @@
             <option value="external">扫描与登录 · 24h</option><option value="local">本机操作 · 24h</option><option value="all">全部事件 · 不限时间</option>
           </select></div>
           <div class="fx-line fx-bar fx-summary"><span class="fx-count">近 24 小时事件趋势<br><small>橙色为高危及严重</small></span><svg id="fx-trend" viewBox="0 0 320 110" width="48%" height="60" aria-label="24 小时事件趋势"></svg></div>
-          <div class="fx-bar"><input class="input" id="fx-q" type="search" aria-label="搜索事件" placeholder="搜索 IP、规则、原始摘要或对象"></div>
+          <div class="fx-bar" style="display:flex;gap:8px;align-items:center"><input class="input" id="fx-q" type="search" aria-label="搜索事件" placeholder="搜索 IP、规则、原始摘要或对象"><button class="btn btn-sm" id="fx-batch-resolve" type="button" title="仅处理本页仍为待审核的事件">本页批量已处理</button></div>
           <div id="fx-events" class="fx-list"></div>
           <div class="fx-foot">同源提示仅看本页同节点前后 30 分钟。相同 IP 不代表同一人，点开查看完整线索。</div>
           <div class="fx-line fx-foot"><button class="btn btn-sm" id="fx-prev">上一页</button><span id="fx-total"></span><button class="btn btn-sm" id="fx-next">下一页</button></div>
@@ -752,6 +762,25 @@
           <div class="panel-head"><span style="font-weight:600">24h 主要事件来源 IP</span><span class="muted">点击筛选</span></div>
           <div id="top-ips-list" class="side-body"></div>
         </div>
+
+        <div class="panel">
+          <div class="panel-head">
+            <span style="font-weight:600">跨节点异常 IP 聚合</span>
+            <div style="display:flex;gap:4px;align-items:center">
+              <select id="cn-window" class="select" style="width:auto;padding:2px 6px;font-size:11px"><option value="24h">24h</option><option value="7d">7d</option></select>
+              <select id="cn-min-nodes" class="select" style="width:auto;padding:2px 6px;font-size:11px"><option value="2">≥2台</option><option value="3">≥3台</option></select>
+              <button id="btn-cn-load" class="btn btn-sm" type="button">查询</button>
+            </div>
+          </div>
+          <div id="cn-ips-list" class="side-body"><div class="muted">点击「查询」按需聚合跨多台服务器的异常来源 IP。</div></div>
+          <div id="cn-export-bar" class="panel-head hidden" style="border-top:1px solid var(--border);border-bottom:none;padding:8px 14px">
+            <span id="cn-meta" class="muted"></span>
+            <div style="display:flex;gap:6px">
+              <a id="cn-export-txt" class="btn btn-sm" href="#" download>导出 TXT</a>
+              <a id="cn-export-csv" class="btn btn-sm" href="#" download>导出 CSV</a>
+            </div>
+          </div>
+        </div>
       </aside>
     </section>
   </main>
@@ -819,6 +848,7 @@
       <button class="tab-btn" data-tab="whitelist" type="button">白名单规则</button>
       <button class="tab-btn" data-tab="notify" type="button">告警推送</button>
       <button class="tab-btn" data-tab="account" type="button">账号安全</button>
+      <button class="tab-btn" data-tab="diag" type="button">系统诊断</button>
     </div>
     <div class="modal-body">
       <!-- Tab: Nodes -->
@@ -948,7 +978,16 @@
               </div>
             </div>
             <div id="twofa-on-box" class="hidden">
-              <div class="muted" style="margin-bottom:10px">两步验证已保护当前管理员账号。如需关闭，请核验当前密码与动态码：</div>
+              <div class="muted" style="margin-bottom:8px">两步验证已保护当前管理员账号。剩余可用一次性恢复码：<strong id="twofa-rc-count" class="mono">—</strong> 个。</div>
+              <form id="form-2fa-regen" style="margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--border)">
+                <div class="muted" style="margin-bottom:6px">重新生成 10 个新恢复码（旧恢复码将全部失效）：</div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:6px">
+                  <input id="twofa-regen-pw" class="input" type="password" placeholder="当前密码" required>
+                  <input id="twofa-regen-code" class="input mono" type="text" inputmode="numeric" maxlength="6" placeholder="6 位动态码" required>
+                </div>
+                <button class="btn btn-sm" type="submit">重新生成恢复码</button>
+              </form>
+              <div class="muted" style="margin-bottom:8px">如需关闭两步验证，请核验当前密码与动态码：</div>
               <form id="form-2fa-disable">
                 <div class="field"><input id="twofa-dis-pw" class="input" type="password" placeholder="当前密码" required></div>
                 <div class="field"><input id="twofa-dis-code" class="input mono" type="text" inputmode="numeric" maxlength="6" placeholder="当前 6 位动态码" required></div>
@@ -962,6 +1001,65 @@
           <div style="font-weight:600;margin-bottom:8px">历史登录记录（最近 50 条）</div>
           <div id="login-history-list" style="max-height:240px;overflow-y:auto"></div>
         </div>
+      </div>
+
+      <!-- Tab: Diagnostics -->
+      <div id="tab-diag" class="hidden">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+          <span class="muted">按需读取各节点采集器健康矩阵与近 24 小时采集缺口（无后台轮询开销）</span>
+          <button id="btn-diag-refresh" class="btn btn-sm" type="button">刷新诊断</button>
+        </div>
+        <div id="diag-summary" class="muted" style="margin-bottom:10px"></div>
+        <div id="diag-matrix"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Mandatory Recovery Rebind Modal -->
+<div id="recovery-rebind-backdrop" class="modal-backdrop hidden" style="z-index:80">
+  <div class="modal" style="max-width:480px">
+    <div class="drawer-head">
+      <strong>恢复码受限会话 · 强制重新绑定 2FA</strong>
+      <button id="btn-rebind-logout" class="btn btn-sm" type="button">退出登录</button>
+    </div>
+    <div class="modal-body">
+      <div class="err-box" style="background:var(--high-soft);color:var(--high);border-color:rgba(249,115,22,0.4)">您正通过一次性恢复码登录。当前会话受限，完成新验证器绑定前无法访问看板数据。</div>
+      <div id="rebind-err" class="err-box hidden"></div>
+      <form id="form-rebind-start">
+        <div class="field">
+          <label for="rebind-pw">第 1 步：验证当前管理员密码以生成新 2FA 密钥</label>
+          <input id="rebind-pw" class="input" type="password" autocomplete="current-password" required>
+        </div>
+        <button class="btn btn-primary" type="submit">验证密码并生成新密钥</button>
+      </form>
+      <div id="rebind-step2" class="cmd-card hidden" style="margin-top:14px">
+        <div class="cmd-top"><strong>第 2 步：用新认证器扫码并输入 6 位动态码</strong><button id="btn-copy-rebind-secret" class="btn btn-sm" type="button">复制密钥</button></div>
+        <img id="rebind-qr-img" alt="新 2FA 二维码" style="width:176px;height:176px;border-radius:8px;border:1px solid var(--border);background:#fff;display:block;margin:8px auto 10px" class="hidden">
+        <div id="rebind-qr-hint" class="muted hidden" style="text-align:center;margin:8px 0"></div>
+        <div class="muted" style="text-align:center;margin-bottom:8px">手动密钥: <span id="rebind-secret-txt" class="mono"></span></div>
+        <form id="form-rebind-confirm" style="display:flex;gap:8px">
+          <input id="rebind-code" class="input mono" type="text" inputmode="numeric" maxlength="6" placeholder="输入新 6 位动态码" required>
+          <button class="btn btn-primary btn-sm" type="submit">确认重绑</button>
+        </form>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- One-time Recovery Codes Modal -->
+<div id="recovery-codes-backdrop" class="modal-backdrop hidden" style="z-index:85">
+  <div class="modal" style="max-width:480px">
+    <div class="drawer-head">
+      <strong>请立即保存 2FA 恢复码（仅展示一次）</strong>
+    </div>
+    <div class="modal-body">
+      <div class="muted" style="margin-bottom:10px">每个恢复码仅可使用一次。当您丢失认证器设备时，可用恢复码登录并强制重新绑定 2FA。请妥善离线保存，关闭后将无法再次查看明文。</div>
+      <pre id="rc-list-box" class="pre-box" style="max-height:240px;font-size:12px;line-height:1.7"></pre>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:12px;flex-wrap:wrap">
+        <button id="btn-rc-copy" class="btn btn-sm" type="button">复制全部</button>
+        <button id="btn-rc-download" class="btn btn-sm" type="button">下载 .txt</button>
+        <button id="btn-rc-done" class="btn btn-sm btn-primary" type="button">我已妥善保存</button>
       </div>
     </div>
   </div>
@@ -1084,8 +1182,16 @@
       if (controller) init.signal = controller.signal;
       resp = await fetch(url, init);
       if (resp.status === 401 && url !== "/api/auth/login" && sessionVersion === state.sessionVersion) {
+        let errData = null;
+        try { errData = await resp.json(); } catch {}
+        if (errData && errData.password_invalid === true) {
+          const error = new Error(errData.error || "当前密码错误");
+          error.status = 401;
+          error.passwordInvalid = true;
+          throw error;
+        }
         showLogin();
-        throw new Error("未登录");
+        throw new Error((errData && errData.error) || "未登录");
       }
       data = await resp.json();
       if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("数据格式异常");
@@ -1097,9 +1203,30 @@
       const error = new Error(data.error || `请求失败 (${resp.status})`);
       error.status = resp.status;
       error.totpRequired = data.totp_required === true;
+      error.recoveryRebindRequired = data.recovery_rebind_required === true;
       throw error;
     }
     return data;
+  }
+
+  let _rcDoneCallback = null;
+  function showRecoveryCodes(codes, onDone = null) {
+    _rcDoneCallback = typeof onDone === "function" ? onDone : null;
+    $("rc-list-box").textContent = (codes || []).join("\n");
+    $("recovery-codes-backdrop").classList.remove("hidden");
+  }
+
+  function showRecoveryRebind() {
+    state.appActive = false;
+    if (state.sse) { state.sse.close(); state.sse = null; }
+    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    $("login-screen").classList.add("hidden");
+    $("app-screen").classList.add("hidden");
+    $("rebind-err").classList.add("hidden");
+    $("rebind-step2").classList.add("hidden");
+    $("rebind-pw").value = "";
+    $("rebind-code").value = "";
+    $("recovery-rebind-backdrop").classList.remove("hidden");
   }
 
   function showLogin() {
@@ -1114,12 +1241,14 @@
     if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
     $("drawer-backdrop").classList.add("hidden");
     $("modal-backdrop").classList.add("hidden");
+    $("recovery-rebind-backdrop").classList.add("hidden");
+    $("login-recovery-wrap").classList.add("hidden");
     state.currentEvent = null;
     parkTrafficBox(true);
     hideInstallCmd();
     clearTotpSetup();
-    for (const id of ["twofa-dis-pw", "twofa-dis-code", "login-totp", "n-tg-token", "n-webhook", "pw-old", "pw-new"]) {
-      $(id).value = "";
+    for (const id of ["twofa-dis-pw", "twofa-dis-code", "twofa-regen-pw", "twofa-regen-code", "login-totp", "login-recovery", "rebind-pw", "rebind-code", "n-tg-token", "n-webhook", "pw-old", "pw-new"]) {
+      if ($(id)) $(id).value = "";
     }
     $("app-screen").classList.add("hidden");
     $("login-screen").classList.remove("hidden");
@@ -1992,9 +2121,19 @@
     $("d-title").textContent = ev.display_title || ev.title;
     $("d-node").textContent = `${ev.node_name || ev.node_id} (${ev.node_id})`;
     $("d-time").textContent = fmtTime(ev.ts);
-    $("d-sev").innerHTML = `<span class="badge sev-${esc(ev.severity)}">${esc(severityLabel(ev.severity))}</span>`;
+    const corrBadge = (ev.raw && ev.raw.correlated_brute_force)
+      ? ' <span class="badge sev-critical">同源爆破后登录</span>' : "";
+    $("d-sev").innerHTML = `<span class="badge sev-${esc(ev.severity)}">${esc(severityLabel(ev.severity))}</span>${corrBadge}`;
     $("d-status").textContent = ev.status_badge || (ev.status === "open" ? "待审核" : (ev.status === "resolved" ? "已处理" : "已忽略"));
-    $("d-ip").textContent = ev.src_ip || "-";
+    if (ev.src_ip && !(ev.geo && ev.geo.is_private)) {
+      const ipEnc = encodeURIComponent(ev.src_ip);
+      $("d-ip").innerHTML = `${esc(ev.src_ip)} <span class="muted" style="margin-left:6px">` +
+        `<a href="https://www.abuseipdb.com/check/${ipEnc}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">AbuseIPDB</a> · ` +
+        `<a href="https://www.virustotal.com/gui/ip-address/${ipEnc}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">VirusTotal</a> · ` +
+        `<a href="https://ipinfo.io/${ipEnc}" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">ipinfo</a></span>`;
+    } else {
+      $("d-ip").textContent = ev.src_ip || "-";
+    }
     $("d-geo").textContent = fmtGeo(ev.geo) || "-";
     $("d-target").textContent = ev.target || "-";
     $("d-summary").textContent = ev.display_summary || ev.summary || "-";
@@ -2353,6 +2492,9 @@
     $("twofa-badge").className = `badge ${enabled ? "st-resolved" : "st-ignored"}`;
     $("twofa-off-box").classList.toggle("hidden", enabled);
     $("twofa-on-box").classList.toggle("hidden", !enabled);
+    if ($("twofa-rc-count")) {
+      $("twofa-rc-count").textContent = String(st.recovery_codes_remaining ?? 0);
+    }
     clearTotpSetup();
 
     const rows = hist.history || [];
@@ -2375,24 +2517,45 @@
   }
 
   // Event Bindings
+  $("btn-use-recovery").addEventListener("click", () => {
+    $("login-totp").value = "";
+    $("login-totp-wrap").classList.add("hidden");
+    $("login-recovery-wrap").classList.remove("hidden");
+    $("login-recovery").focus();
+  });
+  $("btn-use-totp").addEventListener("click", () => {
+    $("login-recovery").value = "";
+    $("login-recovery-wrap").classList.add("hidden");
+    $("login-totp-wrap").classList.remove("hidden");
+    $("login-totp").focus();
+  });
+
   $("login-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     $("login-error").classList.add("hidden");
+    const useRecovery = !$("login-recovery-wrap").classList.contains("hidden");
     try {
-      await api("/api/auth/login", {
+      const res = await api("/api/auth/login", {
         method: "POST",
         body: JSON.stringify({
           username: $("login-user").value.trim(),
           password: $("login-pass").value,
-          totp_code: $("login-totp").value.trim(),
+          totp_code: useRecovery ? "" : $("login-totp").value.trim(),
+          recovery_code: useRecovery ? $("login-recovery").value.trim() : "",
         }),
       });
       $("login-pass").value = "";
       $("login-totp").value = "";
+      $("login-recovery").value = "";
       $("login-totp-wrap").classList.add("hidden");
-      await showApp();
+      $("login-recovery-wrap").classList.add("hidden");
+      if (res && res.via_recovery) {
+        showRecoveryRebind();
+      } else {
+        await showApp();
+      }
     } catch (err) {
-      if (err.totpRequired) {
+      if (err.totpRequired && $("login-recovery-wrap").classList.contains("hidden")) {
         $("login-totp-wrap").classList.remove("hidden");
         $("login-totp").focus();
       }
@@ -2556,21 +2719,52 @@
     state.batchSaving = true;
     syncEventSelection();
     let updated = 0;
+    let skipped = 0;
+    const expectedStatus = $("f-status").value === "open" ? "open" : "";
     try {
       for (let start = 0; start < ids.length; start += 500) {
         const batch = ids.slice(start, start + 500);
+        const payload = { ids: batch, status: "resolved" };
+        if (expectedStatus) payload.expected_status = expectedStatus;
         const res = await api("/api/events/batch-status", {
-          method: "POST", body: JSON.stringify({ ids: batch, status: "resolved" }),
+          method: "POST", body: JSON.stringify(payload),
         });
-        updated += res.updated;
+        updated += Number(res.updated || 0);
+        skipped += Number(res.skipped || 0);
         for (const id of batch) state.selectedEventIds.delete(id);
       }
-      showToast(`已标记 ${updated} 条为已处理`);
+      showToast(skipped > 0 ? `已标记 ${updated} 条为已处理，跳过 ${skipped} 条已变更记录` : `已标记 ${updated} 条为已处理`);
     } catch (err) {
       showToast(err.message);
     } finally {
       state.batchSaving = false;
       syncEventSelection();
+      scheduleRefresh();
+    }
+  });
+
+  $("fx-batch-resolve").addEventListener("click", async () => {
+    if (state.batchSaving) return;
+    const ids = [...$("fx-events").querySelectorAll('[data-fx-id][data-risk]:not([data-risk=""])')]
+      .map((el) => Number(el.dataset.fxId))
+      .filter((id) => Number.isSafeInteger(id) && id > 0);
+    if (!ids.length) { showToast("本页暂无待审核事件"); return; }
+    if (!window.confirm(`确认将本页 ${ids.length} 条待审核事件批量标记为已处理？`)) return;
+    state.batchSaving = true;
+    $("fx-batch-resolve").disabled = true;
+    try {
+      const res = await api("/api/events/batch-status", {
+        method: "POST",
+        body: JSON.stringify({ ids, status: "resolved", expected_status: "open" }),
+      });
+      const updated = Number(res.updated || 0);
+      const skipped = Number(res.skipped || 0);
+      showToast(skipped > 0 ? `已标记 ${updated} 条为已处理，跳过 ${skipped} 条已变更记录` : `已标记 ${updated} 条为已处理`);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      state.batchSaving = false;
+      $("fx-batch-resolve").disabled = false;
       scheduleRefresh();
     }
   });
@@ -2612,10 +2806,11 @@
       $("modal-backdrop").querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
       btn.classList.add("active");
       const tab = btn.getAttribute("data-tab");
-      ["nodes", "whitelist", "notify", "account"].forEach((t) => {
+      ["nodes", "whitelist", "notify", "account", "diag"].forEach((t) => {
         $(`tab-${t}`).classList.toggle("hidden", t !== tab);
       });
       if (tab === "account") loadAccountSecurity();
+      if (tab === "diag") loadDiagnostics();
     });
   });
 
@@ -2652,7 +2847,7 @@
   $("form-2fa-enable").addEventListener("submit", async (e) => {
     e.preventDefault();
     try {
-      await api("/api/auth/2fa/enable", {
+      const res = await api("/api/auth/2fa/enable", {
         method: "POST",
         body: JSON.stringify({
           code: $("twofa-enable-code").value.trim(),
@@ -2661,12 +2856,116 @@
       });
       $("twofa-enable-code").value = "";
       $("modal-backdrop").classList.add("hidden");
-      showLogin();
-      showToast("两步验证已开启，请重新登录");
+      if (Array.isArray(res.recovery_codes) && res.recovery_codes.length) {
+        state.appActive = false;
+        state.sessionVersion++;
+        clearTimeout(state.refreshTimer);
+        state.refreshTimer = null;
+        if (state.sse) { state.sse.close(); state.sse = null; }
+        if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+        showRecoveryCodes(res.recovery_codes, () => {
+          showLogin();
+          showToast("两步验证已开启，请重新登录");
+        });
+      } else {
+        showLogin();
+        showToast("两步验证已开启，请重新登录");
+      }
     } catch (err) {
       if (err.status === 409) clearTotpSetup();
       showToast(err.message);
     }
+  });
+
+  $("form-2fa-regen").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const res = await api("/api/auth/2fa/recovery-codes/regenerate", {
+        method: "POST",
+        body: JSON.stringify({
+          password: $("twofa-regen-pw").value,
+          code: $("twofa-regen-code").value.trim(),
+        }),
+      });
+      $("twofa-regen-pw").value = "";
+      $("twofa-regen-code").value = "";
+      showRecoveryCodes(res.recovery_codes || [], () => loadAccountSecurity());
+      showToast("已生成 10 个新恢复码，旧恢复码已失效");
+    } catch (err) {
+      showToast(err.message);
+    }
+  });
+
+  $("btn-rebind-logout").addEventListener("click", async () => {
+    await api("/api/auth/logout", { method: "POST" }).catch(() => {});
+    showLogin();
+  });
+  $("form-rebind-start").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("rebind-err").classList.add("hidden");
+    try {
+      const res = await api("/api/auth/2fa/recovery-rebind/start", {
+        method: "POST",
+        body: JSON.stringify({ password: $("rebind-pw").value }),
+      });
+      $("rebind-pw").value = "";
+      $("rebind-secret-txt").textContent = res.secret || "";
+      const img = $("rebind-qr-img");
+      const hint = $("rebind-qr-hint");
+      img.classList.toggle("hidden", !res.qr_svg);
+      if (res.qr_svg) img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(res.qr_svg);
+      else img.removeAttribute("src");
+      hint.textContent = res.qr_hint || "";
+      hint.classList.toggle("hidden", !res.qr_hint);
+      $("rebind-step2").classList.remove("hidden");
+      $("rebind-code").focus();
+    } catch (err) {
+      $("rebind-err").textContent = err.message;
+      $("rebind-err").classList.remove("hidden");
+    }
+  });
+  $("btn-copy-rebind-secret").addEventListener("click", async () => {
+    await navigator.clipboard.writeText($("rebind-secret-txt").textContent);
+    showToast("新 2FA 密钥已复制");
+  });
+  $("form-rebind-confirm").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("rebind-err").classList.add("hidden");
+    try {
+      const res = await api("/api/auth/2fa/recovery-rebind/confirm", {
+        method: "POST",
+        body: JSON.stringify({ code: $("rebind-code").value.trim() }),
+      });
+      $("rebind-code").value = "";
+      $("recovery-rebind-backdrop").classList.add("hidden");
+      showRecoveryCodes(res.recovery_codes || [], () => {
+        showLogin();
+        showToast("新 2FA 已绑定，请使用新动态码重新登录");
+      });
+    } catch (err) {
+      $("rebind-err").textContent = err.message;
+      $("rebind-err").classList.remove("hidden");
+    }
+  });
+  $("btn-rc-copy").addEventListener("click", async () => {
+    await navigator.clipboard.writeText($("rc-list-box").textContent);
+    showToast("恢复码已复制");
+  });
+  $("btn-rc-download").addEventListener("click", () => {
+    const blob = new Blob([$("rc-list-box").textContent + "\n"], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "secwatch-recovery-codes.txt";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  $("btn-rc-done").addEventListener("click", () => {
+    $("recovery-codes-backdrop").classList.add("hidden");
+    $("rc-list-box").textContent = "";
+    const cb = _rcDoneCallback;
+    _rcDoneCallback = null;
+    if (cb) cb();
   });
   $("form-2fa-disable").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -2811,10 +3110,101 @@
     }
   });
 
+  async function loadCrossNodeIps() {
+    const win = $("cn-window").value;
+    const minNodes = $("cn-min-nodes").value;
+    const box = $("cn-ips-list");
+    const btn = $("btn-cn-load");
+    btn.disabled = true;
+    box.innerHTML = '<div class="muted">查询中…</div>';
+    try {
+      const qs = `window=${encodeURIComponent(win)}&min_nodes=${encodeURIComponent(minNodes)}`;
+      const data = await api(`/api/analytics/cross-node-ips?${qs}`);
+      const items = data.items || [];
+      $("cn-export-txt").href = `/api/analytics/cross-node-ips/export?${qs}&format=txt`;
+      $("cn-export-csv").href = `/api/analytics/cross-node-ips/export?${qs}&format=csv`;
+      $("cn-meta").textContent = `${items.length} 个 IP${data.truncated ? "（已截断前 200）" : ""}${data.cached ? " · 缓存" : ""}`;
+      $("cn-export-bar").classList.toggle("hidden", !items.length);
+      if (!items.length) {
+        box.innerHTML = `<div class="muted">近 ${esc(win)} 内暂无跨 ≥${esc(minNodes)} 台主机的异常来源 IP</div>`;
+        return;
+      }
+      box.innerHTML = items.slice(0, 30).map((item) => `
+        <div class="list-item list-item-clickable" data-cn-ip="${esc(item.ip)}">
+          <div class="list-main">
+            <div class="mono">${esc(item.ip)} <span class="badge sev-${esc(item.max_severity || "medium")}">波及 ${item.node_count} 台</span></div>
+            <div class="muted">${esc(fmtGeo(item) || "未知归属")} · ${esc((item.rules || []).slice(0, 3).join(", "))}</div>
+          </div>
+          <span class="badge sev-high" style="flex-shrink:0">×${item.hits}</span>
+        </div>
+      `).join("");
+      box.querySelectorAll("[data-cn-ip]").forEach((el) => {
+        el.addEventListener("click", () => {
+          const ip = el.getAttribute("data-cn-ip") || "";
+          $("view-tabs").querySelectorAll("[data-view]").forEach((b) => {
+            b.classList.toggle("active", b.getAttribute("data-view") === "all");
+          });
+          state.viewRuleIds = "";
+          state.selectedNodeId = "";
+          $("f-node").value = "";
+          $("btn-clear-node").classList.add("hidden");
+          $("f-sev").value = "";
+          $("f-cat").value = "";
+          $("f-rule").value = "";
+          $("f-status").value = "";
+          $("f-q").value = ip;
+          state.offset = 0;
+          clearEventSelection();
+          loadEvents();
+          showToast(`已按跨节点 IP 筛选: ${ip}`);
+        });
+      });
+    } catch (err) {
+      box.innerHTML = `<div class="muted" style="color:var(--critical)">${esc(err.message)}</div>`;
+      $("cn-export-bar").classList.add("hidden");
+    } finally {
+      btn.disabled = false;
+    }
+  }
+  $("btn-cn-load").addEventListener("click", loadCrossNodeIps);
+
+  async function loadDiagnostics() {
+    const box = $("diag-matrix");
+    const sum = $("diag-summary");
+    box.innerHTML = '<div class="muted">读取中…</div>';
+    try {
+      const [nodesData, gapsData] = await Promise.all([
+        api("/api/nodes"),
+        api("/api/events?rule_id=AGENT-801&since_hours=24&limit=20"),
+      ]);
+      const nodes = nodesData.nodes || [];
+      const online = nodes.filter((n) => n.status === "online").length;
+      sum.textContent = `Hub v${nodesData.hub_version || "-"} · 最新 Agent v${nodesData.latest_agent_version || "-"} · 在线 ${online}/${nodes.length} 台 · 近 24h 采集缺口 ${gapsData.total || 0} 条`;
+      if (!nodes.length) {
+        box.innerHTML = '<div class="muted">暂无节点</div>';
+        return;
+      }
+      box.innerHTML = nodes.map((n) => {
+        const ch = n.collector_health || {};
+        const items = Object.entries(ch).map(([k, v]) => {
+          const cls = v.degraded ? "sev-high" : (v.status === "ok" ? "st-resolved" : "st-ignored");
+          return `<span class="badge ${cls}" style="margin:2px">${esc(k)}: ${esc(v.status)}${v.reason ? " (" + esc(v.reason) + ")" : ""}</span>`;
+        }).join("");
+        return `<div class="cmd-card"><div class="cmd-top"><strong>#${esc(n.seq || "-")} ${esc(n.name)} (${esc(n.status)})</strong><span class="mono">Agent ${esc(n.agent_version || "-")} · 覆盖: ${esc(n.coverage_state || "unknown")}</span></div><div>${items || '<span class="muted">暂无采集器健康上报</span>'}</div></div>`;
+      }).join("");
+    } catch (err) {
+      box.innerHTML = `<div class="muted" style="color:var(--critical)">${esc(err.message)}</div>`;
+    }
+  }
+  $("btn-diag-refresh").addEventListener("click", loadDiagnostics);
+
   // Init
   setLayout(localStorage.getItem(focusKey) === "focus");
   applyThemeMode(state.themeMode);
-  api("/api/auth/me").then(() => showApp()).catch(() => showLogin());
+  api("/api/auth/me").then((me) => {
+    if (me && me.via_recovery) showRecoveryRebind();
+    else showApp();
+  }).catch(() => showLogin());
 })();
 </script>
 </body>

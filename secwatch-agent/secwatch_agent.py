@@ -31,7 +31,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "2.3.5"
+AGENT_VERSION = "3.0.0"
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
 MAX_FIM_SCAN_BYTES = 8 * 1024 * 1024
@@ -39,6 +39,8 @@ MAX_EVENTS_PER_REQUEST = 200
 MAX_EVENT_BATCH_BYTES = 1024 * 1024
 MAX_LOG_LINE_BYTES = 64 * 1024
 MAX_LOG_COMMAND_BYTES = 2 * 1024 * 1024
+MAX_SSH_IP_SLOTS = 2000
+MAX_SSH_USERS_PER_IP = 10
 JOURNAL_FAILURE_LIMIT = 3
 JOURNAL_RECOVERY_SECONDS = 15 * 60
 CURSOR_PRUNE_INTERVAL = 3600
@@ -126,6 +128,26 @@ RE_FRPC_LOGIN_FAIL = re.compile(r"(?:login to server failed|connect to server er
 RE_FRPC_START_PROXY = re.compile(r"\[([^\]]+)\]\s+start proxy success", re.IGNORECASE)
 
 
+def parse_critical_ports(raw: str) -> Tuple[Tuple[str, int], ...]:
+    """Parse comma-separated critical listening ports such as tcp/22,tcp/443,udp/51820."""
+    seen: Set[Tuple[str, int]] = set()
+    result: List[Tuple[str, int]] = []
+    for item in (raw or "").split(","):
+        token = item.strip().lower()
+        if not token or "/" not in token:
+            continue
+        proto, port_s = token.split("/", 1)
+        proto = proto.strip()
+        port_s = port_s.strip()
+        if proto not in ("tcp", "udp") or not port_s.isdigit():
+            continue
+        port = int(port_s)
+        if 1 <= port <= 65535 and (proto, port) not in seen:
+            seen.add((proto, port))
+            result.append((proto, port))
+    return tuple(result)
+
+
 @dataclass
 class AgentConfig:
     hub_url: str
@@ -139,6 +161,7 @@ class AgentConfig:
     frp_logs: Tuple[str, ...] = ()
     watch_services: Tuple[str, ...] = DEFAULT_WATCH_SERVICES
     watch_ports: Tuple[int, ...] = ()
+    critical_ports: Tuple[Tuple[str, int], ...] = ()
     net_iface: str = ""
     insecure_tls: bool = False
     once: bool = False
@@ -162,6 +185,7 @@ class AgentConfig:
             item = item.strip()
             if item.isdigit():
                 watch_ports.append(int(item))
+        critical_ports = parse_critical_ports(os.environ.get("SECWATCH_CRITICAL_PORTS", ""))
         return cls(
             hub_url=os.environ.get("SECWATCH_HUB_URL", "").strip().rstrip("/"),
             token=os.environ.get("SECWATCH_TOKEN", "").strip(),
@@ -174,6 +198,7 @@ class AgentConfig:
             frp_logs=frp_logs,
             watch_services=tuple(merged_svcs),
             watch_ports=tuple(watch_ports),
+            critical_ports=critical_ports,
             net_iface=os.environ.get("SECWATCH_NET_IFACE", "").strip(),
             insecure_tls=os.environ.get("SECWATCH_INSECURE_TLS", "").lower() in {"1", "true", "yes"},
             once=os.environ.get("SECWATCH_ONCE", "").lower() in {"1", "true", "yes"},
@@ -491,16 +516,39 @@ def redact_fields(value: Any, node_secret: str = "") -> Any:
     return value
 
 
-def parse_ssh_auth_lines(lines: Iterable[str], now: Optional[int] = None) -> List[Dict[str, Any]]:
+def parse_ssh_auth_lines(
+    lines: Iterable[str],
+    now: Optional[int] = None,
+    *,
+    batch_source: str = "",
+    issues: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
     """Parse SSH/sudo/account log lines into structured events."""
     ts = now or int(time.time())
     events: List[Dict[str, Any]] = []
     ssh_fail_agg: Dict[str, Dict[str, Any]] = {}
+    truncated_stats = False
+    seq = 0
 
     for line in lines:
+        seq += 1
         m_acc = RE_SSH_ACCEPT.search(line)
         if m_acc:
             method, user, src_ip, fp = m_acc.groups()
+            raw_acc: Dict[str, Any] = {
+                "method": method,
+                "user": user,
+                "fingerprint": (fp or "").strip(),
+                "line": line[:400],
+            }
+            if batch_source:
+                cur_bucket = ssh_fail_agg.get(src_ip)
+                cur_reasons = cur_bucket["reasons"] if cur_bucket else {}
+                raw_acc["batch_seq"] = seq
+                raw_acc["batch_source"] = batch_source
+                raw_acc["prior_batch_explicit_fails"] = cur_bucket["explicit_fail_count"] if cur_bucket else 0
+                raw_acc["prior_batch_password_fails"] = cur_reasons.get("password_fail", 0)
+                raw_acc["prior_batch_pubkey_fails"] = cur_reasons.get("pubkey_fail", 0)
             events.append({
                 "rule_id": "SSH-102",
                 "ts": ts,
@@ -511,7 +559,7 @@ def parse_ssh_auth_lines(lines: Iterable[str], now: Optional[int] = None) -> Lis
                 "src_ip": src_ip,
                 "target": user,
                 "count": 1,
-                "raw": {"method": method, "user": user, "fingerprint": (fp or "").strip(), "line": line[:400]},
+                "raw": raw_acc,
             })
             continue
 
@@ -519,11 +567,36 @@ def parse_ssh_auth_lines(lines: Iterable[str], now: Optional[int] = None) -> Lis
         if m_fail:
             user, src_ip = m_fail["user"], m_fail["ip"]
             reason = next(k for k in ("password_fail", "pubkey_fail", "invalid_user", "auth_disconnect") if m_fail[k])
-            bucket = ssh_fail_agg.setdefault(src_ip, {"count": 0, "users": set(), "sample": line[:300], "reasons": {}})
+            bucket = ssh_fail_agg.get(src_ip)
+            if bucket is None:
+                if len(ssh_fail_agg) >= MAX_SSH_IP_SLOTS:
+                    truncated_stats = True
+                    continue
+                bucket = {
+                    "count": 0,
+                    "users": set(),
+                    "sample": line[:300],
+                    "reasons": {},
+                    "explicit_fail_count": 0,
+                    "first_fail_seq": None,
+                    "last_fail_seq": None,
+                    "users_truncated": False,
+                }
+                ssh_fail_agg[src_ip] = bucket
             reasons = bucket["reasons"]
             reasons[reason] = reasons.get(reason, 0) + 1
             bucket["count"] += 1
-            bucket["users"].add(user)
+            if reason in ("password_fail", "pubkey_fail"):
+                bucket["explicit_fail_count"] += 1
+                if bucket["first_fail_seq"] is None:
+                    bucket["first_fail_seq"] = seq
+                bucket["last_fail_seq"] = seq
+            if user not in bucket["users"]:
+                if len(bucket["users"]) < MAX_SSH_USERS_PER_IP:
+                    bucket["users"].add(user)
+                else:
+                    bucket["users_truncated"] = True
+                    truncated_stats = True
             continue
 
         m_sudo = RE_SUDO.search(line)
@@ -579,8 +652,24 @@ def parse_ssh_auth_lines(lines: Iterable[str], now: Optional[int] = None) -> Lis
                 "raw": {"operation": operation, "user": account, "line": redact_node_secret(line)[:400]},
             })
 
+    if truncated_stats and issues is not None and "truncated" not in issues:
+        issues.append("truncated")
+
     for src_ip, info in ssh_fail_agg.items():
-        users_list = sorted(info["users"])[:10]
+        users_list = sorted(info["users"])[:MAX_SSH_USERS_PER_IP]
+        raw_fail: Dict[str, Any] = {
+            "users": users_list,
+            "sample": info["sample"],
+            "reasons": info["reasons"],
+        }
+        if batch_source:
+            raw_fail["batch_source"] = batch_source
+            raw_fail["explicit_fail_count"] = info["explicit_fail_count"]
+            if info["first_fail_seq"] is not None:
+                raw_fail["first_fail_seq"] = info["first_fail_seq"]
+                raw_fail["last_fail_seq"] = info["last_fail_seq"]
+        if info["users_truncated"] or truncated_stats:
+            raw_fail["stats_truncated"] = True
         events.append({
             "rule_id": "SSH-101",
             "ts": ts,
@@ -591,7 +680,7 @@ def parse_ssh_auth_lines(lines: Iterable[str], now: Optional[int] = None) -> Lis
             "src_ip": src_ip,
             "target": ",".join(users_list),
             "count": info["count"],
-            "raw": {"users": users_list, "sample": info["sample"], "reasons": info["reasons"]},
+            "raw": raw_fail,
         })
 
     return events
@@ -783,7 +872,7 @@ def collect_ssh_auth(state: StateStore, max_lines: int, *, issues=None) -> List[
             if recovered:
                 events.append(_journal_recovery_event("journald"))
             lines = filter(None, map(_trusted_auth_line, records))
-            events.extend(parse_ssh_auth_lines(lines))
+            events.extend(parse_ssh_auth_lines(lines, batch_source="journald", issues=issues))
             return events
 
     # Fallback to /var/log/auth.log
@@ -815,7 +904,7 @@ def collect_ssh_auth(state: StateStore, max_lines: int, *, issues=None) -> List[
             "count": 1,
             "raw": {"limit": max_lines},
         })
-    events.extend(parse_ssh_auth_lines(lines))
+    events.extend(parse_ssh_auth_lines(lines, batch_source="/var/log/auth.log", issues=issues))
     return events
 
 
@@ -1223,16 +1312,27 @@ def scan_proc_anomalies(
     return events
 
 
+def _reset_critical_port_misses(state: StateStore) -> None:
+    """Reset pending miss counters on failed ss scans without clearing confirmed down states."""
+    crit_state = state.data.get("critical_ports")
+    if not isinstance(crit_state, dict):
+        return
+    for entry in crit_state.values():
+        if isinstance(entry, dict) and not entry.get("down"):
+            entry["miss"] = 0
+
+
 def collect_network_and_services(
     state: StateStore,
     config: AgentConfig,
     ss_stdout: Optional[str] = None,
     *, issues=None,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
-    """Collect listening ports, watched service visitors, and SVC-501 / NET-303 events."""
+    """Collect listening ports, watched service visitors, and SVC-501 / NET-303 / NET-304 / NET-305 events."""
     ts = int(time.time())
     if ss_stdout is None:
         if not shutil.which("ss"):
+            _reset_critical_port_misses(state)
             if issues is not None:
                 issues.append("not_installed")
             return [], [], []
@@ -1244,6 +1344,7 @@ def collect_network_and_services(
             return True
 
         if _stream_log_lines(["ss", "-tunap"], accept) != "ok":
+            _reset_critical_port_misses(state)
             if issues is not None:
                 issues.extend(("command_failed", "failed"))
             return [], [], []
@@ -1254,11 +1355,62 @@ def collect_network_and_services(
     )
     events: List[Dict[str, Any]] = []
 
-    # Detect new listening ports after initial baseline
+    # Critical listening port down/recovery detection (opt-in via SECWATCH_CRITICAL_PORTS)
+    crit_ports = tuple(getattr(config, "critical_ports", ()) or ())
+    crit_state: Dict[str, Dict[str, Any]] = state.data.setdefault("critical_ports", {})
+    configured_keys = {f"{proto}/{port}" for proto, port in crit_ports}
+    for stale_key in list(crit_state.keys()):
+        if stale_key not in configured_keys:
+            del crit_state[stale_key]
+    present_proto_ports = {(p["proto"], p["port"]) for p in listening}
+    recovered_ports: Set[Tuple[str, int]] = set()
+    for proto, port in crit_ports:
+        key = f"{proto}/{port}"
+        entry = crit_state.get(key)
+        if not isinstance(entry, dict):
+            entry = {"miss": 0, "down": False}
+            crit_state[key] = entry
+        if (proto, port) in present_proto_ports:
+            if entry.get("down"):
+                events.append({
+                    "rule_id": "NET-305",
+                    "ts": ts,
+                    "severity": "info",
+                    "category": "network",
+                    "title": f"关键端口恢复监听 {proto.upper()}/{port}",
+                    "summary": f"关键监听端口 {key} 已恢复监听",
+                    "src_ip": "",
+                    "target": key,
+                    "count": 1,
+                    "raw": {"proto": proto, "port": port},
+                })
+                recovered_ports.add((proto, port))
+            entry["miss"] = 0
+            entry["down"] = False
+        else:
+            entry["miss"] = int(entry.get("miss", 0)) + 1
+            if entry["miss"] >= 2 and not entry.get("down"):
+                entry["down"] = True
+                events.append({
+                    "rule_id": "NET-304",
+                    "ts": ts,
+                    "severity": "high",
+                    "category": "network",
+                    "title": f"关键端口停止监听 {proto.upper()}/{port}",
+                    "summary": f"关键监听端口 {key} 连续 2 轮扫描未监听",
+                    "src_ip": "",
+                    "target": key,
+                    "count": 1,
+                    "raw": {"proto": proto, "port": port, "miss_count": entry["miss"]},
+                })
+
+    # Detect new listening ports after initial baseline (suppress duplicate NET-303 on same-tick NET-305 recovery)
     prev_ports = set(tuple(p) for p in state.data.get("ports", []))
     cur_ports = set((p["proto"], p["port"], p["process"]) for p in listening)
     if prev_ports:
         for proto, port, proc_name in sorted(cur_ports - prev_ports):
+            if (proto, port) in recovered_ports:
+                continue
             events.append({
                 "rule_id": "NET-303",
                 "ts": ts,
@@ -1523,11 +1675,29 @@ def collect_web(state: StateStore, config: AgentConfig, *, issues=None) -> Tuple
     return events, True
 
 
+def _classify_docker_error(err: Any) -> str:
+    """Map raw Docker State.Error locally to a finite enum without uploading arbitrary error strings."""
+    if not isinstance(err, str):
+        return ""
+    low = err.strip().lower()
+    if not low:
+        return ""
+    if "oom" in low or "out of memory" in low or "cannot allocate memory" in low:
+        return "oom"
+    if "permission denied" in low or "operation not permitted" in low:
+        return "permission"
+    if "no such file" in low or "not found" in low or "executable file not found" in low:
+        return "not_found"
+    if "mount" in low or "bind" in low:
+        return "mount_error"
+    return "runtime_error"
+
+
 def collect_docker(
     state: StateStore,
     *, issues: Optional[List[str]] = None,
 ) -> Tuple[List[Dict[str, Any]], bool, List[Tuple[str, str]], Optional[List[str]]]:
-    """Collect Docker container lifecycle & privilege events, FRP containers, and active DOCK-501 targets."""
+    """Collect Docker container lifecycle, structured exit forensics & privilege events."""
     if not shutil.which("docker"):
         return [], False, [], None
     try:
@@ -1550,12 +1720,14 @@ def collect_docker(
 
     ts = int(time.time())
     prev_snap: Dict[str, str] = state.data.setdefault("docker", {})
+    prev_restarts: Dict[str, int] = state.data.setdefault("docker_restarts", {})
     is_initial = len(prev_snap) == 0
     cur_snap: Dict[str, str] = {}
     events: List[Dict[str, Any]] = []
     frp_containers: List[Tuple[str, str]] = []
 
     running_ids: List[str] = []
+    newly_exited: Dict[str, Tuple[str, str]] = {}
     complete = True
     for line in ps.stdout.splitlines():
         parts = line.split("|", 4)
@@ -1588,28 +1760,33 @@ def collect_docker(
                     "count": 1,
                     "raw": {"id": cid, "name": name, "state": cstate, "status": cstatus},
                 })
-            elif old_state == "running" and cstate == "exited" and "Exited (0)" not in cstatus:
-                events.append({
-                    "rule_id": "DOCK-502",
-                    "ts": ts,
-                    "severity": "medium",
-                    "category": "docker",
-                    "title": f"容器异常退出: {name}",
-                    "summary": f"容器 {name} 非正常退出 ({cstatus})",
-                    "src_ip": "",
-                    "target": name,
-                    "count": 1,
-                    "raw": {"id": cid, "name": name, "status": cstatus},
-                })
+            elif old_state == "running" and cstate == "exited":
+                newly_exited[cid] = (name, cstatus)
+
+    def _save_partial_snap() -> None:
+        # Preserve newly_exited as running so abnormal-exit inspection retries on the next tick.
+        fallback_snap = dict(cur_snap)
+        for exit_cid in newly_exited:
+            fallback_snap[exit_cid] = "running"
+        state.data["docker"] = fallback_snap
 
     # A partial inventory cannot confirm that previously open findings have recovered.
-    state.data["docker"] = cur_snap
-    inspected = []
     if not complete:
+        _save_partial_snap()
         return events, True, frp_containers, None
     state.prune_docker(cur_snap)
-    for start in range(0, len(running_ids), 40):
-        batch = running_ids[start:start + 40]
+
+    running_set = set(running_ids)
+    inspect_ids = list(dict.fromkeys(running_ids + list(newly_exited.keys())))
+    inspected_running: List[Tuple[str, str, bool, bool, int, str]] = []
+    inspected_exited: List[Tuple[str, str, str, Optional[int], Optional[bool], int, str, str]] = []
+    cur_restarts: Dict[str, int] = {
+        cid: int(val) for cid, val in prev_restarts.items()
+        if cid in cur_snap and isinstance(val, int)
+    }
+
+    for start in range(0, len(inspect_ids), 40):
+        batch = inspect_ids[start:start + 40]
         try:
             result = subprocess.run(
                 ["docker", "inspect", "--type", "container", *batch],
@@ -1618,32 +1795,122 @@ def collect_docker(
             if result.returncode != 0:
                 if issues is not None and "command_failed" not in issues:
                     issues.append("command_failed")
+                _save_partial_snap()
                 return events, True, frp_containers, None
             items = json.loads(result.stdout)
             if not isinstance(items, list) or len(items) != len(batch):
+                _save_partial_snap()
                 return events, True, frp_containers, None
             if {item["Id"][:12] for item in items} != set(batch):
+                _save_partial_snap()
                 return events, True, frp_containers, None
             for item in items:
+                cid = item["Id"][:12]
                 name = item["Name"].lstrip("/")
-                privileged = bool(item["HostConfig"]["Privileged"])
-                root_mount = any(mount.get("Source") == "/" for mount in (item["Mounts"] or []))
                 if not name:
+                    _save_partial_snap()
                     return events, True, frp_containers, None
-                inspected.append((item["Id"][:12], name, privileged, root_mount))
+                host_cfg = item.get("HostConfig") or {}
+                privileged = bool(host_cfg.get("Privileged", False))
+                root_mount = any(mount.get("Source") == "/" for mount in (item.get("Mounts") or []))
+                st_obj = item.get("State") if isinstance(item.get("State"), dict) else {}
+                restart_raw = item.get("RestartCount")
+                restart_count = int(restart_raw) if isinstance(restart_raw, int) and restart_raw >= 0 else 0
+                cur_restarts[cid] = restart_count
+                if cid in running_set:
+                    started_at = str(st_obj.get("StartedAt") or "")[:64]
+                    inspected_running.append((cid, name, privileged, root_mount, restart_count, started_at))
+                elif cid in newly_exited:
+                    _, cstatus = newly_exited[cid]
+                    exit_raw = st_obj.get("ExitCode")
+                    exit_code = int(exit_raw) if isinstance(exit_raw, int) else None
+                    oom_raw = st_obj.get("OOMKilled")
+                    oom_killed = bool(oom_raw) if isinstance(oom_raw, bool) else None
+                    finished_at = str(st_obj.get("FinishedAt") or "")[:64]
+                    error_kind = _classify_docker_error(st_obj.get("Error"))
+                    inspected_exited.append((
+                        cid, name, cstatus, exit_code, oom_killed, restart_count, finished_at, error_kind,
+                    ))
         except subprocess.TimeoutExpired:
             if issues is not None and "command_timeout" not in issues:
                 issues.append("command_timeout")
+            _save_partial_snap()
             return events, True, frp_containers, None
         except OSError:
             if issues is not None and "command_failed" not in issues:
                 issues.append("command_failed")
+            _save_partial_snap()
             return events, True, frp_containers, None
         except (ValueError, TypeError, KeyError, AttributeError):
+            _save_partial_snap()
             return events, True, frp_containers, None
 
+    state.data["docker"] = cur_snap
+    state.data["docker_restarts"] = cur_restarts
+
+    for cid, name, cstatus, exit_code, oom_killed, restart_count, finished_at, error_kind in inspected_exited:
+        is_abnormal = (exit_code is not None and exit_code != 0) or (oom_killed is True)
+        if exit_code is None and oom_killed is None and "Exited (0)" not in cstatus:
+            is_abnormal = True
+        if not is_abnormal:
+            continue
+        reason_parts: List[str] = []
+        if exit_code is not None:
+            reason_parts.append(f"ExitCode={exit_code}")
+        if oom_killed is True:
+            reason_parts.append("OOMKilled=true")
+        if error_kind:
+            reason_parts.append(f"error={error_kind}")
+        detail_str = ", ".join(reason_parts) or cstatus
+        events.append({
+            "rule_id": "DOCK-502",
+            "ts": ts,
+            "severity": "medium",
+            "category": "docker",
+            "title": f"容器异常退出: {name}",
+            "summary": f"容器 {name} 非正常退出 ({detail_str})",
+            "src_ip": "",
+            "target": name,
+            "count": 1,
+            "raw": {
+                "id": cid,
+                "name": name,
+                "event_kind": "abnormal_exit",
+                "status": cstatus,
+                "exit_code": exit_code,
+                "oom_killed": oom_killed,
+                "restart_count": restart_count,
+                "finished_at": finished_at,
+                "error_kind": error_kind,
+            },
+        })
+
     active_targets = set()
-    for cid, name, privileged, root_mount in inspected:
+    for cid, name, privileged, root_mount, restart_count, started_at in inspected_running:
+        if not is_initial and cid in prev_restarts and restart_count > int(prev_restarts[cid]):
+            delta = restart_count - int(prev_restarts[cid])
+            events.append({
+                "rule_id": "DOCK-502",
+                "ts": ts,
+                "severity": "medium",
+                "category": "docker",
+                "title": f"检测到容器自动重启: {name}",
+                "summary": f"容器 {name} 发生自动重启（累计重启 {restart_count} 次，退出原因未知）",
+                "src_ip": "",
+                "target": name,
+                "count": delta,
+                "raw": {
+                    "id": cid,
+                    "name": name,
+                    "event_kind": "auto_restart",
+                    "restart_count": restart_count,
+                    "restart_delta": delta,
+                    "started_at": started_at,
+                    "exit_code": None,
+                    "oom_killed": None,
+                    "exit_reason": "unknown",
+                },
+            })
         if not (privileged or root_mount):
             continue
         active_targets.add(name)
@@ -2552,6 +2819,11 @@ class SecWatchAgent:
                     hashlib.sha256((e["target"].strip()[:300] + "\0" + e["raw"]["cmdline"]).encode()).hexdigest()
                     for e in safe if e["rule_id"] == "PROC-302"
                 })
+            if self._collector_health["network"]["status"] == "ok":
+                self._active_findings["NET-304"] = sorted(
+                    k for k, v in self.state.data.get("critical_ports", {}).items()
+                    if isinstance(v, dict) and v.get("down")
+                )
             if targets is not None and self._collector_health["docker"]["status"] == "ok":
                 self._active_findings["DOCK-501"] = targets
 

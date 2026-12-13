@@ -5,10 +5,10 @@
 ## 核心特性
 
 - **低资源占用，无第三方依赖**：Hub 基于 Python 3.11 标准库 + SQLite WAL；Agent 基于 Python 3.8+ 标准库，支持 systemd 沙箱与 LXC，5 MiB 离线队列按序补报，默认限制 `CPUQuota=10%` / `MemoryMax=80M`。
-- **智能分层降噪**：高危入侵与主机异常（SSH 登录、提权、FIM 文件防篡改、可疑进程、新增监听端口等）留待「待审核」并推送告警；外围扫描拦截与 `INFO` 常规记录自动归档，支持处理/归档原因追踪与作用域加白。
+- **智能分层降噪**：高危入侵与主机异常（SSH 登录、提权、FIM 文件防篡改、可疑进程、新增监听端口等）留待「待审核」并推送告警；外围扫描拦截与 `INFO` 常规记录自动归档，支持处理/归档原因追踪与作用域加白；并支持 SSH 爆破后登录关联、Docker 异常退出取证、关键监听端口停听告警与跨节点异常 IP 聚合导出。
 - **代理活跃访客与 FRP 可见**：复用 `ss` 快照统计 `xray`/`sing-box`/`v2ray`/`frps`/`hysteria`/`tuic`/`trojan`/`realm`/`gost`/`snell-server` 持续连接与访客 IP（不记录访问目标域名），并自动采集 FRP 鉴权与隧道日志。
 - **跨重启流量统计与月配额预警**：自动识别公网默认路由网卡，支持自定义月流量上限（GB）、计费方向与重置日（1–31 日），达 85% / 95% / 100% 触发 `TRAF-701` 告警。
-- **后台安全加固与只读边界**：默认隐藏公网 IP 与 Webhook URL，支持防爆破锁定、陌生 IP 登录告警、离线二维码 TOTP 两步验证、节点防误操作确认与只读排查命令复制。
+- **后台安全加固与只读边界**：默认隐藏公网 IP 与 Webhook URL，支持防爆破锁定、陌生 IP 登录告警、离线二维码 TOTP 两步验证及一次性恢复码/宿主机救援 CLI、节点防误操作确认与只读排查命令复制。
 - **Telegram / Webhook 告警与交互**：支持独立渠道重试推送，可在 Telegram 直接标记已处理、忽略、查看排查命令或二次确认加白，以及 `/status`、`/pending` 只读查询。
 
 ## 1. 主控端部署（Docker Compose）
@@ -34,7 +34,7 @@ docker compose up -d
 1. 登录看板进入 **「节点与系统设置」→「服务器节点」** 创建节点，复制一键安装命令到目标服务器执行（密钥仅展示一次）。
 2. 手动安装可上传 `secwatch-agent/` 下 4 个文件至同一目录后执行：
    `sudo bash ./install-agent.sh --hub https://sec.example.com --token-stdin --name node`
-3. 常用参数：`--web-logs`、`--watch-services`、`--watch-ports`、`--net-iface`、`--allow-http`、`--uninstall`。
+3. 常用参数：`--web-logs`、`--watch-services`、`--watch-ports`、`--critical-ports`、`--net-iface`、`--allow-http`、`--uninstall`。
 
 ## 3. 日常运维
 

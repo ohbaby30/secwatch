@@ -1,12 +1,14 @@
 """Configuration loader for SecWatch Hub."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 import ipaddress
 import os
 import re
 
 
-HUB_VERSION = "2.3.5"
+HUB_VERSION = "3.0.0"
 TELEGRAM_TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]{20,}")
 
 

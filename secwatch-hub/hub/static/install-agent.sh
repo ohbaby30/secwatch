@@ -21,6 +21,7 @@ WEB_LOGS=""
 FRP_LOGS=""
 WATCH_SERVICES=""
 WATCH_PORTS=""
+CRITICAL_PORTS=""
 NET_IFACE=""
 INSECURE_TLS="0"
 ALLOW_HTTP="${SECWATCH_ALLOW_HTTP:-0}"
@@ -42,6 +43,7 @@ usage() {
   --frp-logs <PATHS>       自定义 frps/frpc 日志路径 (逗号分隔)
   --watch-services <LIST>  额外追加监控的服务进程名 (内置已自动识别 xray/sing-box/frps 等)
   --watch-ports <PORTS>    额外监控活跃访客的本地端口 (逗号分隔)
+  --critical-ports <LIST>  关键监听端口停听告警列表，如 tcp/22,tcp/443,udp/51820 (默认关闭)
   --net-iface <IFACE>      手动指定流量统计主网卡 (默认自动识别公网默认路由网卡)
   --insecure               允许自签名 HTTPS 证书 (仅测试用途)
   --allow-http             允许明文 HTTP (仅本地测试)
@@ -55,7 +57,7 @@ while [[ $# -gt 0 ]]; do
     exit 1
   fi
   case "$1" in
-    --hub|--token|--name|--web-logs|--frp-logs|--watch-services|--watch-ports|--net-iface)
+    --hub|--token|--name|--web-logs|--frp-logs|--watch-services|--watch-ports|--critical-ports|--net-iface)
       if [[ $# -lt 2 || "$2" =~ [[:cntrl:]] ]]; then
         echo "安装参数缺少值或包含控制字符。" >&2
         exit 1
@@ -68,6 +70,7 @@ while [[ $# -gt 0 ]]; do
         --frp-logs) FRP_LOGS="$2" ;;
         --watch-services) WATCH_SERVICES="$2" ;;
         --watch-ports) WATCH_PORTS="$2" ;;
+        --critical-ports) CRITICAL_PORTS="$2" ;;
         --net-iface) NET_IFACE="$2" ;;
       esac
       shift 2 ;;
@@ -241,6 +244,7 @@ TMP_ENV="$(umask 077; mktemp "${CONF_DIR}/agent.env.XXXXXX")"
   write_env SECWATCH_FRP_LOGS "$FRP_LOGS"
   write_env SECWATCH_WATCH_SERVICES "$WATCH_SERVICES"
   write_env SECWATCH_WATCH_PORTS "$WATCH_PORTS"
+  write_env SECWATCH_CRITICAL_PORTS "$CRITICAL_PORTS"
   write_env SECWATCH_NET_IFACE "$NET_IFACE"
   write_env SECWATCH_INSECURE_TLS "$INSECURE_TLS"
   if [[ "$ALLOW_HTTP" == "1" ]]; then

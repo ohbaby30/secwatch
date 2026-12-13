@@ -1,5 +1,7 @@
 """Telegram Bot and generic Webhook notifier with cooldown deduplication."""
 
+from __future__ import annotations
+
 from collections import OrderedDict
 from email.utils import parsedate_to_datetime
 import hashlib
@@ -208,9 +210,13 @@ class Notifier:
             raw = {}
         if rule_id == "TRAF-701":
             key = (node_id, rule_id, str(raw.get("period_key") or ""), str(raw.get("threshold") or ""))
+        elif rule_id == "HUB-900" and raw.get("via_recovery") is True:
+            key = (node_id, rule_id, "recovery", event.get("id"))
+        elif rule_id == "SSH-102":
+            key = (node_id, rule_id, str(event.get("src_ip") or ""), str(event.get("severity") or ""))
         elif event.get("reappeared"):
             key = (node_id, rule_id, event["id"])
-        elif rule_id in {"PROC-301", "PROC-302", "FIM-201", "DOCK-501"} or raw.get("target_gone_at_ingest") is True:
+        elif rule_id in {"PROC-301", "PROC-302", "FIM-201", "DOCK-501", "NET-304"} or raw.get("target_gone_at_ingest") is True:
             key = (node_id, rule_id, str(event.get("src_ip") or ""), str(event.get("finding_key") or event.get("target") or ""))
         else:
             key = (node_id, rule_id, str(event.get("src_ip") or ""))

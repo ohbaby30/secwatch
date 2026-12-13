@@ -1,12 +1,14 @@
 """Authentication, anti-bruteforce, RFC 6238 TOTP 2FA, CSRF, and agent token helpers."""
 
+from __future__ import annotations
+
 import base64
 import hashlib
 import hmac
 import secrets
 import struct
 import time
-from typing import Any, Callable, Dict, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 import urllib.parse
 
 from hub.config import HubConfig
@@ -108,6 +110,58 @@ def build_otpauth_uri(username: str, secret: str, issuer: str = "SecWatch") -> s
     return f"otpauth://totp/{label}?secret={secret}&issuer={iss_q}&algorithm=SHA1&digits=6&period=30"
 
 
+# --- 128-bit single-use TOTP recovery codes (Crockford Base32) ---
+
+CROCKFORD_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+RECOVERY_CODE_LENGTH = 26  # 26 * 5 = 130 bits capacity for 128-bit random value
+RECOVERY_CODE_COUNT = 10
+RECOVERY_SESSION_TTL_SECONDS = 1800
+
+
+def generate_recovery_code() -> str:
+    """Generate one 128-bit cryptographically random Crockford Base32 recovery code."""
+    value = int.from_bytes(secrets.token_bytes(16), "big")
+    chars = []
+    for _ in range(RECOVERY_CODE_LENGTH):
+        chars.append(CROCKFORD_ALPHABET[value & 31])
+        value >>= 5
+    raw = "".join(reversed(chars))
+    return f"{raw[0:5]}-{raw[5:10]}-{raw[10:15]}-{raw[15:20]}-{raw[20:26]}"
+
+
+def normalize_recovery_code(code: str) -> str:
+    """Normalize user-entered Crockford Base32 recovery code; return '' if invalid."""
+    if not isinstance(code, str):
+        return ""
+    cleaned = code.strip().upper().replace("-", "").replace(" ", "")
+    if not cleaned:
+        return ""
+    cleaned = cleaned.replace("O", "0").replace("I", "1").replace("L", "1")
+    if len(cleaned) != RECOVERY_CODE_LENGTH or any(ch not in CROCKFORD_ALPHABET for ch in cleaned):
+        return ""
+    return cleaned
+
+
+def hash_recovery_code(code: str) -> str:
+    norm = normalize_recovery_code(code)
+    return sha256_hex(norm) if norm else ""
+
+
+def generate_recovery_codes(count: int = RECOVERY_CODE_COUNT) -> Tuple[List[str], List[str]]:
+    """Return (plaintext_codes, sha256_hashes) with guaranteed uniqueness."""
+    codes: List[str] = []
+    hashes: List[str] = []
+    seen = set()
+    while len(codes) < count:
+        code = generate_recovery_code()
+        digest = hash_recovery_code(code)
+        if digest and digest not in seen:
+            seen.add(digest)
+            codes.append(code)
+            hashes.append(digest)
+    return codes, hashes
+
+
 def ensure_initial_admin(db: Database, config: HubConfig) -> Optional[str]:
     """Ensure an admin account exists. Returns generated password once if created without env."""
     if db.count_users() > 0:
@@ -144,9 +198,10 @@ def attempt_login(
     ip: str,
     user_agent: str,
     totp_input: str = "",
+    recovery_code: str = "",
     on_lockout: Optional[Callable[[str, int], None]] = None,
 ) -> Dict[str, Any]:
-    """Authenticate user with optional TOTP 2FA. Returns structured result dict."""
+    """Authenticate user with optional TOTP 2FA or single-use recovery code."""
     def locked(retry_after: int) -> Dict[str, Any]:
         return {
             "ok": False,
@@ -155,6 +210,7 @@ def attempt_login(
             "status": 429,
             "totp_required": False,
             "is_new_ip": False,
+            "via_recovery": False,
         }
 
     allowed, retry_after = check_login_rate_limit(db, config, ip)
@@ -182,6 +238,7 @@ def attempt_login(
             "status": 401,
             "totp_required": totp_required,
             "is_new_ip": False,
+            "via_recovery": False,
         }
 
     def finish_login() -> Dict[str, Any]:
@@ -192,17 +249,27 @@ def attempt_login(
             return failed("bad_password", "用户名或密码错误")
 
         matched_step = None
+        used_recovery = False
+        recovery_code_hash = None
         if user["totp_enabled"]:
-            matched_step = match_totp_step(user["totp_secret"], totp_input)
-            if matched_step is None:
-                return failed("invalid_2fa", "请输入有效的两步验证码", totp_required=True)
+            if recovery_code.strip():
+                recovery_code_hash = hash_recovery_code(recovery_code)
+                if not recovery_code_hash or not db.has_unused_recovery_code(user["id"], recovery_code_hash):
+                    return failed("invalid_recovery_code", "恢复码无效或已使用", totp_required=True)
+                used_recovery = True
+            else:
+                matched_step = match_totp_step(user["totp_secret"], totp_input)
+                if matched_step is None:
+                    return failed("invalid_2fa", "请输入有效的两步验证码", totp_required=True)
 
         any_prior, ip_seen = db.has_prior_successful_login(ip)
         token = secrets.token_urlsafe(32)
-        expires_at = int(time.time()) + config.session_ttl_seconds
+        ttl = RECOVERY_SESSION_TTL_SECONDS if used_recovery else config.session_ttl_seconds
+        expires_at = int(time.time()) + ttl
         if not db.create_session(
             sha256_hex(token), user["id"], ip, user_agent, expires_at,
             auth_version=user["auth_version"], matched_step=matched_step,
+            via_recovery=used_recovery, recovery_code_hash=recovery_code_hash,
         ):
             if matched_step is not None:
                 return failed("invalid_2fa", "请输入有效的两步验证码", totp_required=True)
@@ -213,8 +280,12 @@ def attempt_login(
                 "status": 401,
                 "totp_required": False,
                 "is_new_ip": False,
+                "via_recovery": False,
             }
-        db.record_login_attempt(ip, success=True, username=username, user_agent=user_agent, reason="ok")
+        db.record_login_attempt(
+            ip, success=True, username=username, user_agent=user_agent,
+            reason="ok_recovery" if used_recovery else "ok",
+        )
 
         return {
             "ok": True,
@@ -223,6 +294,7 @@ def attempt_login(
             "status": 200,
             "totp_required": False,
             "is_new_ip": bool(any_prior and not ip_seen),
+            "via_recovery": used_recovery,
         }
 
     # Serialize account/IP budget checks and the outcome after the expensive password check.

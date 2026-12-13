@@ -1,8 +1,12 @@
 """Main HTTP server, REST API, SSE broadcaster, and background tasks for SecWatch Hub."""
 
+from __future__ import annotations
+
+import csv
 import hashlib
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import io
 import ipaddress
 import json
 import logging
@@ -21,10 +25,13 @@ from typing import Any, Dict, List, Optional, Tuple
 import urllib.parse
 
 from hub.auth import (
+    RECOVERY_SESSION_TTL_SECONDS,
     attempt_login,
     build_otpauth_uri,
+    check_login_rate_limit,
     ensure_initial_admin,
     generate_agent_token,
+    generate_recovery_codes,
     generate_totp_secret,
     hash_password,
     sha256_hex,
@@ -96,6 +103,21 @@ SSE_PING_INTERVAL = 10.0
 LOCAL_PROXY_NETWORKS = tuple(
     ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
 )
+
+
+def _csv_safe_cell(value: Any) -> str:
+    """Neutralize spreadsheet formula injection on exported CSV text cells."""
+    s = "" if value is None else str(value)
+    if not s:
+        return s
+    idx = 0
+    n = len(s)
+    while idx < n and (s[idx].isspace() or ord(s[idx]) < 0x20 or ord(s[idx]) == 0x7F):
+        idx += 1
+    first_sig = s[idx] if idx < n else ""
+    if ord(s[0]) < 0x20 or ord(s[0]) == 0x7F or s[0] in ("=", "+", "-", "@") or first_sig in ("=", "+", "-", "@"):
+        return "'" + s
+    return s
 
 
 def _match_row_id(path: str, prefix: str) -> Optional[int]:
@@ -565,7 +587,9 @@ def make_handler(runtime: HubRuntime):
             morsel = jar.get(SESSION_COOKIE_NAME)
             return morsel.value if morsel else None
 
-        def _require_user(self, check_csrf: bool = False) -> Optional[Dict[str, Any]]:
+        def _require_user(
+            self, check_csrf: bool = False, *, allow_recovery: bool = False,
+        ) -> Optional[Dict[str, Any]]:
             token = self._get_session_token()
             if not token:
                 self._send_json(401, {"error": "未登录或会话已过期"})
@@ -574,18 +598,25 @@ def make_handler(runtime: HubRuntime):
             if not user:
                 self._send_json(401, {"error": "未登录或会话已过期"})
                 return None
+            if user.get("via_recovery") and not allow_recovery:
+                self._send_json(
+                    403,
+                    {"error": "当前为恢复码受限会话，请先完成两步验证重新绑定", "recovery_rebind_required": True},
+                )
+                return None
             if check_csrf and self.headers.get("X-SecWatch-CSRF") != "1":
                 self._send_json(403, {"error": "缺少 CSRF 校验头"})
                 return None
             return user
 
-        def _admin_write(self, operation, *args, **kwargs):
+        def _admin_write(self, operation, *args, allow_recovery: bool = False, **kwargs):
             """Revalidate the browser session in the transaction that performs the write."""
             token = self._get_session_token()
             with runtime.db.active(runtime._stop) as active:
                 if active:
                     with runtime.db.tx(immediate=True):
-                        if token and runtime.db.get_session_user(sha256_hex(token)):
+                        sess = runtime.db.get_session_user(sha256_hex(token)) if token else None
+                        if sess and (allow_recovery or not sess.get("via_recovery")):
                             return operation(*args, **kwargs)
             raise SessionExpired
 
@@ -620,9 +651,13 @@ def make_handler(runtime: HubRuntime):
                 self._send_json(200 if healthy else 503, {"status": "ok" if healthy else "degraded"})
                 return
             if path == "/api/auth/me":
-                user = self._require_user(check_csrf=False)
+                user = self._require_user(check_csrf=False, allow_recovery=True)
                 if user:
-                    self._send_json(200, {"username": user["username"], "user_id": user["user_id"]})
+                    self._send_json(200, {
+                        "username": user["username"],
+                        "user_id": user["user_id"],
+                        "via_recovery": bool(user.get("via_recovery")),
+                    })
                 return
             if path == "/api/rules":
                 if not self._require_user():
@@ -643,6 +678,16 @@ def make_handler(runtime: HubRuntime):
                 summary["hub_version"] = HUB_VERSION
                 summary["latest_agent_version"] = latest_ver
                 self._send_json(200, summary)
+                return
+            if path == "/api/analytics/cross-node-ips":
+                if not self._require_user():
+                    return
+                self._handle_cross_node_ips(qs)
+                return
+            if path == "/api/analytics/cross-node-ips/export":
+                if not self._require_user():
+                    return
+                self._handle_cross_node_ips_export(qs)
                 return
             if path == "/api/events":
                 if not self._require_user():
@@ -671,11 +716,17 @@ def make_handler(runtime: HubRuntime):
                 self._send_json(200, {"history": runtime.db.list_login_history(limit=50)})
                 return
             if path == "/api/auth/2fa/status":
-                user = self._require_user()
+                user = self._require_user(allow_recovery=True)
                 if not user:
                     return
                 db_user = runtime.db.get_user_by_id(int(user["user_id"]))
-                self._send_json(200, {"enabled": bool(db_user and db_user.get("totp_enabled"))})
+                enabled = bool(db_user and db_user.get("totp_enabled"))
+                remaining = runtime.db.count_unused_recovery_codes(int(user["user_id"])) if enabled else 0
+                self._send_json(200, {
+                    "enabled": enabled,
+                    "recovery_codes_remaining": remaining,
+                    "via_recovery": bool(user.get("via_recovery")),
+                })
                 return
             if path == "/api/whitelist":
                 if not self._require_user():
@@ -776,6 +827,21 @@ def make_handler(runtime: HubRuntime):
                 if user:
                     self._handle_2fa_disable(user)
                 return
+            if path == "/api/auth/2fa/recovery-codes/regenerate":
+                user = self._require_user(check_csrf=True)
+                if user:
+                    self._handle_2fa_regenerate_recovery_codes(user)
+                return
+            if path == "/api/auth/2fa/recovery-rebind/start":
+                user = self._require_user(check_csrf=True, allow_recovery=True)
+                if user:
+                    self._handle_2fa_recovery_rebind_start(user)
+                return
+            if path == "/api/auth/2fa/recovery-rebind/confirm":
+                user = self._require_user(check_csrf=True, allow_recovery=True)
+                if user:
+                    self._handle_2fa_recovery_rebind_confirm(user)
+                return
             if path == "/api/events/batch-status":
                 if self._require_user(check_csrf=True):
                     self._handle_batch_status()
@@ -873,6 +939,7 @@ def make_handler(runtime: HubRuntime):
             username = str(body.get("username") or "").strip()
             password = str(body.get("password") or "")
             totp_input = str(body.get("totp_code") or "").strip()
+            recovery_code = str(body.get("recovery_code") or "").strip()
             if not username or not password:
                 self._send_json(400, {"error": "请输入用户名和密码"})
                 return
@@ -887,6 +954,7 @@ def make_handler(runtime: HubRuntime):
                 ip=client_ip,
                 user_agent=ua,
                 totp_input=totp_input,
+                recovery_code=recovery_code,
                 on_lockout=runtime.emit_hub_lockout_event,
             )
             if not res["ok"]:
@@ -901,30 +969,48 @@ def make_handler(runtime: HubRuntime):
             if client_ip:
                 runtime.geoip.enqueue(client_ip)
             is_new_ip = bool(res.get("is_new_ip"))
+            via_recovery = bool(res.get("via_recovery"))
+            force_alert = is_new_ip or via_recovery
+            if via_recovery:
+                ev_title = "管理员使用恢复码登录看板"
+                ev_summary = f"账号 {username} 从 {client_ip or '-'} 使用单次恢复码登录（受限恢复会话）" + ("，来源为首次出现的新 IP" if is_new_ip else "")
+            else:
+                ev_title = "陌生 IP 登录监控看板" if is_new_ip else "管理员登录监控看板"
+                ev_summary = f"账号 {username} 从 {client_ip or '-'} 登录成功" + ("（首次出现的新 IP）" if is_new_ip else "")
             ev = runtime.store_hub_event(
                 node_id="hub",
                 node_name="SecWatch Hub",
                 rule_id="HUB-900",
                 ts=int(time.time()),
-                severity="high" if is_new_ip else "info",
+                severity="high" if force_alert else "info",
                 category="hub",
-                title="陌生 IP 登录监控看板" if is_new_ip else "管理员登录监控看板",
-                summary=f"账号 {username} 从 {client_ip or '-'} 登录成功" + ("（首次出现的新 IP）" if is_new_ip else ""),
+                title=ev_title,
+                summary=ev_summary,
                 src_ip=client_ip,
                 target=username,
                 count=1,
-                status="open" if is_new_ip else "resolved",
+                status="open" if force_alert else "resolved",
                 whitelisted=0,
-                raw={"username": username, "ip": client_ip, "is_new_ip": is_new_ip, "user_agent": ua[:200]},
+                raw={
+                    "username": username,
+                    "ip": client_ip,
+                    "is_new_ip": is_new_ip,
+                    "via_recovery": via_recovery,
+                    "user_agent": ua[:200],
+                },
             )
-            runtime.publish_event(ev, is_new_ip)
-            if is_new_ip:
+            runtime.publish_event(ev, force_alert)
+            if force_alert:
                 runtime.notifier.notify_event_async(ev)
 
-            cookie_val = self._build_session_cookie(res["token"], runtime.config.session_ttl_seconds)
+            ttl = RECOVERY_SESSION_TTL_SECONDS if via_recovery else runtime.config.session_ttl_seconds
+            cookie_val = self._build_session_cookie(res["token"], ttl)
+            resp_body: Dict[str, Any] = {"ok": True, "username": username, "via_recovery": via_recovery}
+            if via_recovery:
+                resp_body["recovery_rebind_required"] = True
             self._send_json(
                 200,
-                {"ok": True, "username": username},
+                resp_body,
                 extra_headers={"Set-Cookie": cookie_val},
             )
 
@@ -969,15 +1055,18 @@ def make_handler(runtime: HubRuntime):
                 self._send_json(400, {"error": "动态验证码错误，请确认设备时间同步后重试"})
                 return
             secret = db_user["totp_secret"]
+            recovery_codes, recovery_hashes = generate_recovery_codes()
             if not self._admin_write(
                 runtime.db.set_user_totp, db_user["id"], secret, enabled=True,
-                auth_version=user["auth_version"], expected_secret=secret, expected_setup_token_hash=setup_hash,
+                auth_version=user["auth_version"], expected_secret=secret,
+                expected_setup_token_hash=setup_hash, recovery_code_hashes=recovery_hashes,
             ):
                 self._send_json(409, {"error": "此两步验证设置页已失效，请重新生成密钥和二维码"})
                 return
             LOG.info("Admin action=2fa_enable target=%s", user["username"])
             self._send_json(
-                200, {"ok": True, "enabled": True, "relogin_required": True},
+                200,
+                {"ok": True, "enabled": True, "recovery_codes": recovery_codes, "relogin_required": True},
                 extra_headers={"Set-Cookie": self._build_session_cookie("", 0)},
             )
 
@@ -1001,6 +1090,125 @@ def make_handler(runtime: HubRuntime):
             LOG.info("Admin action=2fa_disable target=%s", user["username"])
             self._send_json(
                 200, {"ok": True, "enabled": False, "relogin_required": True},
+                extra_headers={"Set-Cookie": self._build_session_cookie("", 0)},
+            )
+
+        def _handle_2fa_regenerate_recovery_codes(self, user: Dict[str, Any]) -> None:
+            body, code = self._read_json_body()
+            if body is None:
+                self._send_json(code, {"error": "无效请求体"})
+                return
+            password = str(body.get("password") or "")
+            totp_input = str(body.get("code") or "").strip()
+            db_user = runtime.db.get_user_by_id(int(user["user_id"]))
+            if not db_user or not db_user.get("totp_enabled"):
+                self._send_json(400, {"error": "尚未开启两步验证"})
+                return
+            if not verify_password(password, db_user["password_hash"]):
+                self._send_json(400, {"error": "当前密码错误", "password_invalid": True})
+                return
+            if not verify_totp(str(db_user.get("totp_secret") or ""), totp_input):
+                self._send_json(400, {"error": "两步验证码错误"})
+                return
+            recovery_codes, recovery_hashes = generate_recovery_codes()
+            if not self._admin_write(
+                runtime.db.replace_recovery_codes, db_user["id"], recovery_hashes,
+                auth_version=user["auth_version"],
+            ):
+                self._send_json(409, {"error": "账号认证设置已变更，请刷新后再试"})
+                return
+            LOG.info("Admin action=2fa_regenerate_recovery_codes target=%s", user["username"])
+            self._send_json(200, {"ok": True, "recovery_codes": recovery_codes})
+
+        def _handle_2fa_recovery_rebind_start(self, user: Dict[str, Any]) -> None:
+            if not user.get("via_recovery"):
+                self._send_json(403, {"error": "仅恢复码受限会话可使用此重绑接口"})
+                return
+            body, code = self._read_json_body()
+            if body is None:
+                self._send_json(code, {"error": "无效请求体"})
+                return
+            client_ip = self._client_ip()
+            user_id = int(user["user_id"])
+            allowed, retry_after = check_login_rate_limit(runtime.db, runtime.config, client_ip, account_id=user_id)
+            if not allowed:
+                self._send_json(429, {"error": f"密码验证失败次数过多，请在 {retry_after} 秒后重试"})
+                return
+            password = str(body.get("password") or "")
+            db_user = runtime.db.get_user_by_id(user_id)
+            if not db_user or not db_user.get("totp_enabled"):
+                self._send_json(400, {"error": "当前账号未启用两步验证"})
+                return
+            password_ok = verify_password(password, db_user["password_hash"])
+            lockout_failures = 0
+            with runtime.db.tx(immediate=True):
+                allowed, retry_after = check_login_rate_limit(runtime.db, runtime.config, client_ip, account_id=user_id)
+                if not allowed:
+                    self._send_json(429, {"error": f"密码验证失败次数过多，请在 {retry_after} 秒后重试"})
+                    return
+                if not password_ok:
+                    ua = redact_node_secret(self.headers.get("User-Agent", ""))
+                    runtime.db.record_login_attempt(
+                        client_ip, success=False, username=db_user["username"], user_agent=ua,
+                        reason="rebind_bad_password", account_id=user_id,
+                    )
+                    failures = runtime.db.count_recent_login_failures(
+                        client_ip, int(time.time()) - runtime.config.login_window_seconds,
+                    )
+                    if failures == runtime.config.login_max_failures:
+                        lockout_failures = failures
+            if not password_ok:
+                if lockout_failures:
+                    runtime.emit_hub_lockout_event(client_ip, lockout_failures)
+                self._send_json(400, {"error": "当前密码错误", "password_invalid": True})
+                return
+            secret = generate_totp_secret()
+            uri = build_otpauth_uri(db_user["username"], secret, issuer="SecWatch")
+            payload: Dict[str, Any] = {"secret": secret, "otpauth_uri": uri, "qr_svg": ""}
+            try:
+                payload["qr_svg"] = make_qr_svg(uri, module_px=5, quiet=4)
+            except ValueError:
+                payload["qr_hint"] = "账号名称过长，无法显示二维码。请在验证器中手动输入密钥。"
+            token = self._get_session_token() or ""
+            if not self._admin_write(
+                runtime.db.set_session_pending_totp, sha256_hex(token), secret, allow_recovery=True,
+            ):
+                self._send_json(401, {"error": "恢复会话已过期，请重新登录"})
+                return
+            self._send_json(200, payload)
+
+        def _handle_2fa_recovery_rebind_confirm(self, user: Dict[str, Any]) -> None:
+            if not user.get("via_recovery"):
+                self._send_json(403, {"error": "仅恢复码受限会话可使用此重绑接口"})
+                return
+            body, code = self._read_json_body()
+            if body is None:
+                self._send_json(code, {"error": "无效请求体"})
+                return
+            totp_input = str(body.get("code") or "").strip()
+            pending_secret = str(user.get("pending_totp_secret") or "")
+            pending_at = int(user.get("pending_totp_at") or 0)
+            if not pending_secret or int(time.time()) - pending_at >= TOTP_SETUP_TTL:
+                self._send_json(409, {"error": "重绑二维码已过期，请重新验证密码并生成新密钥"})
+                return
+            if not verify_totp(pending_secret, totp_input):
+                self._send_json(400, {"error": "新两步验证码错误，请确认设备时间同步后重试"})
+                return
+            recovery_codes, recovery_hashes = generate_recovery_codes()
+            token = self._get_session_token() or ""
+            if not self._admin_write(
+                runtime.db.complete_recovery_totp_rebind,
+                int(user["user_id"]), pending_secret, recovery_hashes,
+                auth_version=int(user["auth_version"]),
+                session_token_hash=sha256_hex(token),
+                allow_recovery=True,
+            ):
+                self._send_json(409, {"error": "账号认证状态已变更，请重新登录"})
+                return
+            LOG.info("Admin action=2fa_recovery_rebind target=%s", user["username"])
+            self._send_json(
+                200,
+                {"ok": True, "enabled": True, "recovery_codes": recovery_codes, "relogin_required": True},
                 extra_headers={"Set-Cookie": self._build_session_cookie("", 0)},
             )
 
@@ -1274,10 +1482,38 @@ def make_handler(runtime: HubRuntime):
                 if events:
                     whitelist_rules = runtime.db.list_whitelist()
                     now = int(time.time())
+                    pre_batch_max_id = runtime.db.get_max_event_id()
+                    accepted_events: List[Dict[str, Any]] = []
                     for norm in events:
                         uid = norm.get("event_uid")
                         if uid and not runtime.db.accept_event_once(node_id, uid, now):
                             continue
+                        accepted_events.append(norm)
+                    # Pre-scan deduplicated same-batch SSH-101 explicit failures for order-independent correlation.
+                    batch_ssh101: Dict[str, List[Dict[str, Any]]] = {}
+                    for item in accepted_events:
+                        if item.get("rule_id") != "SSH-101" or not item.get("src_ip"):
+                            continue
+                        _s, st_chk, wl_chk = apply_whitelist(item, node_id, whitelist_rules)
+                        if st_chk == "ignored" or wl_chk:
+                            continue
+                        raw_item = item.get("raw") if isinstance(item.get("raw"), dict) else {}
+                        reasons = raw_item.get("reasons") if isinstance(raw_item.get("reasons"), dict) else {}
+                        pf = reasons.get("password_fail") if type(reasons.get("password_fail")) is int and reasons.get("password_fail") > 0 else 0
+                        pkf = reasons.get("pubkey_fail") if type(reasons.get("pubkey_fail")) is int and reasons.get("pubkey_fail") > 0 else 0
+                        exp = raw_item.get("explicit_fail_count")
+                        total_exp = exp if type(exp) is int and exp >= 0 else (pf + pkf)
+                        if total_exp > 0:
+                            batch_ssh101.setdefault(item["src_ip"], []).append({
+                                "ev_ts": min(item["ts"], now + 300) if item["ts"] is not None else now,
+                                "total": total_exp,
+                                "password_fail": pf,
+                                "pubkey_fail": pkf,
+                                "first_fail_seq": raw_item.get("first_fail_seq"),
+                                "last_fail_seq": raw_item.get("last_fail_seq"),
+                                "batch_source": raw_item.get("batch_source"),
+                            })
+                    for norm in accepted_events:
                         ev_ts = min(norm["ts"], now + 300) if norm["ts"] is not None else now
                         sev, status, wl_flag = apply_whitelist(norm, node_id, whitelist_rules)
                         active_targets = active_findings.get(norm["rule_id"])
@@ -1287,6 +1523,58 @@ def make_handler(runtime: HubRuntime):
                         rule_id = norm["rule_id"]
                         raw = dict(norm["raw"])
                         raw.pop("target_gone_at_ingest", None)
+                        # Correlate SSH-102 with prior 15-minute SSH-101 explicit auth failures from same source.
+                        if rule_id == "SSH-102" and status == "open" and wl_flag == 0 and norm["src_ip"]:
+                            prior = runtime.db.count_prior_ssh_explicit_fails(
+                                node_id, norm["src_ip"], ev_ts - 900, ev_ts, max_id=pre_batch_max_id,
+                            )
+                            total_exp = prior["total"]
+                            pwd_fails = prior["password_fail"]
+                            pub_fails = prior["pubkey_fail"]
+                            login_seq = raw.get("batch_seq")
+                            login_src = raw.get("batch_source")
+                            has_exact_prior = (
+                                type(raw.get("prior_batch_explicit_fails")) is int
+                                and raw["prior_batch_explicit_fails"] >= 0
+                            )
+                            same_ts_exact_applied = False
+                            for b101 in batch_ssh101.get(norm["src_ip"], ()):
+                                if b101["ev_ts"] < ev_ts and b101["ev_ts"] >= ev_ts - 900:
+                                    total_exp += b101["total"]
+                                    pwd_fails += b101["password_fail"]
+                                    pub_fails += b101["pubkey_fail"]
+                                elif b101["ev_ts"] == ev_ts and login_src and b101.get("batch_source") == login_src:
+                                    if has_exact_prior:
+                                        if not same_ts_exact_applied:
+                                            same_ts_exact_applied = True
+                                            p_exp = raw["prior_batch_explicit_fails"]
+                                            p_pwd = raw.get("prior_batch_password_fails")
+                                            p_pub = raw.get("prior_batch_pubkey_fails")
+                                            total_exp += p_exp
+                                            pwd_fails += p_pwd if type(p_pwd) is int and p_pwd > 0 else 0
+                                            pub_fails += p_pub if type(p_pub) is int and p_pub > 0 else 0
+                                    elif (
+                                        type(login_seq) is int
+                                        and type(b101.get("last_fail_seq")) is int
+                                        and b101["last_fail_seq"] < login_seq
+                                    ):
+                                        total_exp += b101["total"]
+                                        pwd_fails += b101["password_fail"]
+                                        pub_fails += b101["pubkey_fail"]
+                            method = str(raw.get("method") or "").lower()
+                            escalate = (
+                                (pwd_fails >= 10 or (pwd_fails > 0 and total_exp >= 10) or pub_fails >= 15)
+                                if method == "publickey"
+                                else total_exp >= 10
+                            )
+                            if escalate:
+                                sev = "critical"
+                                raw["correlated_brute_force"] = {
+                                    "window_seconds": 900,
+                                    "prior_explicit_fails": total_exp,
+                                    "password_fail": pwd_fails,
+                                    "pubkey_fail": pub_fails,
+                                }
                         target_gone = recovered and sev in {"critical", "high"}
                         web_success = rule_id == "WEB-401" and web_probe_succeeded(raw)
                         perimeter_noise = sev == "medium" and rule_id in AUTO_RESOLVED_PERIMETER_RULES
@@ -1399,6 +1687,92 @@ def make_handler(runtime: HubRuntime):
             runtime.sse.publish("event_update", {"id": event_id, "status": status, "notify": False})
             self._send_json(200, {"ok": True, "status": status})
 
+        def _handle_cross_node_ips(self, qs: Dict[str, List[str]]) -> None:
+            window = (qs.get("window", ["24h"])[0] or "24h").strip().lower()
+            if window not in runtime.db.CROSS_NODE_WINDOWS:
+                self._send_json(400, {"error": "仅支持 24h 或 7d 时间窗口"})
+                return
+            try:
+                min_nodes = int((qs.get("min_nodes", ["2"])[0] or "2").strip())
+            except ValueError:
+                self._send_json(400, {"error": "min_nodes 参数无效"})
+                return
+            data = runtime.db.query_cross_node_ips(window=window, min_nodes=min_nodes)
+            if data.get("busy"):
+                self._send_json(429, {"error": "跨节点分析查询并发已满，请稍后重试"})
+                return
+            if data.get("timeout"):
+                self._send_json(504, {"error": "跨节点分析查询超时，请缩小时间窗口后重试"})
+                return
+            self._send_json(200, data)
+
+        def _handle_cross_node_ips_export(self, qs: Dict[str, List[str]]) -> None:
+            window = (qs.get("window", ["24h"])[0] or "24h").strip().lower()
+            fmt = (qs.get("format", ["txt"])[0] or "txt").strip().lower()
+            if window not in runtime.db.CROSS_NODE_WINDOWS:
+                self._send_json(400, {"error": "仅支持 24h 或 7d 时间窗口"})
+                return
+            if fmt not in {"txt", "csv"}:
+                self._send_json(400, {"error": "导出格式仅支持 txt 或 csv"})
+                return
+            try:
+                min_nodes = int((qs.get("min_nodes", ["2"])[0] or "2").strip())
+            except ValueError:
+                self._send_json(400, {"error": "min_nodes 参数无效"})
+                return
+            data = runtime.db.query_cross_node_ips(window=window, min_nodes=min_nodes)
+            if data.get("busy"):
+                self._send_json(429, {"error": "跨节点分析查询并发已满，请稍后重试"})
+                return
+            if data.get("timeout"):
+                self._send_json(504, {"error": "跨节点分析查询超时，请缩小时间窗口后重试"})
+                return
+            items = data.get("items", [])
+            if fmt == "txt":
+                lines = []
+                for item in items:
+                    addr = parse_ip(item.get("ip"))
+                    if addr is not None:
+                        lines.append(str(addr))
+                payload = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
+                ctype = "text/plain; charset=utf-8"
+                fname = f"secwatch-cross-node-ips-{window}.txt"
+            else:
+                buf = io.StringIO()
+                writer = csv.writer(buf, lineterminator="\n")
+                writer.writerow(["ip", "node_count", "nodes", "hits", "event_count", "max_severity", "rules", "country", "asn", "org", "first_ts", "last_ts"])
+                for item in items:
+                    addr = parse_ip(item.get("ip"))
+                    if addr is None:
+                        continue
+                    writer.writerow([
+                        _csv_safe_cell(str(addr)),
+                        int(item.get("node_count", 0)),
+                        _csv_safe_cell("; ".join(item.get("nodes") or [])),
+                        int(item.get("hits", 0)),
+                        int(item.get("event_count", 0)),
+                        _csv_safe_cell(item.get("max_severity", "")),
+                        _csv_safe_cell("; ".join(item.get("rules") or [])),
+                        _csv_safe_cell(item.get("country_name") or item.get("country_code") or ""),
+                        _csv_safe_cell(item.get("asn", "")),
+                        _csv_safe_cell(item.get("org", "")),
+                        int(item.get("first_ts", 0)),
+                        int(item.get("last_ts", 0)),
+                    ])
+                payload = buf.getvalue().encode("utf-8")
+                ctype = "text/csv; charset=utf-8"
+                fname = f"secwatch-cross-node-ips-{window}.csv"
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(payload)
+
         def _handle_batch_status(self) -> None:
             body, code = self._read_json_body()
             if body is None:
@@ -1409,6 +1783,13 @@ def make_handler(runtime: HubRuntime):
             if status not in VALID_STATUSES or not isinstance(raw_ids, list):
                 self._send_json(400, {"error": "参数无效"})
                 return
+            expected_raw = body.get("expected_status")
+            expected_status: Optional[str] = None
+            if expected_raw is not None and str(expected_raw).strip() != "":
+                expected_status = str(expected_raw).strip().lower()
+                if expected_status not in VALID_STATUSES:
+                    self._send_json(400, {"error": "expected_status 参数无效"})
+                    return
             ids = []
             for item in raw_ids[:500]:
                 try:
@@ -1417,9 +1798,13 @@ def make_handler(runtime: HubRuntime):
                     continue
                 if 1 <= event_id <= MAX_SQLITE_ID:
                     ids.append(event_id)
-            updated = self._admin_write(runtime.db.batch_update_event_status, ids, status)
+            ids = list(dict.fromkeys(ids))
+            updated = self._admin_write(
+                runtime.db.batch_update_event_status, ids, status, expected_status=expected_status,
+            )
+            skipped = max(0, len(ids) - updated)
             runtime.sse.publish("event_update", {"updated": updated, "notify": False})
-            self._send_json(200, {"ok": True, "updated": updated})
+            self._send_json(200, {"ok": True, "updated": updated, "skipped": skipped})
 
         def _handle_create_node(self) -> None:
             body, code = self._read_json_body()

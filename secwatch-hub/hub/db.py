@@ -1,5 +1,8 @@
 """SQLite WAL data layer for SecWatch Hub."""
 
+from __future__ import annotations
+
+from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 import calendar
 import hashlib
@@ -11,6 +14,7 @@ import sqlite3
 import threading
 import time
 from typing import Any, Dict, Iterator, List, Optional, Tuple
+import urllib.parse
 
 from hub import collector_health
 from hub.redaction import redact_fields, redact_node_secret
@@ -178,6 +182,17 @@ CREATE INDEX IF NOT EXISTS idx_login_attempts_ip_ts ON login_attempts(ip, ts DES
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires_at);
 CREATE INDEX IF NOT EXISTS idx_geoip_cache_updated_at ON geoip_cache(updated_at);
 CREATE INDEX IF NOT EXISTS idx_login_attempts_ts ON login_attempts(ts);
+
+CREATE TABLE IF NOT EXISTS totp_recovery_codes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    code_hash TEXT NOT NULL,
+    is_emergency INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    used_at INTEGER,
+    UNIQUE(user_id, code_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_codes_user ON totp_recovery_codes(user_id, used_at);
 """
 
 
@@ -277,6 +292,9 @@ class Database:
         if parent:
             os.makedirs(parent, exist_ok=True)
         self._lock = threading.RLock()
+        self._analytics_sem = threading.BoundedSemaphore(2)
+        self._analytics_cache_lock = threading.Lock()
+        self._analytics_cache: OrderedDict[tuple, Tuple[float, Dict[str, Any]]] = OrderedDict()
         self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -299,6 +317,16 @@ class Database:
             self._conn.execute("ALTER TABLE users ADD COLUMN totp_setup_token_hash TEXT NOT NULL DEFAULT ''")
         if "auth_version" not in user_cols:
             self._conn.execute("ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 1")
+
+        session_cols = {
+            r["name"] for r in self._conn.execute("PRAGMA table_info(sessions)").fetchall()
+        }
+        if "via_recovery" not in session_cols:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN via_recovery INTEGER NOT NULL DEFAULT 0")
+        if "pending_totp_secret" not in session_cols:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN pending_totp_secret TEXT NOT NULL DEFAULT ''")
+        if "pending_totp_at" not in session_cols:
+            self._conn.execute("ALTER TABLE sessions ADD COLUMN pending_totp_at INTEGER NOT NULL DEFAULT 0")
 
         login_cols = {
             r["name"] for r in self._conn.execute("PRAGMA table_info(login_attempts)").fetchall()
@@ -457,9 +485,10 @@ class Database:
         self, user_id: int, secret: str, enabled: bool, *,
         auth_version: Optional[int] = None, expected_secret: Optional[str] = None,
         expected_setup_token_hash: Optional[str] = None,
+        recovery_code_hashes: Optional[List[str]] = None,
     ) -> bool:
         now = int(time.time())
-        with self.tx() as conn:
+        with self.tx(immediate=True) as conn:
             cur = conn.execute(
                 """UPDATE users
                    SET totp_secret = ?, totp_enabled = ?, totp_last_step = -1, totp_setup_token_hash = '',
@@ -472,6 +501,112 @@ class Database:
             )
             if not cur.rowcount:
                 return False
+            conn.execute("DELETE FROM totp_recovery_codes WHERE user_id = ?", (user_id,))
+            if enabled and recovery_code_hashes:
+                conn.executemany(
+                    "INSERT INTO totp_recovery_codes(user_id, code_hash, is_emergency, created_at) VALUES (?, ?, 0, ?)",
+                    [(user_id, h, now) for h in recovery_code_hashes],
+                )
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            return True
+
+    def replace_recovery_codes(self, user_id: int, code_hashes: List[str], *, auth_version: Optional[int] = None) -> bool:
+        now = int(time.time())
+        with self.tx(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT id FROM users WHERE id = ? AND totp_enabled = 1 AND auth_version = COALESCE(?, auth_version)",
+                (user_id, auth_version),
+            ).fetchone()
+            if not row:
+                return False
+            conn.execute("DELETE FROM totp_recovery_codes WHERE user_id = ?", (user_id,))
+            conn.executemany(
+                "INSERT INTO totp_recovery_codes(user_id, code_hash, is_emergency, created_at) VALUES (?, ?, 0, ?)",
+                [(user_id, h, now) for h in code_hashes],
+            )
+            return True
+
+    def issue_emergency_recovery_code(self, user_id: int, code_hash: str) -> bool:
+        """Insert a single-use emergency recovery code and revoke all existing sessions without disabling 2FA."""
+        now = int(time.time())
+        with self.tx(immediate=True) as conn:
+            cur = conn.execute(
+                "UPDATE users SET updated_at = ?, auth_version = auth_version + 1 WHERE id = ? AND totp_enabled = 1",
+                (now, user_id),
+            )
+            if not cur.rowcount:
+                return False
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            conn.execute(
+                "INSERT INTO totp_recovery_codes(user_id, code_hash, is_emergency, created_at) VALUES (?, ?, 1, ?)",
+                (user_id, code_hash, now),
+            )
+            return True
+
+    def has_unused_recovery_code(self, user_id: int, code_hash: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM totp_recovery_codes WHERE user_id = ? AND code_hash = ? AND used_at IS NULL LIMIT 1",
+                (user_id, code_hash),
+            ).fetchone()
+            return row is not None
+
+    def consume_recovery_code(self, user_id: int, code_hash: str) -> bool:
+        now = int(time.time())
+        with self.tx(immediate=True) as conn:
+            cur = conn.execute(
+                "UPDATE totp_recovery_codes SET used_at = ? WHERE user_id = ? AND code_hash = ? AND used_at IS NULL",
+                (now, user_id, code_hash),
+            )
+            return cur.rowcount == 1
+
+    def count_unused_recovery_codes(self, user_id: int) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM totp_recovery_codes WHERE user_id = ? AND used_at IS NULL",
+                (user_id,),
+            ).fetchone()
+            return int(row["c"]) if row else 0
+
+    def set_session_pending_totp(self, token_hash: str, secret: str) -> bool:
+        now = int(time.time())
+        with self.tx() as conn:
+            cur = conn.execute(
+                "UPDATE sessions SET pending_totp_secret = ?, pending_totp_at = ? WHERE token_hash = ? AND via_recovery = 1 AND expires_at > ?",
+                (secret, now, token_hash, now),
+            )
+            return cur.rowcount == 1
+
+    def complete_recovery_totp_rebind(
+        self, user_id: int, new_secret: str, new_code_hashes: List[str], *, auth_version: int,
+        session_token_hash: Optional[str] = None,
+    ) -> bool:
+        """Atomically replace TOTP secret, issue fresh recovery codes, bump auth_version, and revoke all sessions."""
+        now = int(time.time())
+        with self.tx(immediate=True) as conn:
+            if session_token_hash is not None:
+                sess_ok = conn.execute(
+                    """SELECT 1 FROM sessions
+                       WHERE token_hash = ? AND user_id = ? AND via_recovery = 1
+                         AND pending_totp_secret = ? AND expires_at > ?""",
+                    (session_token_hash, user_id, new_secret, now),
+                ).fetchone()
+                if not sess_ok:
+                    return False
+            cur = conn.execute(
+                """UPDATE users
+                   SET totp_secret = ?, totp_enabled = 1, totp_last_step = -1, totp_setup_token_hash = '',
+                       updated_at = ?, auth_version = auth_version + 1
+                   WHERE id = ? AND totp_enabled = 1 AND auth_version = ?""",
+                (new_secret, now, user_id, auth_version),
+            )
+            if not cur.rowcount:
+                return False
+            conn.execute("DELETE FROM totp_recovery_codes WHERE user_id = ?", (user_id,))
+            conn.executemany(
+                "INSERT INTO totp_recovery_codes(user_id, code_hash, is_emergency, created_at) VALUES (?, ?, 0, ?)",
+                [(user_id, h, now) for h in new_code_hashes],
+            )
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
             return True
 
@@ -508,6 +643,7 @@ class Database:
     def create_session(
         self, token_hash: str, user_id: int, ip: str, user_agent: str,
         expires_at: int, *, auth_version: int, matched_step: Optional[int] = None,
+        via_recovery: bool = False, recovery_code_hash: Optional[str] = None,
     ) -> bool:
         now = int(time.time())
         with self.tx() as conn:
@@ -519,11 +655,35 @@ class Database:
                 )
                 if not consumed.rowcount:
                     return False
+            if via_recovery:
+                if not recovery_code_hash:
+                    return False
+                cur = conn.execute(
+                    """INSERT INTO sessions(token_hash, user_id, ip, user_agent, created_at, expires_at, via_recovery)
+                       SELECT ?, id, ?, ?, ?, ?, 1 FROM users
+                       WHERE id = ? AND auth_version = ? AND totp_enabled = 1
+                         AND EXISTS (
+                             SELECT 1 FROM totp_recovery_codes
+                             WHERE user_id = ? AND code_hash = ? AND used_at IS NULL
+                         )""",
+                    (token_hash, ip[:64], user_agent[:256], now, expires_at,
+                     user_id, auth_version, user_id, recovery_code_hash),
+                )
+                if cur.rowcount <= 0:
+                    return False
+                consumed_rc = conn.execute(
+                    "UPDATE totp_recovery_codes SET used_at = ? WHERE user_id = ? AND code_hash = ? AND used_at IS NULL",
+                    (now, user_id, recovery_code_hash),
+                )
+                if consumed_rc.rowcount != 1:
+                    raise RuntimeError("Recovery code consumption failed after session insert")
+                return True
+            expected_totp_enabled = 1 if matched_step is not None else 0
             cur = conn.execute(
-                """INSERT INTO sessions(token_hash, user_id, ip, user_agent, created_at, expires_at)
-                   SELECT ?, id, ?, ?, ?, ? FROM users WHERE id = ? AND auth_version = ? AND totp_enabled = ?""",
-                (token_hash, ip[:64], user_agent[:256], now, expires_at, user_id, auth_version,
-                 int(matched_step is not None)),
+                """INSERT INTO sessions(token_hash, user_id, ip, user_agent, created_at, expires_at, via_recovery)
+                   SELECT ?, id, ?, ?, ?, ?, 0 FROM users WHERE id = ? AND auth_version = ? AND totp_enabled = ?""",
+                (token_hash, ip[:64], user_agent[:256], now, expires_at,
+                 user_id, auth_version, expected_totp_enabled),
             )
             return cur.rowcount > 0
 
@@ -532,14 +692,19 @@ class Database:
         with self._lock:
             row = self._conn.execute(
                 """
-                SELECT s.id AS session_id, s.expires_at, u.id AS user_id, u.username, u.auth_version
+                SELECT s.id AS session_id, s.expires_at, s.via_recovery, s.pending_totp_secret, s.pending_totp_at,
+                       u.id AS user_id, u.username, u.auth_version
                 FROM sessions s
                 JOIN users u ON u.id = s.user_id
                 WHERE s.token_hash = ? AND s.expires_at > ?
                 """,
                 (token_hash, now),
             ).fetchone()
-            return dict(row) if row else None
+            if not row:
+                return None
+            res = dict(row)
+            res["via_recovery"] = bool(res.get("via_recovery"))
+            return res
 
     def delete_session(self, token_hash: str) -> None:
         with self.tx() as conn:
@@ -1087,7 +1252,7 @@ class Database:
 
     # --- Events ---
 
-    STATEFUL_RULES = ("PROC-301", "PROC-302", "DOCK-501")
+    STATEFUL_RULES = ("PROC-301", "PROC-302", "DOCK-501", "NET-304")
 
     def enqueue_delivery(self, event: dict, channel: str, destination: str,
                          cooldown_key: str, cooldown: int) -> None:
@@ -1469,16 +1634,62 @@ class Database:
             conn.execute("UPDATE events SET whitelisted=1 WHERE id=?", (event_id,))
             return "ok", self.get_event(event_id), matched
 
-    def batch_update_event_status(self, event_ids: List[int], status: str) -> int:
+    def batch_update_event_status(
+        self, event_ids: List[int], status: str, *, expected_status: Optional[str] = None,
+    ) -> int:
         if not event_ids:
             return 0
         placeholders = ",".join("?" for _ in event_ids)
+        sql = f"UPDATE events SET status=?, reviewed_at=? WHERE id IN ({placeholders})"
+        params: List[Any] = [status, None if status == "open" else int(time.time()), *event_ids]
+        if expected_status is not None:
+            sql += " AND status = ?"
+            params.append(expected_status)
         with self.tx() as conn:
-            cur = conn.execute(
-                f"UPDATE events SET status=?, reviewed_at=? WHERE id IN ({placeholders})",
-                [status, None if status == "open" else int(time.time()), *event_ids],
-            )
+            cur = conn.execute(sql, params)
             return int(cur.rowcount)
+
+    def get_max_event_id(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM events").fetchone()
+            return int(row["m"]) if row and row["m"] is not None else 0
+
+    def count_prior_ssh_explicit_fails(
+        self, node_id: str, src_ip: str, since_ts: int, before_ts: int,
+        *, max_id: Optional[int] = None,
+    ) -> Dict[str, int]:
+        """Count prior SSH-101 explicit auth failures (password_fail + pubkey_fail) strictly before before_ts."""
+        if not node_id or not src_ip or since_ts >= before_ts:
+            return {"total": 0, "password_fail": 0, "pubkey_fail": 0}
+        sql = """SELECT raw_json FROM events
+                 WHERE node_id = ? AND src_ip = ? AND rule_id = 'SSH-101'
+                   AND ts >= ? AND ts < ? AND status != 'ignored' AND whitelisted = 0"""
+        params: List[Any] = [node_id, src_ip, since_ts, before_ts]
+        if max_id is not None:
+            sql += " AND id <= ?"
+            params.append(int(max_id))
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
+        pwd_fails = 0
+        pub_fails = 0
+        total_explicit = 0
+        for r in rows:
+            raw = _safe_json_loads(r["raw_json"], {})
+            if not isinstance(raw, dict):
+                continue
+            reasons = raw.get("reasons") if isinstance(raw.get("reasons"), dict) else {}
+            pf = reasons.get("password_fail") if type(reasons.get("password_fail")) is int and reasons.get("password_fail") > 0 else 0
+            pkf = reasons.get("pubkey_fail") if type(reasons.get("pubkey_fail")) is int and reasons.get("pubkey_fail") > 0 else 0
+            exp = raw.get("explicit_fail_count")
+            if type(exp) is int and exp >= 0:
+                total_explicit += exp
+                pwd_fails += pf
+                pub_fails += pkf
+            else:
+                total_explicit += pf + pkf
+                pwd_fails += pf
+                pub_fails += pkf
+        return {"total": total_explicit, "password_fail": pwd_fails, "pubkey_fail": pub_fails}
 
     @staticmethod
     def _serialize_event(row: sqlite3.Row) -> Dict[str, Any]:
@@ -1817,6 +2028,147 @@ class Database:
             "top_ips": top_ips,
             "active_service_visitors": active_visitors,
         }
+
+    CROSS_NODE_WINDOWS = {"24h": 24 * 3600, "7d": 7 * 24 * 3600}
+    CROSS_NODE_ATTACK_RULES = (
+        "'SSH-101','SSH-102','PRIV-103','ACCT-104','FIM-201',"
+        "'PROC-301','PROC-302','FW-401','FW-402','WEB-401','WEB-402','WEB-403',"
+        "'DOCK-501','FRP-601','HUB-901'"
+    )
+
+    @classmethod
+    def cross_node_ips_sql(cls) -> str:
+        return f"""
+            SELECT e.src_ip,
+                   COUNT(DISTINCT e.node_id) AS node_count,
+                   GROUP_CONCAT(DISTINCT e.node_id) AS node_ids,
+                   COUNT(*) AS event_count,
+                   COALESCE(SUM({_event_count_sql('e.count')}), 0) AS hits,
+                   GROUP_CONCAT(DISTINCT e.rule_id) AS rules,
+                   MIN(CASE e.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END) AS sev_rank,
+                   MIN(e.ts) AS first_ts,
+                   MAX(e.ts) AS last_ts,
+                   g.country_code, g.country_name, g.asn, g.org, g.is_private
+            FROM events e
+            LEFT JOIN geoip_cache g ON g.ip = e.src_ip
+            WHERE e.ts BETWEEN ? AND ?
+              AND e.src_ip != ''
+              AND e.whitelisted = 0
+              AND e.status != 'ignored'
+              AND e.severity != 'info'
+              AND NOT (e.rule_id = 'SSH-102' AND e.status = 'resolved')
+              AND +e.rule_id IN ({cls.CROSS_NODE_ATTACK_RULES})
+              {EXCLUDE_UNBAN_SQL}
+            GROUP BY e.src_ip
+            HAVING COUNT(DISTINCT e.node_id) >= ?
+            ORDER BY node_count DESC, sev_rank ASC, hits DESC, last_ts DESC
+            LIMIT ?
+        """
+
+    def query_cross_node_ips(
+        self,
+        *,
+        window: str = "24h",
+        min_nodes: int = 2,
+        limit: int = 200,
+        timeout_seconds: float = 3.0,
+        bypass_cache: bool = False,
+    ) -> Dict[str, Any]:
+        """Aggregate cross-node attacking IPs on a short-lived read-only SQLite connection."""
+        win_sec = self.CROSS_NODE_WINDOWS.get(window)
+        if win_sec is None:
+            raise ValueError("仅支持 24h 或 7d 时间窗口")
+        min_nodes = max(2, min(100, int(min_nodes)))
+        limit = max(1, min(200, int(limit)))
+        cache_key = (window, min_nodes, limit)
+
+        if not bypass_cache:
+            now_mono = time.monotonic()
+            with self._analytics_cache_lock:
+                cached = self._analytics_cache.get(cache_key)
+                if cached and (now_mono - cached[0]) < 60.0:
+                    self._analytics_cache.move_to_end(cache_key)
+                    return {**cached[1], "cached": True}
+
+        if not self._analytics_sem.acquire(blocking=False):
+            return {"busy": True, "items": []}
+
+        ro_conn: Optional[sqlite3.Connection] = None
+        try:
+            now = int(time.time())
+            since_ts = now - win_sec
+            latest_ts = now + 300
+            abs_path = os.path.abspath(self.db_path)
+            uri = f"file:{urllib.parse.quote(abs_path, safe='/')}?mode=ro"
+            ro_conn = sqlite3.connect(uri, uri=True, timeout=2.0)
+            ro_conn.row_factory = sqlite3.Row
+            ro_conn.execute("PRAGMA query_only = ON")
+            ro_conn.execute("PRAGMA busy_timeout = 2000")
+
+            deadline = time.monotonic() + max(0.2, float(timeout_seconds))
+            ro_conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
+
+            rows = ro_conn.execute(
+                self.cross_node_ips_sql(),
+                (since_ts, latest_ts, min_nodes, limit + 1),
+            ).fetchall()
+            node_name_map = {
+                nr["id"]: nr["name"]
+                for nr in ro_conn.execute("SELECT id, name FROM nodes").fetchall()
+            }
+
+            truncated = len(rows) > limit
+            rows = rows[:limit]
+            sev_map = {1: "critical", 2: "high", 3: "medium", 4: "info"}
+            items: List[Dict[str, Any]] = []
+            for r in rows:
+                resolved_nodes = sorted({
+                    node_name_map.get(nid, "SecWatch Hub" if nid == "hub" else nid)
+                    for nid in (r["node_ids"] or "").split(",")
+                    if nid
+                })
+                items.append({
+                    "ip": r["src_ip"],
+                    "node_count": int(r["node_count"]),
+                    "nodes": resolved_nodes,
+                    "event_count": int(r["event_count"]),
+                    "hits": int(r["hits"]),
+                    "rules": sorted({x for x in (r["rules"] or "").split(",") if x}),
+                    "max_severity": sev_map.get(int(r["sev_rank"] or 4), "medium"),
+                    "first_ts": int(r["first_ts"]),
+                    "last_ts": int(r["last_ts"]),
+                    "country_code": r["country_code"] or "",
+                    "country_name": r["country_name"] or "",
+                    "asn": r["asn"] or "",
+                    "org": r["org"] or "",
+                    "is_private": bool(r["is_private"]) if r["is_private"] is not None else False,
+                })
+            result = {
+                "window": window,
+                "min_nodes": min_nodes,
+                "generated_at": now,
+                "truncated": truncated,
+                "cached": False,
+                "items": items,
+            }
+            if not bypass_cache:
+                with self._analytics_cache_lock:
+                    self._analytics_cache[cache_key] = (time.monotonic(), result)
+                    self._analytics_cache.move_to_end(cache_key)
+                    while len(self._analytics_cache) > 16:
+                        self._analytics_cache.popitem(last=False)
+            return result
+        except sqlite3.OperationalError as exc:
+            if "interrupted" in str(exc).lower():
+                return {"timeout": True, "items": []}
+            raise
+        finally:
+            if ro_conn is not None:
+                try:
+                    ro_conn.close()
+                except Exception:
+                    pass
+            self._analytics_sem.release()
 
     def cleanup_expired(
         self,
