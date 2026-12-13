@@ -22,6 +22,7 @@ import stat
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
+import unicodedata
 import urllib.parse
 
 from hub.auth import (
@@ -34,15 +35,16 @@ from hub.auth import (
     generate_recovery_codes,
     generate_totp_secret,
     hash_password,
+    match_totp_step,
     sha256_hex,
     verify_password,
-    verify_totp,
+    record_auth_failure,
 )
 from hub.config import HUB_VERSION, TELEGRAM_TOKEN_PATTERN, HubConfig, load_config, parse_telegram_user_ids
 from hub.collector_health import RULES as COLLECTOR_RULES
 from hub.db import TOTP_SETUP_TTL, Database, finding_key
 from hub.geoip import GeoIPWorker
-from hub.notifier import Notifier, is_http_url
+from hub.notifier import Notifier, is_safe_webhook_url
 from hub.qrcode_svg import make_qr_svg
 from hub.redaction import redact_fields, redact_node_secret
 from hub.rules import (
@@ -53,6 +55,7 @@ from hub.rules import (
     apply_whitelist,
     build_remediation_commands,
     can_whitelist_source,
+    is_valid_listening_port,
     event_presentation,
     is_valid_metric,
     is_valid_service_client,
@@ -112,10 +115,16 @@ def _csv_safe_cell(value: Any) -> str:
         return s
     idx = 0
     n = len(s)
-    while idx < n and (s[idx].isspace() or ord(s[idx]) < 0x20 or ord(s[idx]) == 0x7F):
+    while idx < n and (
+        s[idx].isspace() or ord(s[idx]) < 0x20 or ord(s[idx]) == 0x7F
+        or unicodedata.category(s[idx]) == "Cf"
+    ):
         idx += 1
     first_sig = s[idx] if idx < n else ""
-    if ord(s[0]) < 0x20 or ord(s[0]) == 0x7F or s[0] in ("=", "+", "-", "@") or first_sig in ("=", "+", "-", "@"):
+    if (
+        ord(s[0]) < 0x20 or ord(s[0]) == 0x7F or unicodedata.category(s[0]) == "Cf"
+        or s[0] in ("=", "+", "-", "@") or first_sig in ("=", "+", "-", "@")
+    ):
         return "'" + s
     return s
 
@@ -214,6 +223,7 @@ class HubRuntime:
         self.sse = SSEBroker(max_clients=self.config.max_sse_clients)
         self.telegram_bot = TelegramBotWorker(self.db, self.config, self.notifier, self.sse, stop_event=self._stop)
         self._ingest_lock = threading.Lock()
+        self.sensitive_slots = threading.BoundedSemaphore(2)
         self._ingest_window = -1
         self._ingest_usage: Dict[str, Tuple[int, int]] = {}
         self._bg_threads: List[threading.Thread] = []
@@ -327,24 +337,22 @@ class HubRuntime:
             self.notifier.stage(event)
         return event
 
-    def emit_hub_lockout_event(self, ip: str, failures: int) -> None:
-        ev = self.store_hub_event(
-            node_id="hub",
-            node_name="SecWatch Hub",
-            rule_id="HUB-901",
-            ts=int(time.time()),
-            severity="high",
-            category="hub",
-            title="监控看板登录遭到爆破并已锁定 IP",
-            summary=f"来源 IP {ip} 短时间连续 {failures} 次登录失败，已自动锁定",
-            src_ip=ip,
-            target="/api/auth/login",
-            count=failures,
-            status="open",
-            whitelisted=0,
-            raw={"ip": ip, "failures": failures},
-        )
-        self.geoip.enqueue(ip)
+    def emit_hub_lockout_event(self, ip: str, failures: int, scope: str = "ip") -> None:
+        titles = {"ip": "来源 IP 登录受限", "username": "账号验证暂时受限", "global": "已启动全局登录保护"}
+        target = {"ip": "该来源 IP", "username": "同一账号", "global": "看板全局"}[scope]
+        with self.db.tx(immediate=True):
+            ev = self.store_hub_event(
+                node_id="hub", node_name="SecWatch Hub", rule_id="HUB-901", ts=int(time.time()),
+                severity="high", category="hub", title=titles[scope],
+                summary=f"{target}累计验证失败 {failures} 次，{titles[scope]}。",
+                src_ip=ip if scope == "ip" else "", target="/api/auth/login",
+                count=failures, status="open", whitelisted=0, raw={"scope": scope, "failures": failures},
+            )
+            self.db.after_commit(lambda: self._publish_lockout(ev))
+
+    def _publish_lockout(self, ev: dict) -> None:
+        if ev["src_ip"]:
+            self.geoip.enqueue(ev["src_ip"])
         self.publish_event(ev, True)
         self.notifier.notify_event_async(ev)
 
@@ -554,6 +562,12 @@ def make_handler(runtime: HubRuntime):
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+                "img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; "
+                "form-action 'self'; frame-ancestors 'none'; frame-src 'none'",
+            )
             if self.close_connection:
                 self.send_header("Connection", "close")
             self.end_headers()
@@ -810,7 +824,7 @@ def make_handler(runtime: HubRuntime):
             if path == "/api/auth/change-password":
                 user = self._require_user(check_csrf=True)
                 if user:
-                    self._handle_change_password(user)
+                    self._sensitive_request(self._handle_change_password, user)
                 return
             if path == "/api/auth/2fa/setup":
                 user = self._require_user(check_csrf=True)
@@ -825,17 +839,17 @@ def make_handler(runtime: HubRuntime):
             if path == "/api/auth/2fa/disable":
                 user = self._require_user(check_csrf=True)
                 if user:
-                    self._handle_2fa_disable(user)
+                    self._sensitive_request(self._handle_2fa_disable, user)
                 return
             if path == "/api/auth/2fa/recovery-codes/regenerate":
                 user = self._require_user(check_csrf=True)
                 if user:
-                    self._handle_2fa_regenerate_recovery_codes(user)
+                    self._sensitive_request(self._handle_2fa_regenerate_recovery_codes, user)
                 return
             if path == "/api/auth/2fa/recovery-rebind/start":
                 user = self._require_user(check_csrf=True, allow_recovery=True)
                 if user:
-                    self._handle_2fa_recovery_rebind_start(user)
+                    self._sensitive_request(self._handle_2fa_recovery_rebind_start, user)
                 return
             if path == "/api/auth/2fa/recovery-rebind/confirm":
                 user = self._require_user(check_csrf=True, allow_recovery=True)
@@ -931,6 +945,43 @@ def make_handler(runtime: HubRuntime):
 
         # --- Endpoint implementations ---
 
+        def _sensitive_request(self, handler, user) -> None:
+            if not runtime.sensitive_slots.acquire(blocking=False):
+                self.close_connection = True
+                self._send_json(429, {"error": "验证请求较多，请稍后重试"}, {"Retry-After": "1"})
+                return
+            try:
+                handler(user)
+            finally:
+                runtime.sensitive_slots.release()
+
+        def _check_sensitive_auth_rate_limit(self, client_ip: str, user_id: int, username: str) -> Optional[int]:
+            allowed, retry_after = check_login_rate_limit(
+                runtime.db, runtime.config, client_ip, account_id=user_id, username=username,
+            )
+            return None if allowed else retry_after
+
+        def _record_sensitive_auth_failure(
+            self, client_ip: str, user_id: int, username: str, reason: str,
+        ) -> Tuple[Optional[int], int]:
+            ua = redact_node_secret(self.headers.get("User-Agent", ""))
+            lockout_failures = 0
+            retry_after: Optional[int] = None
+            with runtime.db.tx(immediate=True):
+                allowed, retry = check_login_rate_limit(
+                    runtime.db, runtime.config, client_ip, account_id=user_id, username=username,
+                )
+                if not allowed:
+                    retry_after = retry
+                else:
+                    _, crossed = record_auth_failure(
+                        runtime.db, runtime.config, client_ip, username, ua, reason, user_id,
+                        runtime.emit_hub_lockout_event,
+                    )
+                    if crossed:
+                        lockout_failures = runtime.config.login_max_failures
+            return retry_after, lockout_failures
+
         def _handle_login(self) -> None:
             body, code = self._read_json_body()
             if body is None:
@@ -946,6 +997,8 @@ def make_handler(runtime: HubRuntime):
 
             client_ip = self._client_ip()
             ua = redact_node_secret(self.headers.get("User-Agent", ""))
+            token = self._get_session_token()
+            has_valid_session = bool(token and runtime.db.get_session_user(sha256_hex(token)))
             res = attempt_login(
                 runtime.db,
                 runtime.config,
@@ -955,7 +1008,8 @@ def make_handler(runtime: HubRuntime):
                 user_agent=ua,
                 totp_input=totp_input,
                 recovery_code=recovery_code,
-                on_lockout=runtime.emit_hub_lockout_event,
+                stage_lockout=runtime.emit_hub_lockout_event,
+                skip_global_limit=has_valid_session,
             )
             if not res["ok"]:
                 if client_ip:
@@ -963,6 +1017,7 @@ def make_handler(runtime: HubRuntime):
                 self._send_json(
                     res["status"],
                     {"error": res["error"], "totp_required": bool(res.get("totp_required"))},
+                    {"Retry-After": str(res["retry_after"])} if res.get("retry_after") else None,
                 )
                 return
 
@@ -1051,7 +1106,8 @@ def make_handler(runtime: HubRuntime):
                     or int(time.time()) - db_user["updated_at"] >= TOTP_SETUP_TTL):
                 self._send_json(409, {"error": "此两步验证设置页已失效，请重新生成密钥和二维码"})
                 return
-            if not verify_totp(str(db_user["totp_secret"]), totp_input):
+            matched_step = match_totp_step(str(db_user["totp_secret"]), totp_input)
+            if matched_step is None:
                 self._send_json(400, {"error": "动态验证码错误，请确认设备时间同步后重试"})
                 return
             secret = db_user["totp_secret"]
@@ -1059,7 +1115,7 @@ def make_handler(runtime: HubRuntime):
             if not self._admin_write(
                 runtime.db.set_user_totp, db_user["id"], secret, enabled=True,
                 auth_version=user["auth_version"], expected_secret=secret,
-                expected_setup_token_hash=setup_hash, recovery_code_hashes=recovery_hashes,
+                expected_setup_token_hash=setup_hash, recovery_code_hashes=recovery_hashes, matched_step=matched_step,
             ):
                 self._send_json(409, {"error": "此两步验证设置页已失效，请重新生成密钥和二维码"})
                 return
@@ -1077,14 +1133,53 @@ def make_handler(runtime: HubRuntime):
                 return
             password = str(body.get("password") or "")
             totp_input = str(body.get("code") or "").strip()
-            db_user = runtime.db.get_user_by_id(int(user["user_id"]))
-            if not db_user or not verify_password(password, db_user["password_hash"]):
+            user_id = int(user["user_id"])
+            client_ip = self._client_ip()
+            db_user = runtime.db.get_user_by_id(user_id)
+            if not db_user:
                 self._send_json(401, {"error": "当前密码错误"})
                 return
-            if db_user.get("totp_enabled") and not verify_totp(str(db_user.get("totp_secret") or ""), totp_input):
-                self._send_json(400, {"error": "两步验证码错误"})
+            retry_after = self._check_sensitive_auth_rate_limit(client_ip, user_id, db_user["username"])
+            if retry_after is not None:
+                self._send_json(429, {"error": f"验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
                 return
-            if not self._admin_write(runtime.db.set_user_totp, db_user["id"], "", enabled=False, auth_version=user["auth_version"]):
+            if not verify_password(password, db_user["password_hash"]):
+                retry_after, _ = self._record_sensitive_auth_failure(
+                    client_ip, user_id, db_user["username"], "2fa_disable_bad_password",
+                )
+                if retry_after is not None:
+                    self._send_json(429, {"error": f"验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
+                else:
+                    self._send_json(401, {"error": "当前密码错误"})
+                return
+            if db_user.get("totp_enabled"):
+                matched_step = match_totp_step(str(db_user.get("totp_secret") or ""), totp_input)
+                if matched_step is None:
+                    retry_after, _ = self._record_sensitive_auth_failure(
+                        client_ip, user_id, db_user["username"], "2fa_disable_bad_totp",
+                    )
+                    if retry_after is not None:
+                        self._send_json(429, {"error": f"验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
+                    else:
+                        self._send_json(400, {"error": "两步验证码错误"})
+                    return
+                outcome = self._admin_write(
+                    runtime.db.disable_user_totp_with_step, user_id,
+                    auth_version=user["auth_version"], matched_step=matched_step,
+                )
+                if outcome == "replay":
+                    retry_after, _ = self._record_sensitive_auth_failure(
+                        client_ip, user_id, db_user["username"], "2fa_disable_totp_replay",
+                    )
+                    if retry_after is not None:
+                        self._send_json(429, {"error": f"验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
+                    else:
+                        self._send_json(400, {"error": "两步验证码已使用，请等待下一组动态码"})
+                    return
+                if outcome != "ok":
+                    self._send_json(409, {"error": "账号认证设置已变更，请刷新后再试"})
+                    return
+            elif not self._admin_write(runtime.db.set_user_totp, db_user["id"], "", enabled=False, auth_version=user["auth_version"]):
                 self._send_json(409, {"error": "账号认证设置已变更，请刷新后再试"})
                 return
             LOG.info("Admin action=2fa_disable target=%s", user["username"])
@@ -1100,21 +1195,50 @@ def make_handler(runtime: HubRuntime):
                 return
             password = str(body.get("password") or "")
             totp_input = str(body.get("code") or "").strip()
-            db_user = runtime.db.get_user_by_id(int(user["user_id"]))
+            user_id = int(user["user_id"])
+            client_ip = self._client_ip()
+            db_user = runtime.db.get_user_by_id(user_id)
             if not db_user or not db_user.get("totp_enabled"):
                 self._send_json(400, {"error": "尚未开启两步验证"})
                 return
-            if not verify_password(password, db_user["password_hash"]):
-                self._send_json(400, {"error": "当前密码错误", "password_invalid": True})
+            retry_after = self._check_sensitive_auth_rate_limit(client_ip, user_id, db_user["username"])
+            if retry_after is not None:
+                self._send_json(429, {"error": f"验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
                 return
-            if not verify_totp(str(db_user.get("totp_secret") or ""), totp_input):
-                self._send_json(400, {"error": "两步验证码错误"})
+            if not verify_password(password, db_user["password_hash"]):
+                retry_after, _ = self._record_sensitive_auth_failure(
+                    client_ip, user_id, db_user["username"], "regen_recovery_bad_password",
+                )
+                if retry_after is not None:
+                    self._send_json(429, {"error": f"验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
+                else:
+                    self._send_json(400, {"error": "当前密码错误", "password_invalid": True})
+                return
+            matched_step = match_totp_step(str(db_user.get("totp_secret") or ""), totp_input)
+            if matched_step is None:
+                retry_after, _ = self._record_sensitive_auth_failure(
+                    client_ip, user_id, db_user["username"], "regen_recovery_bad_totp",
+                )
+                if retry_after is not None:
+                    self._send_json(429, {"error": f"验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
+                else:
+                    self._send_json(400, {"error": "两步验证码错误"})
                 return
             recovery_codes, recovery_hashes = generate_recovery_codes()
-            if not self._admin_write(
-                runtime.db.replace_recovery_codes, db_user["id"], recovery_hashes,
-                auth_version=user["auth_version"],
-            ):
+            outcome = self._admin_write(
+                runtime.db.replace_recovery_codes_with_totp, user_id, recovery_hashes,
+                auth_version=user["auth_version"], matched_step=matched_step,
+            )
+            if outcome == "replay":
+                retry_after, _ = self._record_sensitive_auth_failure(
+                    client_ip, user_id, db_user["username"], "regen_recovery_totp_replay",
+                )
+                if retry_after is not None:
+                    self._send_json(429, {"error": f"验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
+                else:
+                    self._send_json(400, {"error": "两步验证码已使用，请等待下一组动态码"})
+                return
+            if outcome != "ok":
                 self._send_json(409, {"error": "账号认证设置已变更，请刷新后再试"})
                 return
             LOG.info("Admin action=2fa_regenerate_recovery_codes target=%s", user["username"])
@@ -1130,37 +1254,24 @@ def make_handler(runtime: HubRuntime):
                 return
             client_ip = self._client_ip()
             user_id = int(user["user_id"])
-            allowed, retry_after = check_login_rate_limit(runtime.db, runtime.config, client_ip, account_id=user_id)
-            if not allowed:
-                self._send_json(429, {"error": f"密码验证失败次数过多，请在 {retry_after} 秒后重试"})
-                return
-            password = str(body.get("password") or "")
             db_user = runtime.db.get_user_by_id(user_id)
             if not db_user or not db_user.get("totp_enabled"):
                 self._send_json(400, {"error": "当前账号未启用两步验证"})
                 return
+            retry_after = self._check_sensitive_auth_rate_limit(client_ip, user_id, db_user["username"])
+            if retry_after is not None:
+                self._send_json(429, {"error": f"密码验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
+                return
+            password = str(body.get("password") or "")
             password_ok = verify_password(password, db_user["password_hash"])
-            lockout_failures = 0
-            with runtime.db.tx(immediate=True):
-                allowed, retry_after = check_login_rate_limit(runtime.db, runtime.config, client_ip, account_id=user_id)
-                if not allowed:
-                    self._send_json(429, {"error": f"密码验证失败次数过多，请在 {retry_after} 秒后重试"})
-                    return
-                if not password_ok:
-                    ua = redact_node_secret(self.headers.get("User-Agent", ""))
-                    runtime.db.record_login_attempt(
-                        client_ip, success=False, username=db_user["username"], user_agent=ua,
-                        reason="rebind_bad_password", account_id=user_id,
-                    )
-                    failures = runtime.db.count_recent_login_failures(
-                        client_ip, int(time.time()) - runtime.config.login_window_seconds,
-                    )
-                    if failures == runtime.config.login_max_failures:
-                        lockout_failures = failures
             if not password_ok:
-                if lockout_failures:
-                    runtime.emit_hub_lockout_event(client_ip, lockout_failures)
-                self._send_json(400, {"error": "当前密码错误", "password_invalid": True})
+                retry_after, _ = self._record_sensitive_auth_failure(
+                    client_ip, user_id, db_user["username"], "rebind_bad_password",
+                )
+                if retry_after is not None:
+                    self._send_json(429, {"error": f"密码验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
+                else:
+                    self._send_json(400, {"error": "当前密码错误", "password_invalid": True})
                 return
             secret = generate_totp_secret()
             uri = build_otpauth_uri(db_user["username"], secret, issuer="SecWatch")
@@ -1191,7 +1302,8 @@ def make_handler(runtime: HubRuntime):
             if not pending_secret or int(time.time()) - pending_at >= TOTP_SETUP_TTL:
                 self._send_json(409, {"error": "重绑二维码已过期，请重新验证密码并生成新密钥"})
                 return
-            if not verify_totp(pending_secret, totp_input):
+            matched_step = match_totp_step(pending_secret, totp_input)
+            if matched_step is None:
                 self._send_json(400, {"error": "新两步验证码错误，请确认设备时间同步后重试"})
                 return
             recovery_codes, recovery_hashes = generate_recovery_codes()
@@ -1200,7 +1312,7 @@ def make_handler(runtime: HubRuntime):
                 runtime.db.complete_recovery_totp_rebind,
                 int(user["user_id"]), pending_secret, recovery_hashes,
                 auth_version=int(user["auth_version"]),
-                session_token_hash=sha256_hex(token),
+                session_token_hash=sha256_hex(token), matched_step=matched_step,
                 allow_recovery=True,
             ):
                 self._send_json(409, {"error": "账号认证状态已变更，请重新登录"})
@@ -1235,9 +1347,24 @@ def make_handler(runtime: HubRuntime):
             if len(new_pw) < 10:
                 self._send_json(400, {"error": "新密码长度不能少于 10 位"})
                 return
+            user_id = int(user["user_id"])
+            client_ip = self._client_ip()
             db_user = runtime.db.get_user_by_username(user["username"])
-            if not db_user or not verify_password(old_pw, db_user["password_hash"]):
+            if not db_user:
                 self._send_json(401, {"error": "原密码错误"})
+                return
+            retry_after = self._check_sensitive_auth_rate_limit(client_ip, user_id, db_user["username"])
+            if retry_after is not None:
+                self._send_json(429, {"error": f"密码验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
+                return
+            if not verify_password(old_pw, db_user["password_hash"]):
+                retry_after, _ = self._record_sensitive_auth_failure(
+                    client_ip, user_id, db_user["username"], "change_password_bad_old_password",
+                )
+                if retry_after is not None:
+                    self._send_json(429, {"error": f"密码验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
+                else:
+                    self._send_json(401, {"error": "原密码错误"})
                 return
             if not self._admin_write(runtime.db.update_user_password, db_user["id"], hash_password(new_pw), auth_version=user["auth_version"]):
                 self._send_json(409, {"error": "账号认证设置已变更，请刷新后再试"})
@@ -1263,6 +1390,11 @@ def make_handler(runtime: HubRuntime):
             node = runtime.db.get_node_by_token_hash(sha256_hex(token))
             if not node or not node["enabled"]:
                 self._send_json(401, {"error": "无效或已禁用的节点 Token"})
+                return
+            retry_after = runtime.reserve_ingest_budget(node["id"], requests=1)
+            if retry_after:
+                self.close_connection = True
+                self._send_json(429, {"error": "节点请求频率超限"}, {"Retry-After": str(retry_after)})
                 return
 
             try:
@@ -1305,7 +1437,24 @@ def make_handler(runtime: HubRuntime):
 
             os_info = str(body.get("os_info") or "")
             metrics = redact_fields(body.get("metrics", {}), node_secret)
-            collectors = body.get("collectors") if isinstance(body.get("collectors"), list) else []
+            raw_collectors = body.get("collectors")
+            if raw_collectors is not None:
+                if (
+                    not isinstance(raw_collectors, list)
+                    or len(raw_collectors) > 64
+                    or not all(isinstance(c, str) for c in raw_collectors)
+                ):
+                    self._send_json(400, {"error": "collectors 必须为最多 64 项的字符串列表"})
+                    return
+                collectors: List[str] = []
+                for item in raw_collectors:
+                    val = item.strip()[:32]
+                    if val and val not in collectors:
+                        collectors.append(val)
+                        if len(collectors) >= 32:
+                            break
+            else:
+                collectors = []
             listening_ports = body.get("listening_ports", [])
             service_clients = body.get("service_clients", [])
             raw_events = body.get("events", [])
@@ -1323,9 +1472,9 @@ def make_handler(runtime: HubRuntime):
                 return
             if (
                 not isinstance(listening_ports, list) or len(listening_ports) > 100
-                or not all(isinstance(item, dict) for item in listening_ports)
+                or not all(is_valid_listening_port(item) for item in listening_ports)
             ):
-                self._send_json(400, {"error": "listening_ports 必须为最多 100 项的对象列表"})
+                self._send_json(400, {"error": "listening_ports 必须为最多 100 项的有效监听对象列表"})
                 return
             if (
                 not isinstance(service_clients, list) or len(service_clients) > 200
@@ -1981,8 +2130,8 @@ def make_handler(runtime: HubRuntime):
             if "webhook_url" in body:
                 wh = str(body["webhook_url"] or "").strip()
                 if wh != "__KEEP__":
-                    if wh and not is_http_url(wh):
-                        self._send_json(400, {"error": "Webhook URL 必须使用 HTTP 或 HTTPS"})
+                    if wh and not is_safe_webhook_url(wh):
+                        self._send_json(400, {"error": "Webhook URL 必须为公网 HTTP/HTTPS 地址（禁止私网、回环或保留地址）"})
                         return
                     updates["webhook_url"] = wh
             if "notify_cooldown_seconds" in body:
@@ -2184,6 +2333,13 @@ def main() -> None:
     signal.signal(signal.SIGINT, request_shutdown)
     runtime.start_background()
     print(f"[SecWatch Hub] Listening on http://{runtime.config.host}:{runtime.config.port}", flush=True)
+    if runtime.config.trust_proxy and not runtime.config.trusted_proxies:
+        print(
+            "[SecWatch Hub] Warning: SECWATCH_TRUST_PROXY=true with empty SECWATCH_TRUSTED_PROXIES "
+            "trusts loopback/RFC1918/link-local peers for X-Forwarded-For. "
+            "Set SECWATCH_TRUSTED_PROXIES explicitly behind a reverse proxy.",
+            flush=True,
+        )
     if runtime.initial_password_path:
         print(f"[SecWatch Hub] Retrieve initial password from {runtime.initial_password_path} "
               "and remove that file after changing the password.", flush=True)

@@ -169,8 +169,11 @@ class TotpRecoveryAndRebindTests(unittest.TestCase):
         st, _, _ = self.h.login(recovery_code=codes[1])
         self.assertEqual(st, 401)
 
-        # New TOTP works and accesses normal dashboard.
-        st, fresh_cookie, login_ok = self.h.login(totp_code=auth.totp_code(new_secret))
+        # Rebinding consumes the proof of possession; the next step grants access.
+        self.assertEqual(self.h.login(totp_code=new_totp)[0], 401)
+        next_time = (int(time.time()) // 30 + 1) * 30 + 1
+        with patch.object(auth.time, "time", return_value=next_time):
+            st, fresh_cookie, login_ok = self.h.login(totp_code=auth.totp_code(new_secret))
         self.assertEqual(st, 200)
         self.assertFalse(login_ok["via_recovery"])
         st, _, _ = self.h.request("GET", "/api/dashboard/summary", cookie=fresh_cookie)

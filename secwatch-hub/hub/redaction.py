@@ -7,7 +7,7 @@ from typing import Any
 # Shared with the standalone Agent. Keep the two implementations byte-identical.
 _REDACTED = "[已脱敏]"
 _SECRET_NAME = (
-    r"(?:[a-z0-9]{1,32}[-_]){0,4}"
+    r"_{0,4}(?:[a-z0-9]{1,32}[-_]){0,8}"
     r"(?:token|accessToken|refreshToken|idToken|authToken|password|passwd|passphrase|pwd|pass|"
     r"pgpassword|mysql_pwd|rediscli_auth|secret|clientSecret|secret[-_]?key|api[-_]?key|access[-_]?key|private[-_]?key|authorization|cookie)"
 )
@@ -21,6 +21,16 @@ _SHORT_OPTIONS = (
     (re.compile(r"(?:^|[\s/])(?:mysql|mariadb|mysqldump)\s"), re.compile(r"(?<!\S)-p(?=\S)")),
     (re.compile(r"(?:^|[\s/])curl\s"), re.compile(r"(?<!\S)(?:-u|--user[= ])\s*")),
     (re.compile(r"(?:^|[\s/])redis-cli\s"), re.compile(r"(?<!\S)-a\s+")),
+    (re.compile(r"(?:^|[\s/])aws\s+configure\s+set\s+", re.I),
+     re.compile(r"(?:--[a-z0-9_-]+(?:=\S+|\s+[^-\s]\S*)?\s+){0,16}" + _SECRET_NAME + r"\s+", re.I)),
+    (re.compile(r"(?:^|[\s/])(?:docker|podman|nerdctl)\s+login\s+"),
+     re.compile(r"(?<!\S)-p(?:\s*=\s*|\s+|(?=\S))")),
+    (re.compile(r"(?:^|[\s/])htpasswd\s+"),
+     re.compile(
+         r"(?<!\S)-(?:(?=[a-zA-Z]*b)(?=[a-zA-Z]*n)[a-zA-Z]+\s+(?:-\S+\s+){0,8}\S+\s+|"
+         r"(?=[a-zA-Z]*b)(?![a-zA-Z]*n)[a-zA-Z]+\s+(?:-\S+\s+){0,8}\S+\s+\S+\s+)"
+     )),
+    (re.compile(r"(?:^|[\s/])openssl\s+"), re.compile(r"(?<!\S)-k\s+")),
 )
 # Command and sudo logs may flatten quoted arguments. After an ambiguous secret
 # argument never try to guess where a password containing spaces ends.

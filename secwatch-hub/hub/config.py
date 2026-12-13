@@ -8,7 +8,7 @@ import os
 import re
 
 
-HUB_VERSION = "3.0.0"
+HUB_VERSION = "3.0.1"
 TELEGRAM_TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]{20,}")
 
 
@@ -68,6 +68,12 @@ class HubConfig:
     login_window_seconds: int = 15 * 60
     login_max_failures: int = 5
     login_lock_seconds: int = 15 * 60
+    login_username_window_seconds: int = 5 * 60
+    login_username_max_failures: int = 10
+    login_username_lock_seconds: int = 60
+    login_global_window_seconds: int = 60
+    login_global_soft_failures: int = 20
+    login_global_max_failures: int = 60
     trusted_proxies: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = ()
     ingest_requests_per_minute: int = 60
     ingest_events_per_minute: int = 2000
@@ -115,5 +121,7 @@ def load_config() -> HubConfig:
         webhook_url=os.environ.get("SECWATCH_WEBHOOK_URL", "").strip(),
         notify_cooldown_seconds=_env_int("SECWATCH_NOTIFY_COOLDOWN_SECONDS", 300, minimum=0),
         mask_node_ip=_env_bool("SECWATCH_MASK_NODE_IP", True),
+        login_global_soft_failures=_env_int("SECWATCH_LOGIN_GLOBAL_SOFT_FAILURES", 20, minimum=0),
+        login_global_max_failures=_env_int("SECWATCH_LOGIN_GLOBAL_MAX_FAILURES", 60, minimum=0),
         trusted_proxies=trusted_proxies,
     )

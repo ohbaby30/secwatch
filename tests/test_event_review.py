@@ -563,7 +563,7 @@ class AgentReliabilityFixTests(unittest.TestCase):
                  patch.object(agent.urllib.request, "build_opener", return_value=FakeOpener()):
                 safe_cfg = agent.AgentConfig("https://hub.example", "tok", "node", insecure_tls=False)
                 upper_cfg = agent.AgentConfig("HTTPS://hub.example", "tok", "node", insecure_tls=False)
-                http_cfg = agent.AgentConfig("http://hub.example", "tok", "node", insecure_tls=False)
+                http_cfg = agent.AgentConfig("http://hub.example", "tok", "node", insecure_tls=False, allow_http=True)
                 insec_cfg = agent.AgentConfig("https://hub.example", "tok", "node", insecure_tls=True)
                 self.assertTrue(agent.post_ingest(safe_cfg, {"events": []}))
                 self.assertTrue(agent.post_ingest(safe_cfg, {"events": []}))

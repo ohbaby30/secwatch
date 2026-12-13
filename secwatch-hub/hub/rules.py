@@ -44,7 +44,7 @@ RULE_CATALOG: Dict[str, RuleMeta] = {
     "TRAF-701": RuleMeta("TRAF-701", "月流量配额预警", "high", "network", "节点当前计费周期已用流量达到或超过设定配额阈值（85% / 95% / 100%）"),
     "AGENT-801": RuleMeta("AGENT-801", "日志采集缺口", "medium", "system", "日志读取达到上限或日志游标恢复，部分记录可能缺失"),
     "HUB-900": RuleMeta("HUB-900", "看板管理员登录", "high", "hub", "监控看板管理员登录记录（陌生新 IP 登录将触发高危告警）"),
-    "HUB-901": RuleMeta("HUB-901", "看板登录爆破锁定", "high", "hub", "监控看板登录接口遭到连续爆破并已锁定来源 IP"),
+    "HUB-901": RuleMeta("HUB-901", "看板登录爆破锁定", "high", "hub", "监控来源 IP、账号或全局验证失败达到限制"),
     "NODE-902": RuleMeta("NODE-902", "节点失联或恢复", "high", "hub", "被控服务器心跳过期失联或恢复上线"),
 }
 
@@ -113,6 +113,26 @@ def is_valid_service_client(client: Any) -> bool:
         and type(connections) is int and 1 <= connections <= MAX_SAFE_INTEGER
         and isinstance(client.get("service", ""), str)
     )
+
+
+def is_valid_listening_port(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    if not set(item.keys()) <= {"proto", "host", "port", "process", "pid"}:
+        return False
+    port = item.get("port")
+    if type(port) is not int or not (0 <= port <= 65535):
+        return False
+    if "proto" in item and (item["proto"] not in ("tcp", "udp")):
+        return False
+    if "host" in item and (not isinstance(item["host"], str) or len(item["host"]) > 64):
+        return False
+    if "process" in item and (not isinstance(item["process"], str) or len(item["process"]) > 128):
+        return False
+    if "pid" in item and item["pid"] is not None:
+        if type(item["pid"]) is not int or not (0 <= item["pid"] <= 4_194_304):
+            return False
+    return True
 
 
 def list_rules_dict() -> List[Dict[str, str]]:
@@ -270,6 +290,8 @@ def gap_source(event, raw):
 
 def _oracle_operation(raw, target):
     """Identify a narrow set of sudo requests. Never infer success or trust."""
+    if raw.get("outcome") in ("auth_failed", "not_in_sudoers"):
+        return None
     cmd, line = raw.get("command"), raw.get("line")
     if (target != "snap_daemon" or raw.get("actor") != target
             or not isinstance(cmd, str) or not isinstance(line, str)
@@ -302,14 +324,26 @@ def _oracle_operation(raw, target):
     return None
 
 
+_SUDO_FAIL_LINE_RE = re.compile(
+    r"(?:\b\d+\s+incorrect password attempts?|\bNOT in sudoers|\bauthentication failure"
+    r"|\bcommand not allowed|\buser NOT authorized)",
+    re.I,
+)
+
+
 def _privilege_summary(raw, target):
     command = _text(raw.get("command"))
     line = _text(raw.get("line")).rstrip("\r\n")
+    outcome = _text(raw.get("outcome"))
+    result = re.split(r"\b(?:COMMAND|TTY|PWD|USER|TSID|ENV)=", line, maxsplit=1)[0]
+    if outcome in ("auth_failed", "not_in_sudoers") or (outcome != "command" and _SUDO_FAIL_LINE_RE.search(result)):
+        if "su[" in line and ("FAILED SU" in line or "authentication failure" in line):
+            return f"尝试切换到 {target} 账号时认证失败。"
+        suffix = f"（尝试执行 {command}，未获放行）" if command else "。"
+        return f"{target} 使用 sudo 时认证失败或权限不足{suffix}"
     if not command:
         if "su[" in line and ("FAILED SU" in line or "authentication failure" in line):
             return f"尝试切换到 {target} 账号时认证失败。"
-        if "authentication failure" in line or "NOT in sudoers" in line:
-            return f"{target} 使用 sudo 时认证失败或权限不足。"
         return f"发现与 {target} 有关的提权记录，请核对原始日志。"
     summary = f"{target} 请求用 sudo 执行 {command}"
     if (not raw.get("truncated") and not raw.get("command_truncated")
@@ -494,7 +528,8 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
             summary = "看板管理员登录成功。" + ("该来源 IP 首次出现。" if raw.get("is_new_ip") is True else "")
             steps = ["核对登录时间、来源 IP 和设备。", "若非本人操作，退出陌生会话并更换看板密码。"]
     elif rule == "HUB-901":
-        summary = f"看板登录累计失败 {count} 次，触发了看板自身的登录限制。"
+        scope = {"ip": "该来源 IP", "username": "同一账号", "global": "看板全局"}.get(_text(raw.get("scope")), "看板登录")
+        summary = f"{scope}累计验证失败 {count} 次，触发了看板自身的登录限制。"
         steps = ["检查是否为自己的设备反复输错密码。", "查看同期看板登录成功记录，核对陌生来源。"]
     elif rule == "NODE-902":
         if raw.get("recovered") is True or gone:

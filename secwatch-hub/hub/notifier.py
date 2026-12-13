@@ -5,12 +5,15 @@ from __future__ import annotations
 from collections import OrderedDict
 from email.utils import parsedate_to_datetime
 import hashlib
+import http.client
 import logging
 import ipaddress
 import json
 import math
 import queue
 import re
+import socket
+import ssl
 import threading
 import time
 from typing import Any, Callable, Dict, Optional, Tuple
@@ -86,6 +89,112 @@ def is_http_url(url: str) -> bool:
     return parsed.scheme in ("http", "https") and bool(parsed.hostname) and port != 0
 
 
+_DISALLOWED_WEBHOOK_HOSTS = frozenset({
+    "localhost", "ip6-localhost", "ip6-loopback", "metadata.google.internal",
+})
+_DISALLOWED_WEBHOOK_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+
+
+def _is_disallowed_webhook_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return (
+        not addr.is_global
+        or addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def _parse_literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    cleaned = host.strip().strip("[]").split("%", 1)[0]
+    try:
+        return ipaddress.ip_address(cleaned)
+    except ValueError:
+        pass
+    try:
+        return ipaddress.IPv4Address(socket.inet_aton(cleaned))
+    except OSError:
+        return None
+
+
+def is_safe_webhook_url(url: str) -> bool:
+    """Validate that a webhook URL is HTTP(S) and not targeting private/loopback/metadata addresses."""
+    if not is_http_url(url):
+        return False
+    parsed = urllib.parse.urlsplit(url)
+    host = (parsed.hostname or "").strip().rstrip(".").lower()
+    if not host or host in _DISALLOWED_WEBHOOK_HOSTS or host.endswith(_DISALLOWED_WEBHOOK_SUFFIXES):
+        return False
+    literal = _parse_literal_ip(host)
+    if literal is not None and _is_disallowed_webhook_ip(literal):
+        return False
+    return True
+
+
+def _resolve_public_webhook_addrs(host: str, port: int) -> list:
+    if not host or host.strip().rstrip(".").lower() in _DISALLOWED_WEBHOOK_HOSTS:
+        raise OSError("Webhook 目标地址被禁止")
+    if host.strip().rstrip(".").lower().endswith(_DISALLOWED_WEBHOOK_SUFFIXES):
+        raise OSError("Webhook 目标地址被禁止")
+    literal = _parse_literal_ip(host)
+    if literal is not None:
+        if _is_disallowed_webhook_ip(literal):
+            raise OSError("Webhook 禁止连接私网或回环地址")
+        return [(socket.AF_INET6 if literal.version == 6 else socket.AF_INET, str(literal), port)]
+    infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    if not infos:
+        raise OSError("Webhook 主机名无法解析")
+    targets = []
+    for family, _socktype, _proto, _canonname, sockaddr in infos:
+        ip_str = sockaddr[0]
+        addr = parse_ip(ip_str)
+        if addr is None or _is_disallowed_webhook_ip(addr):
+            raise OSError("Webhook 解析到被禁止的私网或回环地址")
+        targets.append((family, str(addr), port))
+    return targets
+
+
+def _connect_public_socket(host: str, port: int, timeout: float | None) -> socket.socket:
+    last_err: OSError | None = None
+    deadline = time.monotonic() + (5.0 if timeout is None else timeout)
+    # Validate every answer before trying a bounded number of public addresses.
+    for _family, ip_str, target_port in _resolve_public_webhook_addrs(host, port)[:8]:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise socket.timeout("Webhook connection deadline exceeded")
+        try:
+            return socket.create_connection((ip_str, target_port), remaining)
+        except OSError as exc:
+            last_err = exc
+    raise last_err or OSError("Webhook 连接失败")
+
+
+class _PublicHTTPConnection(http.client.HTTPConnection):
+    def connect(self) -> None:
+        self.sock = _connect_public_socket(self.host, self.port, self.timeout)
+
+
+class _PublicHTTPSConnection(http.client.HTTPSConnection):
+    def connect(self) -> None:
+        raw_sock = _connect_public_socket(self.host, self.port, self.timeout)
+        ctx = self._context if self._context is not None else ssl.create_default_context()
+        self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
+
+
+class _PublicHTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req):
+        return self.do_open(_PublicHTTPConnection, req)
+
+
+class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
+    def https_open(self, req):
+        return self.do_open(_PublicHTTPSConnection, req, context=self._context)
+
+
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -111,9 +220,12 @@ def _retry_after(exc: urllib.error.HTTPError) -> float:
     return max(1.0, delay) if math.isfinite(delay) else MAX_RETRY_AFTER
 
 
-def default_http_post(url: str, payload: Dict[str, Any], timeout: float = 5.0) -> Tuple[bool, str]:
+def default_http_post(url: str, payload: Dict[str, Any], timeout: float = 5.0, *, channel: str = "webhook") -> Tuple[bool, str]:
     if not is_http_url(url):
         return False, "URL 必须使用 HTTP 或 HTTPS"
+    is_telegram_api = channel == "telegram"
+    if not is_telegram_api and not is_safe_webhook_url(url):
+        return False, "Webhook 禁止指向私网、回环或保留地址"
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -121,8 +233,11 @@ def default_http_post(url: str, payload: Dict[str, Any], timeout: float = 5.0) -
         headers={"Content-Type": "application/json", "User-Agent": "SecWatch-Hub/1.0"},
         method="POST",
     )
+    handlers = [NoRedirectHandler()]
+    if not is_telegram_api:
+        handlers.extend([urllib.request.ProxyHandler({}), _PublicHTTPHandler(), _PublicHTTPSHandler()])
     try:
-        with urllib.request.build_opener(NoRedirectHandler()).open(req, timeout=timeout) as resp:
+        with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as resp:
             return 200 <= resp.status < 300, f"HTTP {resp.status}"
     except urllib.error.HTTPError as exc:
         with exc:
@@ -212,6 +327,8 @@ class Notifier:
             key = (node_id, rule_id, str(raw.get("period_key") or ""), str(raw.get("threshold") or ""))
         elif rule_id == "HUB-900" and raw.get("via_recovery") is True:
             key = (node_id, rule_id, "recovery", event.get("id"))
+        elif rule_id == "HUB-901":
+            key = (node_id, rule_id, raw.get("scope", "ip"), event.get("src_ip", ""))
         elif rule_id == "SSH-102":
             key = (node_id, rule_id, str(event.get("src_ip") or ""), str(event.get("severity") or ""))
         elif event.get("reappeared"):
@@ -233,7 +350,7 @@ class Notifier:
         except RuntimeError:
             return False
         has_tg = bool(cfg["telegram_bot_token"] and cfg["telegram_chat_id"])
-        has_wh = is_http_url(cfg["webhook_url"])
+        has_wh = is_safe_webhook_url(cfg["webhook_url"])
         if not (has_tg or has_wh):
             return False
 
@@ -283,7 +400,7 @@ class Notifier:
             return
         cfg = self.get_effective_settings(include_version=True)
         for channel, enabled in (("telegram", cfg["telegram_bot_token"] and cfg["telegram_chat_id"]),
-                                 ("webhook", is_http_url(cfg["webhook_url"]))):
+                                 ("webhook", is_safe_webhook_url(cfg["webhook_url"]))):
             if enabled:
                 destination = self._destination(cfg, channel)
                 key = hashlib.sha256(json.dumps([destination, self.cooldown_key(event)]).encode()).hexdigest()
@@ -412,9 +529,12 @@ class Notifier:
         except RuntimeError:
             return False
 
-    def _send(self, url: str, payload: Dict[str, Any]) -> str:
+    def _send(self, url: str, payload: Dict[str, Any], *, channel: str = "webhook") -> str:
         try:
-            ok, msg = self.poster(url, payload)
+            if self.poster is default_http_post:
+                ok, msg = self.poster(url, payload, channel=channel)
+            else:
+                ok, msg = self.poster(url, payload)
             if ok:
                 return "ok"
             return f"failed: {msg}" if isinstance(msg, str) and re.fullmatch(r"HTTP [1-5][0-9]{2}", msg) else "failed"
@@ -441,7 +561,7 @@ class Notifier:
                 if len(self._chat_next) > 128:
                     self._chat_next.popitem(last=False)
                 try:
-                    return self._send(url, payload)
+                    return self._send(url, payload, channel="telegram")
                 except RateLimited as exc:
                     self._chat_next[chat] = max(self._chat_next[chat], time.monotonic() + exc.retry_after)
                     if attempt or exc.retry_after > MAX_RETRY_AFTER:
@@ -472,7 +592,7 @@ class Notifier:
             try:
                 results["webhook"] = (
                     self._send(url, {"source": "secwatch", "text": text, "event": event})
-                    if is_http_url(url) else "URL 必须使用 HTTP 或 HTTPS"
+                    if is_safe_webhook_url(url) else "failed: webhook URL disallowed"
                 )
             except RateLimited:
                 results["webhook"] = "failed: HTTP 429"

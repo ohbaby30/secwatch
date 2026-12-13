@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 import base64
 import hashlib
 import hmac
@@ -12,7 +13,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import urllib.parse
 
 from hub.config import HubConfig
-from hub.db import Database
+from hub.db import Database, normalize_login_username
 
 
 PBKDF2_ITERATIONS = 200_000
@@ -174,19 +175,54 @@ def ensure_initial_admin(db: Database, config: HubConfig) -> Optional[str]:
     return generated
 
 
+def _login_locks(db, config, ip, account_id, username, check_global, now):
+    """Return remaining seconds per active bucket, with an exclusive deadline."""
+    locks = {}
+    for scope, field, value in (("ip", "ip", ip[:64]), ("account", "account_id", account_id),
+                                ("username", "username_norm", normalize_login_username(username))):
+        if value is None or (scope == "username" and not value):
+            continue
+        if scope == "username":
+            limit, window, duration = (config.login_username_max_failures,
+                                       config.login_username_window_seconds, config.login_username_lock_seconds)
+        else:
+            limit, window, duration = config.login_max_failures, config.login_window_seconds, config.login_lock_seconds
+        remaining = db.failure_deadline(field, value, limit, window, duration, now) - now
+        if remaining > 0:
+            locks[scope] = remaining
+    if check_global and config.login_global_max_failures > 0:
+        window = config.login_global_window_seconds
+        nth = db.nth_recent_global_failure_ts(now - window + 1, config.login_global_max_failures)
+        if nth and nth + window > now:
+            locks["global"] = nth + window - now
+    return locks
+
+
 def check_login_rate_limit(
-    db: Database, config: HubConfig, ip: str, account_id: Optional[int] = None,
+    db: Database, config: HubConfig, ip: str, account_id: Optional[int] = None, *,
+    username: Optional[str] = None, check_global: bool = False,
 ) -> Tuple[bool, int]:
-    """Return (allowed, retry_after_seconds)."""
-    now = int(time.time())
-    window_start = now - config.login_window_seconds
-    retry_after = 0
-    for scope in (None, account_id) if account_id is not None else (None,):
-        failures = db.count_recent_login_failures(ip, window_start, account_id=scope)
-        if failures >= config.login_max_failures:
-            last_fail = db.last_login_failure_ts(ip, account_id=scope)
-            retry_after = max(retry_after, last_fail + config.login_lock_seconds - now)
-    return retry_after == 0, retry_after
+    locks = _login_locks(db, config, ip, account_id, username, check_global, int(time.time()))
+    return not locks, max(locks.values(), default=0)
+
+
+def record_auth_failure(db, config, ip, username, user_agent, reason, account_id, stage_lockout=None):
+    """Compare both sides of the write under the same writer lock."""
+    with db.tx(immediate=True):
+        now = int(time.time())
+        before = _login_locks(db, config, ip, account_id, username, True, now)
+        db.record_login_attempt(ip, False, username, user_agent, reason, account_id=account_id)
+        after = _login_locks(db, config, ip, account_id, username, True, now)
+        crossed = after.keys() - before.keys()
+        if stage_lockout:
+            if "ip" in crossed:
+                stage_lockout(ip, config.login_max_failures, "ip")
+            if "username" in crossed or ("account" in crossed and "username" not in after):
+                limit = config.login_username_max_failures if "username" in crossed else config.login_max_failures
+                stage_lockout(ip, limit, "username")
+            if "global" in crossed:
+                stage_lockout(ip, config.login_global_max_failures, "global")
+        return after, "ip" in crossed
 
 
 def attempt_login(
@@ -200,6 +236,9 @@ def attempt_login(
     totp_input: str = "",
     recovery_code: str = "",
     on_lockout: Optional[Callable[[str, int], None]] = None,
+    stage_lockout: Optional[Callable[[str, int, str], None]] = None,
+    skip_global_limit: bool = False,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Dict[str, Any]:
     """Authenticate user with optional TOTP 2FA or single-use recovery code."""
     def locked(retry_after: int) -> Dict[str, Any]:
@@ -208,29 +247,50 @@ def attempt_login(
             "token": None,
             "error": f"登录失败次数过多，请在 {retry_after} 秒后重试",
             "status": 429,
+            "retry_after": retry_after,
             "totp_required": False,
             "is_new_ip": False,
             "via_recovery": False,
         }
 
-    allowed, retry_after = check_login_rate_limit(db, config, ip)
-    if not allowed:
+    # Global soft tier: progressive delay outside any database transaction.
+    if not skip_global_limit and config.login_global_soft_failures > 0:
+        g_now = int(time.time())
+        g_failures = db.count_recent_global_failures(g_now - config.login_global_window_seconds + 1)
+        if g_failures >= config.login_global_soft_failures and (
+            config.login_global_max_failures == 0 or g_failures < config.login_global_max_failures
+        ):
+            delay = min(2.0, 0.25 * (g_failures - config.login_global_soft_failures + 1))
+            sleep_fn(delay)
+
+    allowed, retry_after = check_login_rate_limit(
+        db, config, ip, username=username, check_global=not skip_global_limit,
+    )
+    rc_hash = hash_recovery_code(recovery_code)
+    if not allowed and not recovery_code.strip():
         return locked(retry_after)
     user = db.get_user_by_username(username)
-    password_ok = verify_password(password, user["password_hash"] if user else DUMMY_PASSWORD_HASH)
-    account_id = user["id"] if user and password_ok and user["totp_enabled"] else None
-
+    valid_rc = bool(rc_hash and user and user["totp_enabled"] and db.has_unused_recovery_code(user["id"], rc_hash))
+    rc_reason = "rc_fail:" + rc_hash[:16]
     lockout_failures = 0
 
-    def failed(reason: str, error: str, *, totp_required: bool = False) -> Dict[str, Any]:
+    def record(reason, account):
         nonlocal lockout_failures
-        db.record_login_attempt(
-            ip, success=False, username=username, user_agent=user_agent,
-            reason=reason, account_id=account_id,
+        locks, crossed = record_auth_failure(
+            db, config, ip, username, user_agent, reason, account, stage_lockout,
         )
-        failures = db.count_recent_login_failures(ip, int(time.time()) - config.login_window_seconds)
-        if failures == config.login_max_failures:
-            lockout_failures = failures
+        if crossed:
+            lockout_failures = config.login_max_failures
+        return locks
+
+    if not allowed and not valid_rc:
+        locks = record("invalid_recovery_code", None)
+        if skip_global_limit:
+            locks.pop("global", None)
+        return locked(max(locks.values(), default=retry_after))
+
+    def failed(reason: str, error: str, *, totp_required: bool = False) -> Dict[str, Any]:
+        record(reason, account_id)
         return {
             "ok": False,
             "token": None,
@@ -242,10 +302,27 @@ def attempt_login(
         }
 
     def finish_login() -> Dict[str, Any]:
-        allowed, retry_after = check_login_rate_limit(db, config, ip, account_id)
-        if not allowed:
-            return locked(retry_after)
+        if valid_rc:
+            if not db.has_unused_recovery_code(user["id"], rc_hash):
+                return failed("invalid_recovery_code", "恢复码无效或已使用", totp_required=True)
+            remaining = db.recovery_retry_after(user["id"], rc_reason, int(time.time()))
+            if remaining:
+                return locked(remaining)
+        else:
+            allowed_now, retry_now = check_login_rate_limit(
+                db, config, ip, account_id, username=username, check_global=not skip_global_limit,
+            )
+            if not allowed_now:
+                return locked(retry_now)
         if not user or not password_ok:
+            if valid_rc:
+                locks = record(rc_reason, user["id"])
+                if not allowed:
+                    if skip_global_limit:
+                        locks.pop("global", None)
+                    return locked(max(locks.values(), default=retry_after))
+                return {"ok": False, "token": None, "error": "用户名或密码错误", "status": 401,
+                        "totp_required": False, "is_new_ip": False, "via_recovery": False}
             return failed("bad_password", "用户名或密码错误")
 
         matched_step = None
@@ -297,9 +374,21 @@ def attempt_login(
             "via_recovery": used_recovery,
         }
 
-    # Serialize account/IP budget checks and the outcome after the expensive password check.
-    with db.tx(immediate=True):
-        result = finish_login()
+    # Serialize only genuine recovery attempts, without holding SQLite during PBKDF2.
+    with db.recovery_verify_lock if valid_rc else nullcontext():
+        # A competing login or rebind may have consumed the code while we waited.
+        if valid_rc and not db.has_unused_recovery_code(user["id"], rc_hash):
+            if not allowed:
+                return locked(retry_after)
+            valid_rc = False
+        if valid_rc:
+            remaining = db.recovery_retry_after(user["id"], rc_reason, int(time.time()))
+            if remaining:
+                return locked(remaining)
+        password_ok = verify_password(password, user["password_hash"] if user else DUMMY_PASSWORD_HASH)
+        account_id = user["id"] if user and password_ok and user["totp_enabled"] else None
+        with db.tx(immediate=True):
+            result = finish_login()
     if lockout_failures and on_lockout is not None:
         on_lockout(ip, lockout_failures)
     return result

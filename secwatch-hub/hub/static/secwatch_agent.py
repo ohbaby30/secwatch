@@ -3,6 +3,7 @@
 
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
+from email.utils import parsedate_to_datetime
 import errno
 import fcntl
 import fnmatch
@@ -31,7 +32,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "3.0.0"
+AGENT_VERSION = "3.0.1"
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
 MAX_FIM_SCAN_BYTES = 8 * 1024 * 1024
@@ -59,7 +60,17 @@ RE_SSH_FAIL = re.compile(
 RE_SSH_ACCEPT = re.compile(
     r"Accepted\s+(\S+)\s+for\s+(\S+)\s+from\s+([0-9a-fA-F:.]+)(?:\s+port\s+\d+(?:\s+\S+:\s*(.+))?)?"
 )
-RE_SUDO = re.compile(r"sudo:\s+(\S+)\s*:.*(?:COMMAND=(.+)|authentication failure|NOT in sudoers)")
+RE_SUDO_PAM_FAIL = re.compile(
+    r"sudo(?:\[\d+\])?:\s+pam_unix\(sudo:auth\):\s+authentication failure;?(.*)"
+)
+RE_SUDO_PAM_USER = re.compile(r"(?<!\S)(user|ruser|logname)=([a-zA-Z0-9_.-]+)")
+RE_SUDO = re.compile(r"sudo(?:\[\d+\])?:\s+(\S+)\s*:\s*(.+)")
+RE_SUDO_FAIL_MARKER = re.compile(
+    r"(?:\b\d+\s+incorrect password attempts?|\buser NOT in sudoers|\bNOT in sudoers"
+    r"|\bauthentication failure|\bcommand not allowed|\buser NOT authorized)",
+    re.I,
+)
+RE_SUDO_COMMAND = re.compile(r"\bCOMMAND=(.+)")
 RE_SU_FAIL = re.compile(r"su\[\d+\]:\s+(?:FAILED SU|pam_unix\(su:auth\): authentication failure).*?(?:user=(\S+)|for\s+(\S+))")
 ACCOUNT_TOOLS = ("useradd", "usermod", "userdel", "groupadd", "passwd", "chpasswd", "adduser", "deluser", "gpasswd")
 RE_ACCT = re.compile(r"(?<!\S)(" + "|".join(ACCOUNT_TOOLS) + r")\[\d+\]:\s+(.+)")
@@ -166,6 +177,7 @@ class AgentConfig:
     insecure_tls: bool = False
     once: bool = False
     svc_min_scans: int = 2
+    allow_http: bool = False
 
     @classmethod
     def from_env(cls) -> "AgentConfig":
@@ -203,6 +215,7 @@ class AgentConfig:
             insecure_tls=os.environ.get("SECWATCH_INSECURE_TLS", "").lower() in {"1", "true", "yes"},
             once=os.environ.get("SECWATCH_ONCE", "").lower() in {"1", "true", "yes"},
             svc_min_scans=max(1, min(20, int(os.environ.get("SECWATCH_SVC_MIN_SCANS", "2") or "2"))),
+            allow_http=os.environ.get("SECWATCH_ALLOW_HTTP", "").strip().lower() in {"1", "true", "yes"},
         )
 
 
@@ -444,7 +457,7 @@ def read_incremental_lines(
 # Shared with the standalone Agent. Keep the two implementations byte-identical.
 _REDACTED = "[已脱敏]"
 _SECRET_NAME = (
-    r"(?:[a-z0-9]{1,32}[-_]){0,4}"
+    r"_{0,4}(?:[a-z0-9]{1,32}[-_]){0,8}"
     r"(?:token|accessToken|refreshToken|idToken|authToken|password|passwd|passphrase|pwd|pass|"
     r"pgpassword|mysql_pwd|rediscli_auth|secret|clientSecret|secret[-_]?key|api[-_]?key|access[-_]?key|private[-_]?key|authorization|cookie)"
 )
@@ -458,6 +471,16 @@ _SHORT_OPTIONS = (
     (re.compile(r"(?:^|[\s/])(?:mysql|mariadb|mysqldump)\s"), re.compile(r"(?<!\S)-p(?=\S)")),
     (re.compile(r"(?:^|[\s/])curl\s"), re.compile(r"(?<!\S)(?:-u|--user[= ])\s*")),
     (re.compile(r"(?:^|[\s/])redis-cli\s"), re.compile(r"(?<!\S)-a\s+")),
+    (re.compile(r"(?:^|[\s/])aws\s+configure\s+set\s+", re.I),
+     re.compile(r"(?:--[a-z0-9_-]+(?:=\S+|\s+[^-\s]\S*)?\s+){0,16}" + _SECRET_NAME + r"\s+", re.I)),
+    (re.compile(r"(?:^|[\s/])(?:docker|podman|nerdctl)\s+login\s+"),
+     re.compile(r"(?<!\S)-p(?:\s*=\s*|\s+|(?=\S))")),
+    (re.compile(r"(?:^|[\s/])htpasswd\s+"),
+     re.compile(
+         r"(?<!\S)-(?:(?=[a-zA-Z]*b)(?=[a-zA-Z]*n)[a-zA-Z]+\s+(?:-\S+\s+){0,8}\S+\s+|"
+         r"(?=[a-zA-Z]*b)(?![a-zA-Z]*n)[a-zA-Z]+\s+(?:-\S+\s+){0,8}\S+\s+\S+\s+)"
+     )),
+    (re.compile(r"(?:^|[\s/])openssl\s+"), re.compile(r"(?<!\S)-k\s+")),
 )
 # Command and sudo logs may flatten quoted arguments. After an ambiguous secret
 # argument never try to guess where a password containing spaces ends.
@@ -599,23 +622,72 @@ def parse_ssh_auth_lines(
                     truncated_stats = True
             continue
 
-        m_sudo = RE_SUDO.search(line)
-        if m_sudo:
-            actor = m_sudo.group(1)
-            cmd = redact_node_secret((m_sudo.group(2) or "").strip())
+        sudo_prefix = re.split(r"\b(?:COMMAND|TTY|PWD|USER|TSID|ENV)=", line, maxsplit=1)[0]
+        m_sudo_pam = RE_SUDO_PAM_FAIL.search(sudo_prefix)
+        if m_sudo_pam:
+            pam_body = m_sudo_pam.group(1) or ""
+            pam = dict(RE_SUDO_PAM_USER.findall(pam_body))
+            actor = pam.get("user") or pam.get("ruser") or pam.get("logname") or "unknown"
             events.append({
                 "rule_id": "PRIV-103",
                 "ts": ts,
-                "severity": "high",
+                "severity": "medium",
                 "category": "privilege",
-                "title": f"sudo 提权活动: {actor}",
-                "summary": f"{actor} 执行 sudo: {cmd or '认证失败/无权限'}"[:240],
+                "title": f"sudo 认证失败: {actor}",
+                "summary": f"{actor} 使用 sudo 认证失败"[:240],
                 "src_ip": "",
                 "target": actor,
                 "count": 1,
-                "raw": {"actor": actor, "command": cmd, "line": redact_node_secret(line)[:400]},
+                "raw": {
+                    **pam,
+                    "actor": actor,
+                    "command": "",
+                    "outcome": "auth_failed",
+                    "line": redact_node_secret(line)[:400],
+                },
             })
             continue
+
+        m_sudo = RE_SUDO.search(line)
+        if m_sudo:
+            actor = m_sudo.group(1)
+            body = m_sudo.group(2) or ""
+            # sudo places the result before its first structured field.
+            result = sudo_prefix[m_sudo.start(2):]
+            is_fail = bool(RE_SUDO_FAIL_MARKER.search(result))
+            m_cmd = RE_SUDO_COMMAND.search(body)
+            if is_fail or m_cmd:
+                cmd = redact_node_secret((m_cmd.group(1) if m_cmd else "").strip())
+                if is_fail:
+                    outcome = "not_in_sudoers" if re.search(
+                        r"NOT in sudoers|command not allowed|NOT authorized", result, re.I
+                    ) else "auth_failed"
+                    title = f"sudo 权限/认证失败: {actor}"
+                    summary = f"{actor} sudo 认证失败或无权限" + (f"（尝试命令: {cmd}）" if cmd else "")
+                    severity = "medium"
+                else:
+                    outcome = "command"
+                    title = f"sudo 提权活动: {actor}"
+                    summary = f"{actor} 执行 sudo: {cmd}"
+                    severity = "high"
+                events.append({
+                    "rule_id": "PRIV-103",
+                    "ts": ts,
+                    "severity": severity,
+                    "category": "privilege",
+                    "title": title,
+                    "summary": summary[:240],
+                    "src_ip": "",
+                    "target": actor,
+                    "count": 1,
+                    "raw": {
+                        "actor": actor,
+                        "command": cmd,
+                        "outcome": outcome,
+                        "line": redact_node_secret(line)[:400],
+                    },
+                })
+                continue
 
         m_su = RE_SU_FAIL.search(line)
         if m_su:
@@ -1200,6 +1272,8 @@ def parse_ss_output(
         proc_name = _safe_utf8(proc_name or "")
         watched_service = proc_name.lower() in watch_services
         if status == "LISTEN":
+            if port <= 0:
+                continue
             listening.append({
                 "proto": proto, "host": host, "port": port,
                 "process": proc_name or "", "pid": int(pid) if pid else 0,
@@ -1815,7 +1889,7 @@ def collect_docker(
                 root_mount = any(mount.get("Source") == "/" for mount in (item.get("Mounts") or []))
                 st_obj = item.get("State") if isinstance(item.get("State"), dict) else {}
                 restart_raw = item.get("RestartCount")
-                restart_count = int(restart_raw) if isinstance(restart_raw, int) and restart_raw >= 0 else 0
+                restart_count = restart_raw if type(restart_raw) is int and restart_raw >= 0 else 0
                 cur_restarts[cid] = restart_count
                 if cid in running_set:
                     started_at = str(st_obj.get("StartedAt") or "")[:64]
@@ -1823,7 +1897,7 @@ def collect_docker(
                 elif cid in newly_exited:
                     _, cstatus = newly_exited[cid]
                     exit_raw = st_obj.get("ExitCode")
-                    exit_code = int(exit_raw) if isinstance(exit_raw, int) else None
+                    exit_code = exit_raw if type(exit_raw) is int else None
                     oom_raw = st_obj.get("OOMKilled")
                     oom_killed = bool(oom_raw) if isinstance(oom_raw, bool) else None
                     finished_at = str(st_obj.get("FinishedAt") or "")[:64]
@@ -2613,14 +2687,59 @@ def _ssl_context(insecure_tls: bool) -> ssl.SSLContext:
     return ctx
 
 
+def validate_hub_url(hub_url: str, allow_http: bool = False) -> str:
+    """Validate Hub base URL. Plain HTTP is rejected unless allow_http is explicitly enabled."""
+    cleaned = str(hub_url or "").strip().rstrip("/")
+    try:
+        parsed = urllib.parse.urlsplit(cleaned)
+        port = parsed.port
+    except ValueError:
+        raise ValueError("SECWATCH_HUB_URL 格式无效") from None
+    scheme = parsed.scheme.lower()
+    if scheme not in ("https", "http"):
+        raise ValueError("SECWATCH_HUB_URL 必须使用 https://（仅本地调试可设 SECWATCH_ALLOW_HTTP=1 后使用 http://）")
+    if not parsed.hostname or port == 0:
+        raise ValueError("SECWATCH_HUB_URL 缺少有效主机名或端口无效")
+    if scheme == "http" and not allow_http:
+        raise ValueError("禁止明文 http:// 上报；请改用 https:// 或显式设置 SECWATCH_ALLOW_HTTP=1")
+    return cleaned
+
+
+def _parse_retry_after(header_value: str) -> float:
+    raw = str(header_value or "").strip()
+    if not raw:
+        return 60.0
+    try:
+        delay = float(raw)
+    except ValueError:
+        try:
+            delay = parsedate_to_datetime(raw).timestamp() - time.time()
+        except (ValueError, OverflowError, OSError):
+            return 60.0
+    if delay != delay or delay in (float("inf"), float("-inf")):
+        return 60.0
+    return max(1.0, min(300.0, delay))
+
+
+_LAST_RATE_LIMIT_DELAY: Optional[float] = None
+
+
 def post_ingest(
     config: AgentConfig,
     payload: Dict[str, Any],
     sender: Optional[Callable[..., Tuple[int, bytes]]] = None,
+    on_rate_limit: Optional[Callable[[float], None]] = None,
 ) -> bool:
+    global _LAST_RATE_LIMIT_DELAY
+    _LAST_RATE_LIMIT_DELAY = None
+    try:
+        base_url = validate_hub_url(config.hub_url, allow_http=getattr(config, "allow_http", False))
+    except ValueError as exc:
+        print(f"[SecWatch Agent] {exc}", file=sys.stderr, flush=True)
+        return False
     # An old Hub rejects this route before writing. Never retry an ambiguous v1
     # success as a second legacy insert.
-    url = f"{config.hub_url}/api/v2/ingest"
+    url = f"{base_url}/api/v2/ingest"
     batch_id = secrets.token_hex(16)
     data = json.dumps({**payload, "batch_id": batch_id}, ensure_ascii=False,
                       separators=(",", ":")).encode("utf-8")
@@ -2633,6 +2752,10 @@ def post_ingest(
     try:
         if sender is not None:
             status, raw = sender(url, data, headers, ctx)
+            if status == 429:
+                _LAST_RATE_LIMIT_DELAY = 60.0
+                if on_rate_limit is not None:
+                    on_rate_limit(60.0)
         else:
             req = urllib.request.Request(url, data=data, headers=headers, method="POST")
             opener = urllib.request.build_opener(
@@ -2649,9 +2772,16 @@ def post_ingest(
                 and type(ack.get("ingested")) is int
                 and ack["ingested"] == len(payload["events"]))
     except urllib.error.HTTPError as exc:
+        retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
+        code = exc.code
         exc.close()
-        hint = " (requires Hub with v2 ingest)" if exc.code in (404, 405) else ""
-        print(f"[SecWatch Agent] ingest HTTP {exc.code}{hint}", file=sys.stderr, flush=True)
+        if code == 429:
+            delay = _parse_retry_after(retry_after)
+            _LAST_RATE_LIMIT_DELAY = delay
+            if on_rate_limit is not None:
+                on_rate_limit(delay)
+        hint = " (requires Hub with v2 ingest)" if code in (404, 405) else ""
+        print(f"[SecWatch Agent] ingest HTTP {code}{hint}", file=sys.stderr, flush=True)
     except (OSError, http.client.HTTPException, ValueError, TypeError, RecursionError, KeyError):
         return False
     return False
@@ -2688,6 +2818,7 @@ class SecWatchAgent:
         self._active_keys: Dict[str, List[str]] = {}
         self._boot_id = read_boot_id()
         self._last_net_sample: Optional[Tuple[float, str, int, int]] = None
+        self._backoff_until: float = 0.0
 
     def close(self) -> None:
         self._instance_lock.close()
@@ -2835,6 +2966,7 @@ class SecWatchAgent:
         return events
 
     def run_tick(self, now_mono: Optional[float] = None) -> None:
+        global _LAST_RATE_LIMIT_DELAY
         now = now_mono if now_mono is not None else time.monotonic()
         last_scan = self._last_scan
         try:
@@ -2852,6 +2984,8 @@ class SecWatchAgent:
             self._write_health(ready_at, reported=False)
             self._ready_at = ready_at
         if not self.config.hub_url or not self.config.token:
+            return
+        if now < self._backoff_until:
             return
 
         payload: Dict[str, Any] = {
@@ -2873,8 +3007,16 @@ class SecWatchAgent:
             if not batch and sent and head is None:
                 break
             payload["events"] = batch
-            if not post_ingest(self.config, payload):
-                break
+            _LAST_RATE_LIMIT_DELAY = None
+            try:
+                accepted = post_ingest(self.config, payload)
+                if not accepted:
+                    if _LAST_RATE_LIMIT_DELAY is not None:
+                        self._backoff_until = time.monotonic() + _LAST_RATE_LIMIT_DELAY
+                    break
+            finally:
+                _LAST_RATE_LIMIT_DELAY = None
+            self._backoff_until = 0.0
             self.queue.confirm(head)
             if not self._reported:
                 try:
@@ -2901,6 +3043,11 @@ def main() -> None:
     cfg = AgentConfig.from_env()
     if not cfg.hub_url or not cfg.token:
         print("Error: SECWATCH_HUB_URL and SECWATCH_TOKEN must be set.", file=sys.stderr)
+        sys.exit(2)
+    try:
+        validate_hub_url(cfg.hub_url, allow_http=cfg.allow_http)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
         sys.exit(2)
     try:
         agent = SecWatchAgent(cfg)

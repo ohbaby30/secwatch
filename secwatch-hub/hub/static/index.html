@@ -2865,11 +2865,11 @@
         if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
         showRecoveryCodes(res.recovery_codes, () => {
           showLogin();
-          showToast("两步验证已开启，请重新登录");
+          showToast("两步验证已开启，请等待下一组动态码再登录");
         });
       } else {
         showLogin();
-        showToast("两步验证已开启，请重新登录");
+        showToast("两步验证已开启，请等待下一组动态码再登录");
       }
     } catch (err) {
       if (err.status === 409) clearTotpSetup();
@@ -2940,7 +2940,7 @@
       $("recovery-rebind-backdrop").classList.add("hidden");
       showRecoveryCodes(res.recovery_codes || [], () => {
         showLogin();
-        showToast("新 2FA 已绑定，请使用新动态码重新登录");
+        showToast("新 2FA 已绑定，请等待下一组动态码再登录");
       });
     } catch (err) {
       $("rebind-err").textContent = err.message;

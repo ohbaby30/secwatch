@@ -216,6 +216,11 @@ FAIL2BAN_ACTION_SQL = """CASE WHEN rule_id='FW-401' AND json_valid(raw_json)
 EXCLUDE_UNBAN_SQL = f" AND ({FAIL2BAN_ACTION_SQL}) IS NOT 'unban'"
 
 
+def normalize_login_username(username: str) -> str:
+    """Normalize usernames strictly for rate-limit buckets without changing auth lookup semantics."""
+    return str(username or "").strip().lower()[:80]
+
+
 def _event_count_sql(column: str) -> str:
     return f"MAX(1, MIN({MAX_EVENT_COUNT}, CAST({column} AS INTEGER)))"
 
@@ -294,6 +299,11 @@ class Database:
         self._lock = threading.RLock()
         self._analytics_sem = threading.BoundedSemaphore(2)
         self._analytics_cache_lock = threading.Lock()
+        self._cache_generation = 0
+        self._invalidate_pending = False
+        self._after_commit = []
+        # Only valid recovery codes use this lane. Never wait for it inside tx().
+        self.recovery_verify_lock = threading.Lock()
         self._analytics_cache: OrderedDict[tuple, Tuple[float, Dict[str, Any]]] = OrderedDict()
         self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
@@ -339,9 +349,26 @@ class Database:
             self._conn.execute("ALTER TABLE login_attempts ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
         if "account_id" not in login_cols:
             self._conn.execute("ALTER TABLE login_attempts ADD COLUMN account_id INTEGER")
+        if "username_norm" not in login_cols:
+            with self.tx(immediate=True):
+                self._conn.execute("ALTER TABLE login_attempts ADD COLUMN username_norm TEXT NOT NULL DEFAULT ''")
+                cursor = self._conn.execute("SELECT id, username FROM login_attempts ORDER BY id")
+                while rows := cursor.fetchmany(512):
+                    self._conn.executemany(
+                        "UPDATE login_attempts SET username_norm = ? WHERE id = ?",
+                        ((normalize_login_username(r["username"]), r["id"]) for r in rows),
+                    )
         self._conn.execute(
             """CREATE INDEX IF NOT EXISTS idx_login_attempts_account_ts
                ON login_attempts(account_id, ts DESC) WHERE success = 0 AND account_id IS NOT NULL"""
+        )
+        self._conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_login_attempts_unorm_ts
+               ON login_attempts(username_norm, ts DESC) WHERE success = 0"""
+        )
+        self._conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_login_attempts_fail_ts
+               ON login_attempts(ts DESC) WHERE success = 0"""
         )
 
         node_cols = {
@@ -449,10 +476,29 @@ class Database:
             try:
                 self._conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
                 yield self._conn
-                self._conn.commit()
-            except Exception:
+                if self._invalidate_pending:
+                    # Prevent cache hits or old-snapshot writes across the commit boundary.
+                    with self._analytics_cache_lock:
+                        self._conn.commit()
+                        self._cache_generation += 1
+                        self._analytics_cache.clear()
+                else:
+                    self._conn.commit()
+                callbacks = self._after_commit
+            except BaseException:
                 self._conn.rollback()
                 raise
+            finally:
+                self._invalidate_pending = False
+                self._after_commit = []
+        for callback in callbacks:
+            callback()
+
+    def after_commit(self, callback) -> None:
+        """Called inside tx(); nested writes share the outermost commit."""
+        if not self._conn.in_transaction:
+            raise RuntimeError("after_commit requires a transaction")
+        self._after_commit.append(callback)
 
     # --- Users & Sessions ---
 
@@ -485,18 +531,18 @@ class Database:
         self, user_id: int, secret: str, enabled: bool, *,
         auth_version: Optional[int] = None, expected_secret: Optional[str] = None,
         expected_setup_token_hash: Optional[str] = None,
-        recovery_code_hashes: Optional[List[str]] = None,
+        recovery_code_hashes: Optional[List[str]] = None, matched_step: int = -1,
     ) -> bool:
         now = int(time.time())
         with self.tx(immediate=True) as conn:
             cur = conn.execute(
                 """UPDATE users
-                   SET totp_secret = ?, totp_enabled = ?, totp_last_step = -1, totp_setup_token_hash = '',
+                   SET totp_secret = ?, totp_enabled = ?, totp_last_step = ?, totp_setup_token_hash = '',
                        updated_at = ?, auth_version = auth_version + 1
                    WHERE id = ? AND auth_version = COALESCE(?, auth_version)
                      AND totp_secret = COALESCE(?, totp_secret)
                      AND (? IS NULL OR (totp_setup_token_hash = ? AND updated_at > ?))""",
-                (secret, int(enabled), now, user_id, auth_version, expected_secret,
+                (secret, int(enabled), matched_step if enabled else -1, now, user_id, auth_version, expected_secret,
                  expected_setup_token_hash, expected_setup_token_hash, now - TOTP_SETUP_TTL),
             )
             if not cur.rowcount:
@@ -525,6 +571,62 @@ class Database:
                 [(user_id, h, now) for h in code_hashes],
             )
             return True
+
+    def disable_user_totp_with_step(
+        self, user_id: int, *, auth_version: int, matched_step: int,
+    ) -> str:
+        """Atomically consume TOTP step and disable 2FA. Returns 'ok', 'replay', or 'conflict'."""
+        now = int(time.time())
+        with self.tx(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT totp_enabled, auth_version, totp_last_step FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if not row or not row["totp_enabled"] or int(row["auth_version"]) != int(auth_version):
+                return "conflict"
+            if int(row["totp_last_step"]) >= matched_step:
+                return "replay"
+            cur = conn.execute(
+                """UPDATE users
+                   SET totp_secret = '', totp_enabled = 0, totp_last_step = -1, totp_setup_token_hash = '',
+                       updated_at = ?, auth_version = auth_version + 1
+                   WHERE id = ? AND totp_enabled = 1 AND auth_version = ? AND totp_last_step < ?""",
+                (now, user_id, auth_version, matched_step),
+            )
+            if not cur.rowcount:
+                return "conflict"
+            conn.execute("DELETE FROM totp_recovery_codes WHERE user_id = ?", (user_id,))
+            conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            return "ok"
+
+    def replace_recovery_codes_with_totp(
+        self, user_id: int, code_hashes: List[str], *, auth_version: int, matched_step: int,
+    ) -> str:
+        """Atomically consume TOTP step and replace recovery codes. Returns 'ok', 'replay', or 'conflict'."""
+        now = int(time.time())
+        with self.tx(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT totp_enabled, auth_version, totp_last_step FROM users WHERE id = ?",
+                (user_id,),
+            ).fetchone()
+            if not row or not row["totp_enabled"] or int(row["auth_version"]) != int(auth_version):
+                return "conflict"
+            if int(row["totp_last_step"]) >= matched_step:
+                return "replay"
+            cur = conn.execute(
+                """UPDATE users
+                   SET totp_last_step = ?, updated_at = ?
+                   WHERE id = ? AND totp_enabled = 1 AND auth_version = ? AND totp_last_step < ?""",
+                (matched_step, now, user_id, auth_version, matched_step),
+            )
+            if not cur.rowcount:
+                return "conflict"
+            conn.execute("DELETE FROM totp_recovery_codes WHERE user_id = ?", (user_id,))
+            conn.executemany(
+                "INSERT INTO totp_recovery_codes(user_id, code_hash, is_emergency, created_at) VALUES (?, ?, 0, ?)",
+                [(user_id, h, now) for h in code_hashes],
+            )
+            return "ok"
 
     def issue_emergency_recovery_code(self, user_id: int, code_hash: str) -> bool:
         """Insert a single-use emergency recovery code and revoke all existing sessions without disabling 2FA."""
@@ -579,7 +681,7 @@ class Database:
 
     def complete_recovery_totp_rebind(
         self, user_id: int, new_secret: str, new_code_hashes: List[str], *, auth_version: int,
-        session_token_hash: Optional[str] = None,
+        session_token_hash: Optional[str] = None, matched_step: int = -1,
     ) -> bool:
         """Atomically replace TOTP secret, issue fresh recovery codes, bump auth_version, and revoke all sessions."""
         now = int(time.time())
@@ -595,10 +697,10 @@ class Database:
                     return False
             cur = conn.execute(
                 """UPDATE users
-                   SET totp_secret = ?, totp_enabled = 1, totp_last_step = -1, totp_setup_token_hash = '',
+                   SET totp_secret = ?, totp_enabled = 1, totp_last_step = ?, totp_setup_token_hash = '',
                        updated_at = ?, auth_version = auth_version + 1
                    WHERE id = ? AND totp_enabled = 1 AND auth_version = ?""",
-                (new_secret, now, user_id, auth_version),
+                (new_secret, matched_step, now, user_id, auth_version),
             )
             if not cur.rowcount:
                 return False
@@ -721,11 +823,13 @@ class Database:
         account_id: Optional[int] = None,
     ) -> None:
         now = int(time.time())
+        clean_user = str(username or "").strip()[:80]
+        norm_user = normalize_login_username(username)
         with self.tx() as conn:
             conn.execute(
-                """INSERT INTO login_attempts(ip, ts, success, username, user_agent, reason, account_id)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                (ip[:64], now, int(success), username[:80], user_agent[:256], reason[:64], account_id),
+                """INSERT INTO login_attempts(ip, ts, success, username, username_norm, user_agent, reason, account_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (ip[:64], now, int(success), clean_user, norm_user, user_agent[:256], reason[:64], account_id),
             )
 
     def has_prior_successful_login(self, ip: str) -> Tuple[bool, bool]:
@@ -773,10 +877,36 @@ class Database:
                     "success": bool(r["success"]),
                     "username": r["username"] or "",
                     "user_agent": r["user_agent"] or "",
-                    "reason": r["reason"] or "",
+                    "reason": "recovery_auth_failed" if (r["reason"] or "").startswith("rc_fail:") else r["reason"] or "",
                     "geo": geo,
                 })
             return out
+
+    def failure_deadline(self, field: str, value: Any, limit: int, window: int, duration: int, now: int) -> int:
+        # The Nth failure starts a fixed lock, even if the first sample ages out meanwhile.
+        if field not in ("ip", "account_id", "username_norm") or limit <= 0:
+            return 0
+        with self._lock:
+            first, last, count = self._conn.execute(
+                f"""SELECT MIN(ts), MAX(ts), COUNT(*) FROM (
+                    SELECT ts FROM login_attempts WHERE success = 0 AND {field} = ? AND ts > ?
+                    ORDER BY ts DESC LIMIT ?)""", (value, now - window - duration, limit),
+            ).fetchone()
+        return last + duration if count == limit and last - first < window else 0
+
+    def recovery_retry_after(self, user_id: int, reason: str, now: int) -> int:
+        """Five wrong passwords per account or recovery code in 15 minutes."""
+        with self._lock:
+            retry = 0
+            for where, value in (("account_id = ?", user_id), ("reason = ?", reason)):
+                row = self._conn.execute(
+                    f"""SELECT ts FROM login_attempts WHERE success = 0 AND ts > ?
+                        AND reason GLOB 'rc_fail:*' AND {where}
+                        ORDER BY ts DESC LIMIT 1 OFFSET 4""", (now - 900, value),
+                ).fetchone()
+                if row:
+                    retry = max(retry, int(row["ts"]) + 900 - now)
+            return retry
 
     def count_recent_login_failures(self, ip: str, since_ts: int, *, account_id: Optional[int] = None) -> int:
         field, value = ("ip", ip[:64]) if account_id is None else ("account_id", account_id)
@@ -795,6 +925,45 @@ class Database:
                 (value,),
             ).fetchone()
             return int(row["m"]) if row and row["m"] is not None else 0
+
+    def count_recent_username_failures(self, username: str, since_ts: int) -> int:
+        norm = normalize_login_username(username)
+        if not norm:
+            return 0
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM login_attempts WHERE username_norm = ? AND ts >= ? AND success = 0",
+                (norm, since_ts),
+            ).fetchone()
+            return int(row["c"]) if row else 0
+
+    def last_username_failure_ts(self, username: str) -> int:
+        norm = normalize_login_username(username)
+        if not norm:
+            return 0
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT MAX(ts) AS m FROM login_attempts WHERE username_norm = ? AND success = 0",
+                (norm,),
+            ).fetchone()
+            return int(row["m"]) if row and row["m"] is not None else 0
+
+    def count_recent_global_failures(self, since_ts: int) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS c FROM login_attempts WHERE ts >= ? AND success = 0",
+                (since_ts,),
+            ).fetchone()
+            return int(row["c"]) if row else 0
+
+    def nth_recent_global_failure_ts(self, since_ts: int, limit_n: int) -> int:
+        offset = max(0, int(limit_n) - 1)
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT ts FROM login_attempts WHERE ts >= ? AND success = 0 ORDER BY ts DESC LIMIT 1 OFFSET ?",
+                (since_ts, offset),
+            ).fetchone()
+            return int(row["ts"]) if row and row["ts"] is not None else 0
 
     # --- Nodes ---
 
@@ -894,7 +1063,10 @@ class Database:
     def delete_node(self, node_id: str) -> bool:
         with self.tx() as conn:
             cur = conn.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+            if deleted:
+                self.invalidate_analytics_cache()
+        return deleted
 
     def record_node_heartbeat(
         self,
@@ -1197,7 +1369,15 @@ class Database:
             item for item in raw_clients if is_valid_service_client(item)
         ] if isinstance(raw_clients, list) else []
         raw_collectors = _safe_json_loads(row["collectors_json"], [])
-        collectors = [item for item in raw_collectors if isinstance(item, str)] if isinstance(raw_collectors, list) else []
+        collectors: List[str] = []
+        if isinstance(raw_collectors, list):
+            for item in raw_collectors:
+                if isinstance(item, str):
+                    val = item.strip()[:32]
+                    if val and val not in collectors:
+                        collectors.append(val)
+                        if len(collectors) >= 32:
+                            break
         mode = str(row["traffic_mode"] or "both") if "traffic_mode" in keys else "both"
         reset_day = int(row["traffic_reset_day"] or 1) if "traffic_reset_day" in keys else 1
         period_key = str(row["traffic_period_key"] or "") if "traffic_period_key" in keys else ""
@@ -1632,6 +1812,7 @@ class Database:
             if not self.update_event_status_if_open(event_id, "ignored"):
                 raise RuntimeError("Event whitelist status update failed")
             conn.execute("UPDATE events SET whitelisted=1 WHERE id=?", (event_id,))
+            self.invalidate_analytics_cache()
             return "ok", self.get_event(event_id), matched
 
     def batch_update_event_status(
@@ -1773,6 +1954,7 @@ class Database:
                 ),
             )
             rid = int(cur.lastrowid)
+            self.invalidate_analytics_cache()
         with self._lock:
             row = self._conn.execute("SELECT * FROM whitelist_rules WHERE id = ?", (rid,)).fetchone()
             assert row is not None
@@ -1781,7 +1963,19 @@ class Database:
     def delete_whitelist(self, rule_db_id: int) -> bool:
         with self.tx() as conn:
             cur = conn.execute("DELETE FROM whitelist_rules WHERE id = ?", (rule_db_id,))
-            return cur.rowcount > 0
+            deleted = cur.rowcount > 0
+            if deleted:
+                self.invalidate_analytics_cache()
+        return deleted
+
+    def invalidate_analytics_cache(self) -> None:
+        with self._lock:
+            if self._conn.in_transaction:
+                self._invalidate_pending = True
+                return
+            with self._analytics_cache_lock:
+                self._cache_generation += 1
+                self._analytics_cache.clear()
 
     # --- GeoIP Cache ---
 
@@ -2085,6 +2279,7 @@ class Database:
         if not bypass_cache:
             now_mono = time.monotonic()
             with self._analytics_cache_lock:
+                generation = self._cache_generation
                 cached = self._analytics_cache.get(cache_key)
                 if cached and (now_mono - cached[0]) < 60.0:
                     self._analytics_cache.move_to_end(cache_key)
@@ -2153,6 +2348,8 @@ class Database:
             }
             if not bypass_cache:
                 with self._analytics_cache_lock:
+                    if generation != self._cache_generation:
+                        return result
                     self._analytics_cache[cache_key] = (time.monotonic(), result)
                     self._analytics_cache.move_to_end(cache_key)
                     while len(self._analytics_cache) > 16:

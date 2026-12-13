@@ -10,5 +10,12 @@ services:
       - TZ=${TZ:-Asia/Shanghai}
     ports:
       - "${SECWATCH_BIND_ADDR:-0.0.0.0}:${SECWATCH_BIND_PORT:-8780}:8780"
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     volumes:
       - ./data:/data
