@@ -93,20 +93,28 @@ _DISALLOWED_WEBHOOK_HOSTS = frozenset({
     "localhost", "ip6-localhost", "ip6-loopback", "metadata.google.internal",
 })
 _DISALLOWED_WEBHOOK_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+_PRIVATE_WEBHOOK_NETWORKS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("fc00::/7"),
+)
 
 
-def _is_disallowed_webhook_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+def _is_disallowed_webhook_ip(
+    addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
+    *,
+    allow_private: bool = False,
+) -> bool:
     if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
         addr = addr.ipv4_mapped
-    return (
-        not addr.is_global
-        or addr.is_private
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_multicast
-        or addr.is_reserved
-        or addr.is_unspecified
-    )
+    if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+        return True
+    if allow_private:
+        if addr.is_global or any(addr in net for net in _PRIVATE_WEBHOOK_NETWORKS):
+            return False
+        return True
+    return not addr.is_global or addr.is_private or addr.is_reserved
 
 
 def _parse_literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -121,29 +129,32 @@ def _parse_literal_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Addres
         return None
 
 
-def is_safe_webhook_url(url: str) -> bool:
-    """Validate that a webhook URL is HTTP(S) and not targeting private/loopback/metadata addresses."""
+def is_safe_webhook_url(url: str, *, allow_private: bool = False) -> bool:
+    """Validate that a webhook URL is HTTP(S) and not targeting disallowed addresses."""
     if not is_http_url(url):
         return False
     parsed = urllib.parse.urlsplit(url)
     host = (parsed.hostname or "").strip().rstrip(".").lower()
-    if not host or host in _DISALLOWED_WEBHOOK_HOSTS or host.endswith(_DISALLOWED_WEBHOOK_SUFFIXES):
+    if not host or host in _DISALLOWED_WEBHOOK_HOSTS or host.endswith(".localhost"):
+        return False
+    if not allow_private and host.endswith(_DISALLOWED_WEBHOOK_SUFFIXES):
         return False
     literal = _parse_literal_ip(host)
-    if literal is not None and _is_disallowed_webhook_ip(literal):
+    if literal is not None and _is_disallowed_webhook_ip(literal, allow_private=allow_private):
         return False
     return True
 
 
-def _resolve_public_webhook_addrs(host: str, port: int) -> list:
-    if not host or host.strip().rstrip(".").lower() in _DISALLOWED_WEBHOOK_HOSTS:
+def _resolve_public_webhook_addrs(host: str, port: int, *, allow_private: bool = False) -> list:
+    norm = (host or "").strip().rstrip(".").lower()
+    if not norm or norm in _DISALLOWED_WEBHOOK_HOSTS or norm.endswith(".localhost"):
         raise OSError("Webhook 目标地址被禁止")
-    if host.strip().rstrip(".").lower().endswith(_DISALLOWED_WEBHOOK_SUFFIXES):
+    if not allow_private and norm.endswith(_DISALLOWED_WEBHOOK_SUFFIXES):
         raise OSError("Webhook 目标地址被禁止")
     literal = _parse_literal_ip(host)
     if literal is not None:
-        if _is_disallowed_webhook_ip(literal):
-            raise OSError("Webhook 禁止连接私网或回环地址")
+        if _is_disallowed_webhook_ip(literal, allow_private=allow_private):
+            raise OSError("Webhook 禁止连接被限制的地址")
         return [(socket.AF_INET6 if literal.version == 6 else socket.AF_INET, str(literal), port)]
     infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     if not infos:
@@ -152,17 +163,19 @@ def _resolve_public_webhook_addrs(host: str, port: int) -> list:
     for family, _socktype, _proto, _canonname, sockaddr in infos:
         ip_str = sockaddr[0]
         addr = parse_ip(ip_str)
-        if addr is None or _is_disallowed_webhook_ip(addr):
-            raise OSError("Webhook 解析到被禁止的私网或回环地址")
+        if addr is None or _is_disallowed_webhook_ip(addr, allow_private=allow_private):
+            raise OSError("Webhook 解析到被禁止的地址")
         targets.append((family, str(addr), port))
     return targets
 
 
-def _connect_public_socket(host: str, port: int, timeout: float | None) -> socket.socket:
+def _connect_public_socket(
+    host: str, port: int, timeout: float | None, *, allow_private: bool = False,
+) -> socket.socket:
     last_err: OSError | None = None
     deadline = time.monotonic() + (5.0 if timeout is None else timeout)
-    # Validate every answer before trying a bounded number of public addresses.
-    for _family, ip_str, target_port in _resolve_public_webhook_addrs(host, port)[:8]:
+    # Validate every answer before trying a bounded number of allowed addresses.
+    for _family, ip_str, target_port in _resolve_public_webhook_addrs(host, port, allow_private=allow_private)[:8]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise socket.timeout("Webhook connection deadline exceeded")
@@ -174,25 +187,45 @@ def _connect_public_socket(host: str, port: int, timeout: float | None) -> socke
 
 
 class _PublicHTTPConnection(http.client.HTTPConnection):
+    allow_private: bool = False
+
     def connect(self) -> None:
-        self.sock = _connect_public_socket(self.host, self.port, self.timeout)
+        self.sock = _connect_public_socket(self.host, self.port, self.timeout, allow_private=self.allow_private)
 
 
 class _PublicHTTPSConnection(http.client.HTTPSConnection):
+    allow_private: bool = False
+
     def connect(self) -> None:
-        raw_sock = _connect_public_socket(self.host, self.port, self.timeout)
+        raw_sock = _connect_public_socket(self.host, self.port, self.timeout, allow_private=self.allow_private)
         ctx = self._context if self._context is not None else ssl.create_default_context()
         self.sock = ctx.wrap_socket(raw_sock, server_hostname=self.host)
 
 
+class _PrivateAllowedHTTPConnection(_PublicHTTPConnection):
+    allow_private: bool = True
+
+
+class _PrivateAllowedHTTPSConnection(_PublicHTTPSConnection):
+    allow_private: bool = True
+
+
 class _PublicHTTPHandler(urllib.request.HTTPHandler):
+    def __init__(self, *, allow_private: bool = False) -> None:
+        super().__init__()
+        self._conn_cls = _PrivateAllowedHTTPConnection if allow_private else _PublicHTTPConnection
+
     def http_open(self, req):
-        return self.do_open(_PublicHTTPConnection, req)
+        return self.do_open(self._conn_cls, req)
 
 
 class _PublicHTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self, *, allow_private: bool = False) -> None:
+        super().__init__()
+        self._conn_cls = _PrivateAllowedHTTPSConnection if allow_private else _PublicHTTPSConnection
+
     def https_open(self, req):
-        return self.do_open(_PublicHTTPSConnection, req, context=self._context)
+        return self.do_open(self._conn_cls, req, context=self._context)
 
 
 class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -220,11 +253,18 @@ def _retry_after(exc: urllib.error.HTTPError) -> float:
     return max(1.0, delay) if math.isfinite(delay) else MAX_RETRY_AFTER
 
 
-def default_http_post(url: str, payload: Dict[str, Any], timeout: float = 5.0, *, channel: str = "webhook") -> Tuple[bool, str]:
+def default_http_post(
+    url: str,
+    payload: Dict[str, Any],
+    timeout: float = 5.0,
+    *,
+    channel: str = "webhook",
+    allow_private: bool = False,
+) -> Tuple[bool, str]:
     if not is_http_url(url):
         return False, "URL 必须使用 HTTP 或 HTTPS"
     is_telegram_api = channel == "telegram"
-    if not is_telegram_api and not is_safe_webhook_url(url):
+    if not is_telegram_api and not is_safe_webhook_url(url, allow_private=allow_private):
         return False, "Webhook 禁止指向私网、回环或保留地址"
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     req = urllib.request.Request(
@@ -235,7 +275,11 @@ def default_http_post(url: str, payload: Dict[str, Any], timeout: float = 5.0, *
     )
     handlers = [NoRedirectHandler()]
     if not is_telegram_api:
-        handlers.extend([urllib.request.ProxyHandler({}), _PublicHTTPHandler(), _PublicHTTPSHandler()])
+        handlers.extend([
+            urllib.request.ProxyHandler({}),
+            _PublicHTTPHandler(allow_private=allow_private),
+            _PublicHTTPSHandler(allow_private=allow_private),
+        ])
     try:
         with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as resp:
             return 200 <= resp.status < 300, f"HTTP {resp.status}"
@@ -350,7 +394,7 @@ class Notifier:
         except RuntimeError:
             return False
         has_tg = bool(cfg["telegram_bot_token"] and cfg["telegram_chat_id"])
-        has_wh = is_safe_webhook_url(cfg["webhook_url"])
+        has_wh = is_safe_webhook_url(cfg["webhook_url"], allow_private=self.config.allow_private_webhook)
         if not (has_tg or has_wh):
             return False
 
@@ -400,7 +444,7 @@ class Notifier:
             return
         cfg = self.get_effective_settings(include_version=True)
         for channel, enabled in (("telegram", cfg["telegram_bot_token"] and cfg["telegram_chat_id"]),
-                                 ("webhook", is_safe_webhook_url(cfg["webhook_url"]))):
+                                 ("webhook", is_safe_webhook_url(cfg["webhook_url"], allow_private=self.config.allow_private_webhook))):
             if enabled:
                 destination = self._destination(cfg, channel)
                 key = hashlib.sha256(json.dumps([destination, self.cooldown_key(event)]).encode()).hexdigest()
@@ -532,7 +576,9 @@ class Notifier:
     def _send(self, url: str, payload: Dict[str, Any], *, channel: str = "webhook") -> str:
         try:
             if self.poster is default_http_post:
-                ok, msg = self.poster(url, payload, channel=channel)
+                ok, msg = self.poster(
+                    url, payload, channel=channel, allow_private=self.config.allow_private_webhook,
+                )
             else:
                 ok, msg = self.poster(url, payload)
             if ok:
@@ -592,7 +638,8 @@ class Notifier:
             try:
                 results["webhook"] = (
                     self._send(url, {"source": "secwatch", "text": text, "event": event})
-                    if is_safe_webhook_url(url) else "failed: webhook URL disallowed"
+                    if is_safe_webhook_url(url, allow_private=self.config.allow_private_webhook)
+                    else "failed: webhook URL disallowed"
                 )
             except RateLimited:
                 results["webhook"] = "failed: HTTP 429"

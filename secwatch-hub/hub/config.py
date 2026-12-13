@@ -8,7 +8,7 @@ import os
 import re
 
 
-HUB_VERSION = "3.0.1"
+HUB_VERSION = "3.0.2"
 TELEGRAM_TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]{20,}")
 
 
@@ -80,6 +80,7 @@ class HubConfig:
     telegram_interactive: bool = True
     telegram_group_actions: bool = False
     telegram_allowed_user_ids: tuple[int, ...] = ()
+    allow_private_webhook: bool = False
 
 
 def load_config() -> HubConfig:
@@ -121,7 +122,10 @@ def load_config() -> HubConfig:
         webhook_url=os.environ.get("SECWATCH_WEBHOOK_URL", "").strip(),
         notify_cooldown_seconds=_env_int("SECWATCH_NOTIFY_COOLDOWN_SECONDS", 300, minimum=0),
         mask_node_ip=_env_bool("SECWATCH_MASK_NODE_IP", True),
+        login_username_max_failures=_env_int("SECWATCH_LOGIN_USERNAME_MAX_FAILURES", 10, minimum=0),
+        login_username_lock_seconds=_env_int("SECWATCH_LOGIN_USERNAME_LOCK_SECONDS", 60, minimum=1),
         login_global_soft_failures=_env_int("SECWATCH_LOGIN_GLOBAL_SOFT_FAILURES", 20, minimum=0),
         login_global_max_failures=_env_int("SECWATCH_LOGIN_GLOBAL_MAX_FAILURES", 60, minimum=0),
+        allow_private_webhook=_env_bool("SECWATCH_ALLOW_PRIVATE_WEBHOOK", False),
         trusted_proxies=trusted_proxies,
     )

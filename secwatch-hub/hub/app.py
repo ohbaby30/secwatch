@@ -2130,8 +2130,8 @@ def make_handler(runtime: HubRuntime):
             if "webhook_url" in body:
                 wh = str(body["webhook_url"] or "").strip()
                 if wh != "__KEEP__":
-                    if wh and not is_safe_webhook_url(wh):
-                        self._send_json(400, {"error": "Webhook URL 必须为公网 HTTP/HTTPS 地址（禁止私网、回环或保留地址）"})
+                    if wh and not is_safe_webhook_url(wh, allow_private=runtime.config.allow_private_webhook):
+                        self._send_json(400, {"error": "Webhook URL 必须为合法 HTTP/HTTPS 地址（禁止回环、链路本地及云元数据地址）"})
                         return
                     updates["webhook_url"] = wh
             if "notify_cooldown_seconds" in body:

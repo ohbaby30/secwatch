@@ -327,6 +327,8 @@ class Database:
             self._conn.execute("ALTER TABLE users ADD COLUMN totp_setup_token_hash TEXT NOT NULL DEFAULT ''")
         if "auth_version" not in user_cols:
             self._conn.execute("ALTER TABLE users ADD COLUMN auth_version INTEGER NOT NULL DEFAULT 1")
+        if "username_lock_reset_id" not in user_cols:
+            self._conn.execute("ALTER TABLE users ADD COLUMN username_lock_reset_id INTEGER NOT NULL DEFAULT 0")
 
         session_cols = {
             r["name"] for r in self._conn.execute("PRAGMA table_info(sessions)").fetchall()
@@ -882,16 +884,64 @@ class Database:
                 })
             return out
 
+    def _username_reset_id(self, norm_username: str) -> int:
+        if not norm_username:
+            return 0
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COALESCE(MAX(id), 0) AS m FROM login_attempts WHERE username_norm = ? AND success = 1",
+                (norm_username,),
+            ).fetchone()
+            reset_id = int(row["m"]) if row and row["m"] is not None else 0
+            urows = self._conn.execute(
+                "SELECT username, username_lock_reset_id FROM users WHERE username_lock_reset_id > 0",
+            ).fetchall()
+            for ur in urows:
+                if normalize_login_username(ur["username"]) == norm_username:
+                    reset_id = max(reset_id, int(ur["username_lock_reset_id"]))
+            return reset_id
+
+    def unlock_username(self, username: str, *, window_seconds: int = 360) -> int:
+        """Advance username-bucket watermark without deleting audit rows or affecting IP/global buckets."""
+        user = self.get_user_by_username(username.strip())
+        if not user:
+            raise ValueError(f"用户不存在: {username}")
+        norm = normalize_login_username(user["username"])
+        now = int(time.time())
+        with self.tx(immediate=True) as conn:
+            reset_id = self._username_reset_id(norm)
+            cleared = int(conn.execute(
+                """SELECT COUNT(*) FROM login_attempts
+                   WHERE success = 0 AND username_norm = ? AND id > ? AND ts > ?""",
+                (norm, reset_id, now - window_seconds),
+            ).fetchone()[0])
+            max_id = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM login_attempts").fetchone()[0])
+            conn.execute(
+                "UPDATE users SET username_lock_reset_id = MAX(username_lock_reset_id, ?) WHERE id = ?",
+                (max_id, user["id"]),
+            )
+            return cleared
+
     def failure_deadline(self, field: str, value: Any, limit: int, window: int, duration: int, now: int) -> int:
         # The Nth failure starts a fixed lock, even if the first sample ages out meanwhile.
         if field not in ("ip", "account_id", "username_norm") or limit <= 0:
             return 0
         with self._lock:
-            first, last, count = self._conn.execute(
-                f"""SELECT MIN(ts), MAX(ts), COUNT(*) FROM (
-                    SELECT ts FROM login_attempts WHERE success = 0 AND {field} = ? AND ts > ?
-                    ORDER BY ts DESC LIMIT ?)""", (value, now - window - duration, limit),
-            ).fetchone()
+            if field == "username_norm":
+                reset_id = self._username_reset_id(str(value))
+                first, last, count = self._conn.execute(
+                    """SELECT MIN(ts), MAX(ts), COUNT(*) FROM (
+                        SELECT ts FROM login_attempts WHERE success = 0 AND username_norm = ? AND id > ? AND ts > ?
+                        ORDER BY ts DESC LIMIT ?)""",
+                    (value, reset_id, now - window - duration, limit),
+                ).fetchone()
+            else:
+                first, last, count = self._conn.execute(
+                    f"""SELECT MIN(ts), MAX(ts), COUNT(*) FROM (
+                        SELECT ts FROM login_attempts WHERE success = 0 AND {field} = ? AND ts > ?
+                        ORDER BY ts DESC LIMIT ?)""",
+                    (value, now - window - duration, limit),
+                ).fetchone()
         return last + duration if count == limit and last - first < window else 0
 
     def recovery_retry_after(self, user_id: int, reason: str, now: int) -> int:

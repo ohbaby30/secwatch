@@ -340,7 +340,9 @@ def _privilege_summary(raw, target):
         if "su[" in line and ("FAILED SU" in line or "authentication failure" in line):
             return f"尝试切换到 {target} 账号时认证失败。"
         suffix = f"（尝试执行 {command}，未获放行）" if command else "。"
-        return f"{target} 使用 sudo 时认证失败或权限不足{suffix}"
+        recent = raw.get("recent_fail_count")
+        extra = f" 近 5 分钟已累计失败 {recent} 次。" if type(recent) is int and recent >= 3 else ""
+        return f"{target} 使用 sudo 时认证失败或权限不足{suffix}{extra}"
     if not command:
         if "su[" in line and ("FAILED SU" in line or "authentication failure" in line):
             return f"尝试切换到 {target} 账号时认证失败。"

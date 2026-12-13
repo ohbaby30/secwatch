@@ -25,6 +25,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 import urllib.error
@@ -32,7 +33,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "3.0.1"
+AGENT_VERSION = "3.0.2"
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
 MAX_FIM_SCAN_BYTES = 8 * 1024 * 1024
@@ -539,17 +540,50 @@ def redact_fields(value: Any, node_secret: str = "") -> Any:
     return value
 
 
+SUDO_FAIL_ESCALATION_WINDOW = 300
+SUDO_FAIL_ESCALATION_THRESHOLD = 3
+MAX_SUDO_FAIL_ACTORS = 64
+MAX_SUDO_FAIL_TIMESTAMPS = 20
+
+
+def _record_sudo_failure(
+    sudo_fail_state: Dict[str, List[int]],
+    actor: str,
+    ts: int,
+) -> int:
+    """Record a sudo failure timestamp within the rolling 5-minute window and return recent count."""
+    cutoff = ts - SUDO_FAIL_ESCALATION_WINDOW
+    for key in list(sudo_fail_state.keys()):
+        raw_list = sudo_fail_state.get(key)
+        kept = [int(t) for t in raw_list if isinstance(t, (int, float)) and int(t) > cutoff] if isinstance(raw_list, list) else []
+        if kept:
+            sudo_fail_state[key] = kept[-MAX_SUDO_FAIL_TIMESTAMPS:]
+        else:
+            del sudo_fail_state[key]
+    actor_key = str(actor or "unknown")[:64]
+    if actor_key not in sudo_fail_state and len(sudo_fail_state) >= MAX_SUDO_FAIL_ACTORS:
+        oldest_key = min(sudo_fail_state, key=lambda k: sudo_fail_state[k][-1])
+        del sudo_fail_state[oldest_key]
+    entries = sudo_fail_state.setdefault(actor_key, [])
+    entries.append(int(ts))
+    if len(entries) > MAX_SUDO_FAIL_TIMESTAMPS:
+        del entries[:-MAX_SUDO_FAIL_TIMESTAMPS]
+    return len(entries)
+
+
 def parse_ssh_auth_lines(
     lines: Iterable[str],
     now: Optional[int] = None,
     *,
     batch_source: str = "",
     issues: Optional[List[str]] = None,
+    sudo_fail_state: Optional[Dict[str, List[int]]] = None,
 ) -> List[Dict[str, Any]]:
     """Parse SSH/sudo/account log lines into structured events."""
     ts = now or int(time.time())
     events: List[Dict[str, Any]] = []
     ssh_fail_agg: Dict[str, Dict[str, Any]] = {}
+    sudo_failures: Dict[str, List[int]] = sudo_fail_state if sudo_fail_state is not None else {}
     truncated_stats = False
     seq = 0
 
@@ -628,23 +662,30 @@ def parse_ssh_auth_lines(
             pam_body = m_sudo_pam.group(1) or ""
             pam = dict(RE_SUDO_PAM_USER.findall(pam_body))
             actor = pam.get("user") or pam.get("ruser") or pam.get("logname") or "unknown"
+            recent_fails = _record_sudo_failure(sudo_failures, actor, ts)
+            escalated = recent_fails >= SUDO_FAIL_ESCALATION_THRESHOLD
+            summary = f"{actor} 使用 sudo 认证失败"
+            raw_pam: Dict[str, Any] = {
+                **pam,
+                "actor": actor,
+                "command": "",
+                "outcome": "auth_failed",
+                "line": redact_node_secret(line)[:400],
+            }
+            if escalated:
+                summary += f"（近 5 分钟累计失败 {recent_fails} 次）"
+                raw_pam["recent_fail_count"] = recent_fails
             events.append({
                 "rule_id": "PRIV-103",
                 "ts": ts,
-                "severity": "medium",
+                "severity": "high" if escalated else "medium",
                 "category": "privilege",
                 "title": f"sudo 认证失败: {actor}",
-                "summary": f"{actor} 使用 sudo 认证失败"[:240],
+                "summary": summary[:240],
                 "src_ip": "",
                 "target": actor,
                 "count": 1,
-                "raw": {
-                    **pam,
-                    "actor": actor,
-                    "command": "",
-                    "outcome": "auth_failed",
-                    "line": redact_node_secret(line)[:400],
-                },
+                "raw": raw_pam,
             })
             continue
 
@@ -658,18 +699,29 @@ def parse_ssh_auth_lines(
             m_cmd = RE_SUDO_COMMAND.search(body)
             if is_fail or m_cmd:
                 cmd = redact_node_secret((m_cmd.group(1) if m_cmd else "").strip())
+                raw_sudo: Dict[str, Any] = {
+                    "actor": actor,
+                    "command": cmd,
+                    "line": redact_node_secret(line)[:400],
+                }
                 if is_fail:
                     outcome = "not_in_sudoers" if re.search(
                         r"NOT in sudoers|command not allowed|NOT authorized", result, re.I
                     ) else "auth_failed"
+                    recent_fails = _record_sudo_failure(sudo_failures, actor, ts)
+                    escalated = recent_fails >= SUDO_FAIL_ESCALATION_THRESHOLD
                     title = f"sudo 权限/认证失败: {actor}"
                     summary = f"{actor} sudo 认证失败或无权限" + (f"（尝试命令: {cmd}）" if cmd else "")
-                    severity = "medium"
+                    if escalated:
+                        summary += f"（近 5 分钟累计失败 {recent_fails} 次）"
+                        raw_sudo["recent_fail_count"] = recent_fails
+                    severity = "high" if escalated else "medium"
                 else:
                     outcome = "command"
                     title = f"sudo 提权活动: {actor}"
                     summary = f"{actor} 执行 sudo: {cmd}"
                     severity = "high"
+                raw_sudo["outcome"] = outcome
                 events.append({
                     "rule_id": "PRIV-103",
                     "ts": ts,
@@ -680,12 +732,7 @@ def parse_ssh_auth_lines(
                     "src_ip": "",
                     "target": actor,
                     "count": 1,
-                    "raw": {
-                        "actor": actor,
-                        "command": cmd,
-                        "outcome": outcome,
-                        "line": redact_node_secret(line)[:400],
-                    },
+                    "raw": raw_sudo,
                 })
                 continue
 
@@ -944,7 +991,8 @@ def collect_ssh_auth(state: StateStore, max_lines: int, *, issues=None) -> List[
             if recovered:
                 events.append(_journal_recovery_event("journald"))
             lines = filter(None, map(_trusted_auth_line, records))
-            events.extend(parse_ssh_auth_lines(lines, batch_source="journald", issues=issues))
+            sudo_state = state.data.setdefault("sudo_fail_ts", {}) if state is not None else None
+            events.extend(parse_ssh_auth_lines(lines, batch_source="journald", issues=issues, sudo_fail_state=sudo_state))
             return events
 
     # Fallback to /var/log/auth.log
@@ -976,7 +1024,8 @@ def collect_ssh_auth(state: StateStore, max_lines: int, *, issues=None) -> List[
             "count": 1,
             "raw": {"limit": max_lines},
         })
-    events.extend(parse_ssh_auth_lines(lines, batch_source="/var/log/auth.log", issues=issues))
+    sudo_state = state.data.setdefault("sudo_fail_ts", {}) if state is not None else None
+    events.extend(parse_ssh_auth_lines(lines, batch_source="/var/log/auth.log", issues=issues, sudo_fail_state=sudo_state))
     return events
 
 
@@ -2721,7 +2770,15 @@ def _parse_retry_after(header_value: str) -> float:
     return max(1.0, min(300.0, delay))
 
 
-_LAST_RATE_LIMIT_DELAY: Optional[float] = None
+_RATE_LIMIT_LOCAL = threading.local()
+
+
+def _get_rate_limit_delay() -> Optional[float]:
+    return getattr(_RATE_LIMIT_LOCAL, "delay", None)
+
+
+def _set_rate_limit_delay(value: Optional[float]) -> None:
+    _RATE_LIMIT_LOCAL.delay = value
 
 
 def post_ingest(
@@ -2730,8 +2787,7 @@ def post_ingest(
     sender: Optional[Callable[..., Tuple[int, bytes]]] = None,
     on_rate_limit: Optional[Callable[[float], None]] = None,
 ) -> bool:
-    global _LAST_RATE_LIMIT_DELAY
-    _LAST_RATE_LIMIT_DELAY = None
+    _set_rate_limit_delay(None)
     try:
         base_url = validate_hub_url(config.hub_url, allow_http=getattr(config, "allow_http", False))
     except ValueError as exc:
@@ -2753,7 +2809,7 @@ def post_ingest(
         if sender is not None:
             status, raw = sender(url, data, headers, ctx)
             if status == 429:
-                _LAST_RATE_LIMIT_DELAY = 60.0
+                _set_rate_limit_delay(60.0)
                 if on_rate_limit is not None:
                     on_rate_limit(60.0)
         else:
@@ -2777,7 +2833,7 @@ def post_ingest(
         exc.close()
         if code == 429:
             delay = _parse_retry_after(retry_after)
-            _LAST_RATE_LIMIT_DELAY = delay
+            _set_rate_limit_delay(delay)
             if on_rate_limit is not None:
                 on_rate_limit(delay)
         hint = " (requires Hub with v2 ingest)" if code in (404, 405) else ""
@@ -2966,7 +3022,6 @@ class SecWatchAgent:
         return events
 
     def run_tick(self, now_mono: Optional[float] = None) -> None:
-        global _LAST_RATE_LIMIT_DELAY
         now = now_mono if now_mono is not None else time.monotonic()
         last_scan = self._last_scan
         try:
@@ -3007,15 +3062,16 @@ class SecWatchAgent:
             if not batch and sent and head is None:
                 break
             payload["events"] = batch
-            _LAST_RATE_LIMIT_DELAY = None
+            _set_rate_limit_delay(None)
             try:
                 accepted = post_ingest(self.config, payload)
                 if not accepted:
-                    if _LAST_RATE_LIMIT_DELAY is not None:
-                        self._backoff_until = time.monotonic() + _LAST_RATE_LIMIT_DELAY
+                    delay = _get_rate_limit_delay()
+                    if delay is not None:
+                        self._backoff_until = time.monotonic() + delay
                     break
             finally:
-                _LAST_RATE_LIMIT_DELAY = None
+                _set_rate_limit_delay(None)
             self._backoff_until = 0.0
             self.queue.confirm(head)
             if not self._reported:

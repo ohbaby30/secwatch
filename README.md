@@ -84,7 +84,7 @@ chown -R 10001:10001 ./data
 docker compose up -d
 ```
 
-> **反代提示**：跨机 NPM 建议经 WireGuard / Tailscale 回源并参考 `npm-advanced.conf.example` 关闭缓冲以支持 SSE；同机 Caddy 可参考 `Caddyfile.example` 并将 `SECWATCH_BIND_ADDR` 设为 `127.0.0.1`。直发端口拓扑下 `X-Forwarded-For` 不可信，靠账号与全局登录失败桶防护；反代拓扑请显式配置 `SECWATCH_TRUSTED_PROXIES`。Telegram Bot Token 与交互开关可在看板「告警推送」页面直接配置。
+> **反代提示**：跨机 NPM 建议经 WireGuard / Tailscale 回源并参考 `npm-advanced.conf.example` 关闭缓冲以支持 SSE；同机 Caddy 可参考 `Caddyfile.example` 并将 `SECWATCH_BIND_ADDR` 设为 `127.0.0.1`。直发端口拓扑下 `X-Forwarded-For` 不可信，靠账号与全局登录失败桶防护；反代拓扑请显式配置 `SECWATCH_TRUSTED_PROXIES`。如需投递至内网 Webhook（默认关闭），可设置 `SECWATCH_ALLOW_PRIVATE_WEBHOOK=1`（仅放行 RFC1918 / ULA，仍严格禁止回环、链路本地、云元数据与 DNS 重绑定）。Telegram Bot Token 与交互开关可在看板「告警推送」页面直接配置。
 
 ### 2. 被控端（Debian / Ubuntu）
 
@@ -105,6 +105,9 @@ docker compose up -d
   - 查看状态：`sudo systemctl status secwatch-agent`
   - 升级：`sudo secwatch-update`
   - 停用 / 卸载：`sudo systemctl stop secwatch-agent` / `sudo bash ./install-agent.sh --uninstall`
+- **账号锁定应急解锁**（未启用 2FA 且触发账号级登录限流时，在主控端宿主机执行）：
+  - `python3 -m hub.cli unlock --username <admin>`
+  - 该命令重置该账号的登录失败计数水位（不删除审计日志、不影响 IP 与全局限流，不要求 2FA）。
 - **2FA 宿主机应急救援**（丢失验证器且无可用恢复码时，在主控端宿主机执行）：
   - `python3 -m hub.cli issue-recovery-code --username <admin>`
   - 该命令签发 1 个一次性紧急恢复码并吊销该账号所有现有会话，同时保持两步验证处于开启状态。

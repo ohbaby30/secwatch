@@ -263,14 +263,22 @@ def attempt_login(
             delay = min(2.0, 0.25 * (g_failures - config.login_global_soft_failures + 1))
             sleep_fn(delay)
 
-    allowed, retry_after = check_login_rate_limit(
-        db, config, ip, username=username, check_global=not skip_global_limit,
-    )
+    pre_locks = _login_locks(db, config, ip, None, username, not skip_global_limit, int(time.time()))
+    user = db.get_user_by_username(username)
+    totp_user = bool(user and user["totp_enabled"])
+    # For 2FA accounts, username bucket applies a delay instead of a hard 429 lockout
+    # to prevent low-cost denial of service against the single admin account.
+    if totp_user and "username" in pre_locks and set(pre_locks.keys()) == {"username"}:
+        sleep_fn(1.0)
+        pre_locks.pop("username", None)
+    elif totp_user and "username" in pre_locks:
+        pre_locks.pop("username", None)
+    allowed = not pre_locks
+    retry_after = max(pre_locks.values(), default=0)
     rc_hash = hash_recovery_code(recovery_code)
     if not allowed and not recovery_code.strip():
         return locked(retry_after)
-    user = db.get_user_by_username(username)
-    valid_rc = bool(rc_hash and user and user["totp_enabled"] and db.has_unused_recovery_code(user["id"], rc_hash))
+    valid_rc = bool(rc_hash and totp_user and db.has_unused_recovery_code(user["id"], rc_hash))
     rc_reason = "rc_fail:" + rc_hash[:16]
     lockout_failures = 0
 
@@ -309,11 +317,11 @@ def attempt_login(
             if remaining:
                 return locked(remaining)
         else:
-            allowed_now, retry_now = check_login_rate_limit(
-                db, config, ip, account_id, username=username, check_global=not skip_global_limit,
-            )
-            if not allowed_now:
-                return locked(retry_now)
+            locks_now = _login_locks(db, config, ip, account_id, username, not skip_global_limit, int(time.time()))
+            if totp_user:
+                locks_now.pop("username", None)
+            if locks_now:
+                return locked(max(locks_now.values(), default=0))
         if not user or not password_ok:
             if valid_rc:
                 locks = record(rc_reason, user["id"])

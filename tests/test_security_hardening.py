@@ -257,9 +257,9 @@ class AgentHttpsAndBackoffTests(unittest.TestCase):
             def fake_post(c, payload):
                 attempts.append(payload)
                 if len(attempts) == 1:
-                    agent._LAST_RATE_LIMIT_DELAY = 30.0
+                    agent._set_rate_limit_delay(30.0)
                     return False
-                agent._LAST_RATE_LIMIT_DELAY = None
+                agent._set_rate_limit_delay(None)
                 return True
 
             with patch.object(inst, "_collect_events", return_value=[]), \
@@ -750,10 +750,10 @@ class TransportAndCollectorTests(unittest.TestCase):
             self.addCleanup(inst.close)
             sent = []
             def post(cfg, payload):
-                self.assertIsNone(agent._LAST_RATE_LIMIT_DELAY)
+                self.assertIsNone(agent._get_rate_limit_delay())
                 sent.append(payload["events"][0]["id"])
                 if len(sent) == 2:
-                    agent._LAST_RATE_LIMIT_DELAY = 30
+                    agent._set_rate_limit_delay(30)
                 return len(sent) == 1
 
             with patch.object(inst, "_collect_events", return_value=[]), \
@@ -763,7 +763,7 @@ class TransportAndCollectorTests(unittest.TestCase):
                  patch.object(inst.queue, "confirm") as ack, patch.object(agent, "post_ingest", post), \
                  patch.object(time, "monotonic", return_value=130):
                 inst.run_tick(now_mono=100)
-                self.assertIsNone(agent._LAST_RATE_LIMIT_DELAY)
+                self.assertIsNone(agent._get_rate_limit_delay())
                 self.assertEqual(inst._backoff_until, 160)
                 inst.run_tick(now_mono=145)
                 self.assertEqual(sent, [1, 2])
@@ -771,6 +771,141 @@ class TransportAndCollectorTests(unittest.TestCase):
                 self.assertEqual(sent, [1, 2, 2])
                 self.assertLessEqual(inst._backoff_until, 161)
                 ack.assert_called_once_with(1)
+
+
+class PostV301HardeningTests(unittest.TestCase):
+    def test_2fa_account_delays_instead_of_hard_429_under_username_bucket(self) -> None:
+        h = _HubTestHarness(
+            login_max_failures=100,
+            login_username_max_failures=2,
+            login_username_lock_seconds=60,
+            login_global_soft_failures=0,
+            login_global_max_failures=0,
+        )
+        self.addCleanup(h.close)
+        uid = h.runtime.db.get_user_by_username("admin")["id"]
+        secret = auth.generate_totp_secret()
+        h.runtime.db.set_user_totp(uid, secret, True)
+        # Trigger username bucket from distinct IPs so IP bucket stays clear.
+        for i in range(2):
+            res = auth.attempt_login(
+                h.runtime.db, h.cfg, username="admin", password="wrong",
+                ip=f"198.51.100.{i + 1}", user_agent="ua",
+            )
+            self.assertEqual(res["status"], 401)
+        slept = []
+        ok_res = auth.attempt_login(
+            h.runtime.db, h.cfg, username="admin", password="TestPassword#2026!",
+            ip="198.51.100.99", user_agent="ua", totp_input=auth.totp_code(secret),
+            sleep_fn=slept.append,
+        )
+        self.assertEqual(ok_res["status"], 200)
+        self.assertTrue(slept and slept[0] > 0)
+        # Success advanced username watermark: next single failure does NOT lock immediately.
+        self.assertEqual(auth.check_login_rate_limit(h.runtime.db, h.cfg, "198.51.100.200", username="admin"), (True, 0))
+
+    def test_non_2fa_hard_lock_and_cli_unlock_without_deleting_audit(self) -> None:
+        from hub import cli
+        h = _HubTestHarness(
+            login_max_failures=100,
+            login_username_max_failures=2,
+            login_username_lock_seconds=60,
+            login_global_soft_failures=0,
+            login_global_max_failures=0,
+        )
+        self.addCleanup(h.close)
+        for i in range(2):
+            st, _, _ = h.login(password="wrong", headers={"X-Forwarded-For": f"198.51.100.{i + 1}"})
+            self.assertEqual(st, 401)
+        # Non-2FA account is hard-locked.
+        st_locked, _, _ = h.login(password="TestPassword#2026!", headers={"X-Forwarded-For": "198.51.100.50"})
+        self.assertEqual(st_locked, 429)
+        before_rows = len(h.runtime.db.list_login_history(50))
+        # Unknown user returns non-zero without altering DB.
+        rc_missing = cli.main(["unlock", "--username", "no-such-user", "--db-path", str(h.cfg.db_path)])
+        self.assertEqual(rc_missing, 1)
+        # Unlock real admin: succeeds immediately, keeps audit rows intact.
+        out = []
+        with patch("builtins.print", side_effect=lambda *a, **kw: out.append(" ".join(str(x) for x in a))):
+            rc_ok = cli.main(["unlock", "--username", "admin", "--db-path", str(h.cfg.db_path)])
+        self.assertEqual(rc_ok, 0)
+        self.assertIn("2", "\n".join(out))
+        self.assertEqual(len(h.runtime.db.list_login_history(50)), before_rows)
+        st_ok, _, _ = h.login(password="TestPassword#2026!", headers={"X-Forwarded-For": "198.51.100.51"})
+        self.assertEqual(st_ok, 200)
+
+    def test_private_webhook_toggle_allows_rfc1918_but_still_blocks_loopback_and_metadata(self) -> None:
+        self.assertFalse(notifier.is_safe_webhook_url("http://192.168.1.10/hook"))
+        self.assertTrue(notifier.is_safe_webhook_url("http://192.168.1.10/hook", allow_private=True))
+        self.assertTrue(notifier.is_safe_webhook_url("http://10.0.0.5:9000/hook", allow_private=True))
+        for always_bad in (
+            "http://127.0.0.1/hook",
+            "http://[::1]/hook",
+            "http://localhost/hook",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/hook",
+        ):
+            self.assertFalse(notifier.is_safe_webhook_url(always_bad, allow_private=True), always_bad)
+        fake_loopback = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", 80))]
+        with patch.object(notifier.socket, "getaddrinfo", return_value=fake_loopback):
+            with self.assertRaises(OSError):
+                notifier._resolve_public_webhook_addrs("internal.service", 80, allow_private=True)
+
+    def test_login_attempts_cleanup_preserves_recent_windows(self) -> None:
+        h = _HubTestHarness(
+            login_max_failures=100,
+            login_username_max_failures=2,
+            login_username_lock_seconds=60,
+        )
+        self.addCleanup(h.close)
+        now = int(time.time())
+        with h.runtime.db.tx(immediate=True) as conn:
+            conn.execute(
+                "INSERT INTO login_attempts(ip, ts, success, username, username_norm, user_agent, reason) VALUES (?, ?, 0, 'admin', 'admin', 'old', 'bad_password')",
+                ("198.51.100.1", now - 10 * 86400),
+            )
+            conn.execute(
+                "INSERT INTO login_attempts(ip, ts, success, username, username_norm, user_agent, reason) VALUES (?, ?, 0, 'admin', 'admin', 'new', 'bad_password')",
+                ("198.51.100.2", now - 10),
+            )
+            conn.execute(
+                "INSERT INTO login_attempts(ip, ts, success, username, username_norm, user_agent, reason) VALUES (?, ?, 0, 'admin', 'admin', 'new', 'bad_password')",
+                ("198.51.100.3", now - 5),
+            )
+        h.runtime.db.cleanup_expired(high_days=90, medium_days=30, info_days=14)
+        self.assertEqual(len(h.runtime.db.list_login_history(50)), 2)
+        allowed, _ = auth.check_login_rate_limit(h.runtime.db, h.cfg, "198.51.100.9", username="admin")
+        self.assertFalse(allowed)
+
+    def test_sudo_repeated_failures_escalate_to_high_per_actor(self) -> None:
+        state_map: dict[str, list[int]] = {}
+        line_alice = "sudo: alice : 3 incorrect password attempts ; TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/id"
+        line_bob = "sudo: bob : 3 incorrect password attempts ; TTY=pts/0 ; PWD=/home/bob ; USER=root ; COMMAND=/usr/bin/id"
+        ev1 = agent.parse_ssh_auth_lines([line_alice], now=1000, sudo_fail_state=state_map)[0]
+        ev2 = agent.parse_ssh_auth_lines([line_alice], now=1060, sudo_fail_state=state_map)[0]
+        ev_bob = agent.parse_ssh_auth_lines([line_bob], now=1070, sudo_fail_state=state_map)[0]
+        ev3 = agent.parse_ssh_auth_lines([line_alice], now=1120, sudo_fail_state=state_map)[0]
+        self.assertEqual(ev1["severity"], "medium")
+        self.assertEqual(ev2["severity"], "medium")
+        self.assertEqual(ev_bob["severity"], "medium")
+        self.assertEqual(ev3["severity"], "high")
+        self.assertEqual(ev3["raw"]["recent_fail_count"], 3)
+        self.assertIn("累计失败 3 次", ev3["summary"])
+        pres = rules.event_presentation(ev3)
+        self.assertIn("累计失败 3 次", pres["display_summary"])
+
+    def test_thread_local_rate_limit_delay_isolation(self) -> None:
+        results = {}
+        barrier = threading.Barrier(2)
+        def worker(name, val):
+            agent._set_rate_limit_delay(val)
+            barrier.wait(timeout=5)
+            results[name] = agent._get_rate_limit_delay()
+            agent._set_rate_limit_delay(None)
+        t1 = threading.Thread(target=worker, args=("a", 12.0))
+        t2 = threading.Thread(target=worker, args=("b", 45.0))
+        t1.start(); t2.start(); t1.join(); t2.join()
+        self.assertEqual(results, {"a": 12.0, "b": 45.0})
 
 
 if __name__ == "__main__":

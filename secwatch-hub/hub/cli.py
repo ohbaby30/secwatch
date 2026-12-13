@@ -36,14 +36,29 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_issue.add_argument("--username", required=True, help="管理员用户名")
     p_issue.add_argument("--db-path", default="", help="SQLite 数据库路径（默认读取 SECWATCH_DB_PATH）")
 
+    p_unlock = sub.add_parser(
+        "unlock",
+        help="重置指定管理员账号的 username 维度登录失败计数水位（不删除审计记录、不要求 2FA）",
+    )
+    p_unlock.add_argument("--username", required=True, help="管理员用户名")
+    p_unlock.add_argument("--db-path", default="", help="SQLite 数据库路径（默认读取 SECWATCH_DB_PATH）")
+
     args = parser.parse_args(argv)
-    if args.command != "issue-recovery-code":
+    if args.command not in ("issue-recovery-code", "unlock"):
         parser.print_help()
         return 2
 
-    db_path = args.db_path.strip() or load_config().db_path
+    cfg = load_config()
+    db_path = args.db_path.strip() or cfg.db_path
     db = Database(db_path)
     try:
+        if args.command == "unlock":
+            cleared = db.unlock_username(
+                args.username,
+                window_seconds=cfg.login_username_window_seconds + cfg.login_username_lock_seconds,
+            )
+            print(f"已解锁账号 {args.username.strip()}（清除活跃失败计数: {cleared} 条；未删除审计日志，IP 与全局限流保持不变）。")
+            return 0
         code = issue_emergency_recovery_code(db, args.username)
     except (ValueError, RuntimeError) as exc:
         print(f"错误: {exc}", file=sys.stderr)
