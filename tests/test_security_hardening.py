@@ -1114,6 +1114,33 @@ class PostV301HardeningTests(unittest.TestCase):
         self.assertIn("idx_login_attempts_unorm_ok_id", p1)
         self.assertIn("USING COVERING INDEX idx_login_attempts_ok_id", p2)
 
+    def test_hub900_cli_unlock_presentation_distinguished_from_login(self) -> None:
+        ev_global = {
+            "rule_id": "HUB-900",
+            "title": "宿主机 CLI 重置全局登录限流",
+            "summary": "通过宿主机 CLI 重置全局登录失败计数水位（清除活跃计数 5 条）",
+            "status": "resolved",
+            "raw": {"action": "unlock_global", "cleared": 5, "reset_id": 10},
+        }
+        p_global = rules.event_presentation(ev_global)
+        self.assertEqual(p_global["display_title"], "宿主机 CLI 重置全局登录限流")
+        self.assertIn("清除活跃计数 5 条", p_global["display_summary"])
+        self.assertNotIn("看板管理员登录成功", p_global["display_summary"])
+        self.assertTrue(any("应急解锁" in s for s in p_global["action_steps"]))
+
+        ev_user = {
+            "rule_id": "HUB-900",
+            "title": "宿主机 CLI 解锁账号: admin",
+            "summary": "通过宿主机 CLI 重置账号 admin 的登录失败计数水位（清除活跃计数 2 条）",
+            "status": "resolved",
+            "raw": {"action": "unlock_username", "username": "admin", "cleared": 2},
+        }
+        p_user = rules.event_presentation(ev_user)
+        self.assertEqual(p_user["display_title"], "宿主机 CLI 解锁账号: admin")
+        self.assertIn("admin", p_user["display_summary"])
+        self.assertIn("清除活跃计数 2 条", p_user["display_summary"])
+        self.assertNotIn("看板管理员登录成功", p_user["display_summary"])
+
 
 if __name__ == "__main__":
     unittest.main()

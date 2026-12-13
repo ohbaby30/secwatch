@@ -522,7 +522,19 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
         summary = f"{source} 日志可能不完整（{path or '路径未知'}）。" + event.get("summary", "")
         steps = ["查原始日志，补查该时段的活动。", "检查采集权限、日志量和采集器恢复情况。"]
     elif rule == "HUB-900":
-        if raw.get("via_recovery") is True:
+        action = _text(raw.get("action"))
+        if action == "unlock_global":
+            title = event.get("title") or "宿主机 CLI 重置全局登录限流"
+            cleared = raw.get("cleared") if isinstance(raw.get("cleared"), int) else 0
+            summary = f"管理员在宿主机通过 CLI 重置了全局登录失败计数水位（清除活跃计数 {cleared} 条），未删除审计日志。"
+            steps = ["确认是否为本人在主控端宿主机执行的应急解锁操作。", "查看同期登录失败记录与来源 IP，确认全局限流触发原因。"]
+        elif action == "unlock_username":
+            uname = _text(raw.get("username")) or "指定账号"
+            cleared = raw.get("cleared") if isinstance(raw.get("cleared"), int) else 0
+            title = event.get("title") or f"宿主机 CLI 解锁账号: {uname}"
+            summary = f"管理员在宿主机通过 CLI 重置了账号 {uname} 的登录失败计数水位（清除活跃计数 {cleared} 条），未删除审计日志。"
+            steps = ["确认是否为本人在主控端宿主机执行的账号解锁操作。", "核对该账号同期失败记录，建议为管理员账号开启两步验证（2FA）。"]
+        elif raw.get("via_recovery") is True:
             title = "管理员使用恢复码登录看板"
             summary = "管理员通过单次恢复码登录看板（受限恢复会话，需重新绑定两步验证）。" + ("该来源 IP 首次出现。" if raw.get("is_new_ip") is True else "")
             steps = ["确认是否为本人发起的 2FA 恢复操作。", "若非本人操作，立即在宿主机通过 CLI 重新核查会话并修改密码。"]
