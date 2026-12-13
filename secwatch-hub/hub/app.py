@@ -502,7 +502,7 @@ def make_handler(runtime: HubRuntime):
                         return str(addr)
                 return peer_text
             real_ip = parse_ip(self.headers.get("X-Real-IP"))
-            return str(real_ip) if real_ip is not None else peer_text
+            return str(real_ip) if real_ip is not None and not trusted(real_ip) else peer_text
 
         def _read_json_body(self) -> Tuple[Optional[Dict[str, Any]], int]:
             length = self._body_length

@@ -806,6 +806,7 @@ class PostV301HardeningTests(unittest.TestCase):
 
     def test_non_2fa_hard_lock_and_cli_unlock_without_deleting_audit(self) -> None:
         from hub import cli
+        import os
         h = _HubTestHarness(
             login_max_failures=100,
             login_username_max_failures=2,
@@ -1005,6 +1006,113 @@ class PostV301HardeningTests(unittest.TestCase):
             priv3 = [e for e in ev_round3 if e["rule_id"] == "PRIV-103"]
             self.assertEqual([e["severity"] for e in priv3], ["high"])
             self.assertEqual(priv3[0]["raw"]["recent_fail_count"], 3)
+
+    def test_invalid_recovery_code_under_global_or_ip_lock_does_not_write_db_or_spam_hub901(self) -> None:
+        h = _HubTestHarness(
+            login_max_failures=2,
+            login_lock_seconds=60,
+            login_username_max_failures=100,
+            login_global_soft_failures=0,
+            login_global_max_failures=3,
+            login_global_window_seconds=60,
+        )
+        self.addCleanup(h.close)
+        # Lock global bucket with 3 rotating IPs.
+        for idx in range(3):
+            res = auth.attempt_login(
+                h.runtime.db, h.cfg, username=f"u{idx}", password="wrong",
+                ip=f"198.51.100.{idx + 10}", user_agent="ua", sleep_fn=lambda _: None,
+            )
+            self.assertEqual(res["status"], 401)
+        before_rows = len(h.runtime.db.list_login_history(50))
+        lockout_calls = []
+        for idx in range(5):
+            r = auth.attempt_login(
+                h.runtime.db, h.cfg, username="admin", password="wrong",
+                ip=f"203.0.113.{idx + 1}", user_agent="ua", recovery_code="GARBAGE-CODE",
+                stage_lockout=lambda ip, lim, scope: lockout_calls.append((ip, lim, scope)),
+                sleep_fn=lambda _: None,
+            )
+            self.assertEqual(r["status"], 429)
+        self.assertEqual(len(h.runtime.db.list_login_history(50)), before_rows)
+        self.assertEqual(lockout_calls, [])
+
+    def test_x_real_ip_rejects_trusted_proxy_and_loopback(self) -> None:
+        h = _HubTestHarness(trusted_proxies=())
+        self.addCleanup(h.close)
+        handler = object.__new__(h.server.RequestHandlerClass)
+        handler.client_address = ("172.18.0.1", 50000)
+        for bad in ("127.0.0.1", "10.0.0.5", "192.168.1.1"):
+            handler.headers = Message()
+            handler.headers["X-Real-IP"] = bad
+            self.assertEqual(handler._client_ip(), "172.18.0.1")
+        handler.headers = Message()
+        handler.headers["X-Real-IP"] = "198.51.100.88"
+        self.assertEqual(handler._client_ip(), "198.51.100.88")
+
+    def test_cli_unlock_global_watermark_monotonic_after_cleanup_and_audits(self) -> None:
+        from hub import cli
+        import os
+        h = _HubTestHarness(
+            login_max_failures=100,
+            login_username_max_failures=100,
+            login_global_soft_failures=0,
+            login_global_max_failures=2,
+            login_global_window_seconds=60,
+        )
+        self.addCleanup(h.close)
+        for idx in range(2):
+            r = auth.attempt_login(
+                h.runtime.db, h.cfg, username=f"u{idx}", password="wrong",
+                ip=f"198.51.100.{idx + 1}", user_agent="ua", sleep_fn=lambda _: None,
+            )
+            self.assertEqual(r["status"], 401)
+        blocked = auth.attempt_login(
+            h.runtime.db, h.cfg, username="admin", password="TestPassword#2026!",
+            ip="198.51.100.99", user_agent="ua", sleep_fn=lambda _: None,
+        )
+        self.assertEqual(blocked["status"], 429)
+        before_rows = len(h.runtime.db.list_login_history(50))
+        self.assertEqual(cli.main(["unlock", "--db-path", str(h.cfg.db_path)]), 2)
+        with patch.dict(os.environ, {"SECWATCH_LOGIN_GLOBAL_MAX_FAILURES": "2"}):
+            rc = cli.main(["unlock", "--global", "--db-path", str(h.cfg.db_path)])
+        self.assertEqual(rc, 0)
+        # Audit rows preserved and HUB-900 event recorded.
+        self.assertEqual(len(h.runtime.db.list_login_history(50)), before_rows)
+        ev_rows = h.runtime.db._conn.execute(
+            "SELECT rule_id, status, raw_json FROM events WHERE rule_id = 'HUB-900'"
+        ).fetchall()
+        self.assertTrue(any('"unlock_global"' in r["raw_json"] and r["status"] == "resolved" for r in ev_rows))
+        # New IP can now log in.
+        ok = auth.attempt_login(
+            h.runtime.db, h.cfg, username="admin", password="TestPassword#2026!",
+            ip="198.51.100.99", user_agent="ua", sleep_fn=lambda _: None,
+        )
+        self.assertEqual(ok["status"], 200)
+        # Deleting all login_attempts rows must not regress login_global_reset_id watermark.
+        first_reset = h.runtime.db._global_reset_id()
+        self.assertGreater(first_reset, 0)
+        with h.runtime.db.tx(immediate=True) as conn:
+            conn.execute("DELETE FROM login_attempts")
+        self.assertEqual(cli.main(["unlock", "--global", "--db-path", str(h.cfg.db_path)]), 0)
+        self.assertGreaterEqual(h.runtime.db._global_reset_id(), first_reset)
+
+    def test_login_attempts_success_queries_use_partial_indexes(self) -> None:
+        h = _HubTestHarness()
+        self.addCleanup(h.close)
+        p1 = " ".join(
+            r["detail"] for r in h.runtime.db._conn.execute(
+                "EXPLAIN QUERY PLAN SELECT COALESCE(MAX(id), 0) AS m FROM login_attempts WHERE username_norm = ? AND success = 1",
+                ("admin",),
+            ).fetchall()
+        )
+        p2 = " ".join(
+            r["detail"] for r in h.runtime.db._conn.execute(
+                "EXPLAIN QUERY PLAN SELECT 1 FROM login_attempts WHERE success = 1 LIMIT 1"
+            ).fetchall()
+        )
+        self.assertIn("idx_login_attempts_unorm_ok_id", p1)
+        self.assertIn("USING COVERING INDEX idx_login_attempts_ok_id", p2)
 
 
 if __name__ == "__main__":

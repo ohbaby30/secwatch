@@ -295,6 +295,8 @@ def attempt_login(
         return locks
 
     if not allowed and not valid_rc:
+        if "ip" in pre_locks or "global" in pre_locks:
+            return locked(retry_after)
         locks = record("invalid_recovery_code", None)
         if exempt_global:
             locks.pop("global", None)

@@ -105,11 +105,12 @@ docker compose up -d
   - 查看状态：`sudo systemctl status secwatch-agent`
   - 升级：`sudo secwatch-update`
   - 停用 / 卸载：`sudo systemctl stop secwatch-agent` / `sudo bash ./install-agent.sh --uninstall`
-- **账号锁定应急解锁**（未启用 2FA 且触发账号级登录限流时，在主控端宿主机执行）：
-  - `python3 -m hub.cli unlock --username <admin>`
-  - 该命令重置该账号的登录失败计数水位（不删除审计日志、不影响 IP 与全局限流，不要求 2FA）。
-- **2FA 宿主机应急救援**（丢失验证器且无可用恢复码时，在主控端宿主机执行）：
-  - `python3 -m hub.cli issue-recovery-code --username <admin>`
+- **账号或全局锁定应急解锁**（在主控端通过容器运行用户 `10001` 执行，避免生成 root 属主 WAL/SHM 文件）：
+  - 解锁指定账号：`docker compose exec -u 10001 secwatch-hub python3 -m hub.cli unlock --username <admin>`
+  - 重置全局限流：`docker compose exec -u 10001 secwatch-hub python3 -m hub.cli unlock --global`
+  - 仅重置失败计数水位，不删除审计日志、不要求 2FA、不影响单 IP 限流，并会记录一条 `HUB-900` 审计事件。
+- **2FA 宿主机应急救援**（丢失验证器且无可用恢复码时执行）：
+  - `docker compose exec -u 10001 secwatch-hub python3 -m hub.cli issue-recovery-code --username <admin>`
   - 该命令签发 1 个一次性紧急恢复码并吊销该账号所有现有会话，同时保持两步验证处于开启状态。
 
 ---

@@ -372,6 +372,14 @@ class Database:
             """CREATE INDEX IF NOT EXISTS idx_login_attempts_fail_ts
                ON login_attempts(ts DESC) WHERE success = 0"""
         )
+        self._conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_login_attempts_unorm_ok_id
+               ON login_attempts(username_norm, id DESC) WHERE success = 1"""
+        )
+        self._conn.execute(
+            """CREATE INDEX IF NOT EXISTS idx_login_attempts_ok_id
+               ON login_attempts(id DESC) WHERE success = 1"""
+        )
 
         node_cols = {
             r["name"] for r in self._conn.execute("PRAGMA table_info(nodes)").fetchall()
@@ -913,6 +921,29 @@ class Database:
                     reset_id = max(reset_id, int(ur["username_lock_reset_id"]))
             return reset_id
 
+    def _login_attempts_high_water(self, conn: sqlite3.Connection) -> int:
+        row = conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM login_attempts").fetchone()
+        high = int(row["m"]) if row and row["m"] is not None else 0
+        try:
+            seq_row = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'login_attempts'").fetchone()
+            if seq_row and seq_row["seq"] is not None:
+                high = max(high, int(seq_row["seq"]))
+        except sqlite3.OperationalError:
+            pass
+        return high
+
+    def _global_reset_id(self) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM settings WHERE key = 'login_global_reset_id'"
+            ).fetchone()
+        if not row or row["value"] is None:
+            return 0
+        try:
+            return max(0, int(str(row["value"]).strip() or "0"))
+        except ValueError:
+            return 0
+
     def unlock_username(self, username: str, *, window_seconds: int = 360) -> int:
         """Advance username-bucket watermark without deleting audit rows or affecting IP/global buckets."""
         user = self.get_user_by_username(username.strip())
@@ -927,10 +958,44 @@ class Database:
                    WHERE success = 0 AND username_norm = ? AND id > ? AND ts > ?""",
                 (norm, reset_id, now - window_seconds),
             ).fetchone()[0])
-            max_id = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM login_attempts").fetchone()[0])
+            max_id = self._login_attempts_high_water(conn)
             conn.execute(
                 "UPDATE users SET username_lock_reset_id = MAX(username_lock_reset_id, ?) WHERE id = ?",
                 (max_id, user["id"]),
+            )
+            self.insert_event(
+                node_id="hub", node_name="SecWatch Hub", rule_id="HUB-900", ts=now,
+                severity="info", category="hub",
+                title=f"宿主机 CLI 解锁账号: {user['username']}",
+                summary=f"通过宿主机 CLI 重置账号 {user['username']} 的登录失败计数水位（清除活跃计数 {cleared} 条）",
+                src_ip="", target="/api/auth/login", count=1, status="resolved", whitelisted=0,
+                raw={"action": "unlock_username", "username": user["username"], "cleared": cleared},
+            )
+            return cleared
+
+    def unlock_global(self, *, window_seconds: int = 60) -> int:
+        """Advance global login-failure watermark monotonically without deleting audit rows or affecting IP buckets."""
+        now = int(time.time())
+        with self.tx(immediate=True) as conn:
+            old_reset = self._global_reset_id()
+            cleared = int(conn.execute(
+                """SELECT COUNT(*) FROM login_attempts
+                   WHERE success = 0 AND id > ? AND ts >= ?""",
+                (old_reset, now - window_seconds + 1),
+            ).fetchone()[0])
+            new_reset = max(old_reset, self._login_attempts_high_water(conn))
+            conn.execute(
+                """INSERT INTO settings(key, value, updated_at) VALUES ('login_global_reset_id', ?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at""",
+                (str(new_reset), now),
+            )
+            self.insert_event(
+                node_id="hub", node_name="SecWatch Hub", rule_id="HUB-900", ts=now,
+                severity="info", category="hub",
+                title="宿主机 CLI 重置全局登录限流",
+                summary=f"通过宿主机 CLI 重置全局登录失败计数水位（清除活跃计数 {cleared} 条）",
+                src_ip="", target="/api/auth/login", count=1, status="resolved", whitelisted=0,
+                raw={"action": "unlock_global", "cleared": cleared, "reset_id": new_reset},
             )
             return cleared
 
@@ -1011,19 +1076,21 @@ class Database:
             return int(row["m"]) if row and row["m"] is not None else 0
 
     def count_recent_global_failures(self, since_ts: int) -> int:
+        reset_id = self._global_reset_id()
         with self._lock:
             row = self._conn.execute(
-                "SELECT COUNT(*) AS c FROM login_attempts WHERE ts >= ? AND success = 0",
-                (since_ts,),
+                "SELECT COUNT(*) AS c FROM login_attempts WHERE ts >= ? AND success = 0 AND id > ?",
+                (since_ts, reset_id),
             ).fetchone()
             return int(row["c"]) if row else 0
 
     def nth_recent_global_failure_ts(self, since_ts: int, limit_n: int) -> int:
         offset = max(0, int(limit_n) - 1)
+        reset_id = self._global_reset_id()
         with self._lock:
             row = self._conn.execute(
-                "SELECT ts FROM login_attempts WHERE ts >= ? AND success = 0 ORDER BY ts DESC LIMIT 1 OFFSET ?",
-                (since_ts, offset),
+                "SELECT ts FROM login_attempts WHERE ts >= ? AND success = 0 AND id > ? ORDER BY ts DESC LIMIT 1 OFFSET ?",
+                (since_ts, reset_id, offset),
             ).fetchone()
             return int(row["ts"]) if row and row["ts"] is not None else 0
 

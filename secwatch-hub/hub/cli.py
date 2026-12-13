@@ -38,14 +38,18 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     p_unlock = sub.add_parser(
         "unlock",
-        help="重置指定管理员账号的 username 维度登录失败计数水位（不删除审计记录、不要求 2FA）",
+        help="重置账号或全局登录失败计数水位（不删除审计日志、不要求 2FA）",
     )
-    p_unlock.add_argument("--username", required=True, help="管理员用户名")
+    p_unlock.add_argument("--username", default="", help="管理员用户名")
+    p_unlock.add_argument("--global", dest="unlock_global", action="store_true", help="重置全局登录失败计数水位（不影响单 IP 限流）")
     p_unlock.add_argument("--db-path", default="", help="SQLite 数据库路径（默认读取 SECWATCH_DB_PATH）")
 
     args = parser.parse_args(argv)
     if args.command not in ("issue-recovery-code", "unlock"):
         parser.print_help()
+        return 2
+    if args.command == "unlock" and not args.username.strip() and not args.unlock_global:
+        print("错误: 请至少指定 --username 或 --global", file=sys.stderr)
         return 2
 
     cfg = load_config()
@@ -53,11 +57,15 @@ def main(argv: Optional[List[str]] = None) -> int:
     db = Database(db_path)
     try:
         if args.command == "unlock":
-            cleared = db.unlock_username(
-                args.username,
-                window_seconds=cfg.login_username_window_seconds + cfg.login_username_lock_seconds,
-            )
-            print(f"已解锁账号 {args.username.strip()}（清除活跃失败计数: {cleared} 条；未删除审计日志，IP 与全局限流保持不变）。")
+            if args.username.strip():
+                cleared = db.unlock_username(
+                    args.username,
+                    window_seconds=cfg.login_username_window_seconds + cfg.login_username_lock_seconds,
+                )
+                print(f"已解锁账号 {args.username.strip()}（清除活跃失败计数: {cleared} 条；未删除审计日志，IP 与全局限流保持不变）。")
+            if args.unlock_global:
+                g_cleared = db.unlock_global(window_seconds=cfg.login_global_window_seconds)
+                print(f"已重置全局登录限流（清除活跃失败计数: {g_cleared} 条；未删除审计日志，单 IP 限流保持不变）。")
             return 0
         code = issue_emergency_recovery_code(db, args.username)
     except (ValueError, RuntimeError) as exc:
