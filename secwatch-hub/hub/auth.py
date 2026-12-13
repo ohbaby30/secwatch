@@ -253,8 +253,11 @@ def attempt_login(
             "via_recovery": False,
         }
 
+    known_login_ip = bool(ip and ip.strip() and db.has_successful_login_from_ip(ip))
+    exempt_global = skip_global_limit or known_login_ip
+
     # Global soft tier: progressive delay outside any database transaction.
-    if not skip_global_limit and config.login_global_soft_failures > 0:
+    if not exempt_global and config.login_global_soft_failures > 0:
         g_now = int(time.time())
         g_failures = db.count_recent_global_failures(g_now - config.login_global_window_seconds + 1)
         if g_failures >= config.login_global_soft_failures and (
@@ -263,7 +266,7 @@ def attempt_login(
             delay = min(2.0, 0.25 * (g_failures - config.login_global_soft_failures + 1))
             sleep_fn(delay)
 
-    pre_locks = _login_locks(db, config, ip, None, username, not skip_global_limit, int(time.time()))
+    pre_locks = _login_locks(db, config, ip, None, username, not exempt_global, int(time.time()))
     user = db.get_user_by_username(username)
     totp_user = bool(user and user["totp_enabled"])
     # For 2FA accounts, username bucket applies a delay instead of a hard 429 lockout
@@ -293,7 +296,7 @@ def attempt_login(
 
     if not allowed and not valid_rc:
         locks = record("invalid_recovery_code", None)
-        if skip_global_limit:
+        if exempt_global:
             locks.pop("global", None)
         return locked(max(locks.values(), default=retry_after))
 
@@ -317,7 +320,7 @@ def attempt_login(
             if remaining:
                 return locked(remaining)
         else:
-            locks_now = _login_locks(db, config, ip, account_id, username, not skip_global_limit, int(time.time()))
+            locks_now = _login_locks(db, config, ip, account_id, username, not exempt_global, int(time.time()))
             if totp_user:
                 locks_now.pop("username", None)
             if locks_now:
@@ -326,7 +329,7 @@ def attempt_login(
             if valid_rc:
                 locks = record(rc_reason, user["id"])
                 if not allowed:
-                    if skip_global_limit:
+                    if exempt_global:
                         locks.pop("global", None)
                     return locked(max(locks.values(), default=retry_after))
                 return {"ok": False, "token": None, "error": "用户名或密码错误", "status": 401,

@@ -846,6 +846,18 @@ class Database:
             ).fetchone()
             return bool(any_row), bool(ip_row)
 
+    def has_successful_login_from_ip(self, ip: str) -> bool:
+        """Return True if this IP has previously completed a successful login."""
+        clean_ip = str(ip or "").strip()[:64]
+        if not clean_ip:
+            return False
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM login_attempts WHERE ip = ? AND success = 1 LIMIT 1",
+                (clean_ip,),
+            ).fetchone()
+            return row is not None
+
     def list_login_history(self, limit: int = 50) -> List[Dict[str, Any]]:
         limit = max(1, min(200, int(limit)))
         with self._lock:

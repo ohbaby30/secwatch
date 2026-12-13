@@ -33,7 +33,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "3.0.2"
+AGENT_VERSION = "3.0.3"
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
 MAX_FIM_SCAN_BYTES = 8 * 1024 * 1024
@@ -991,7 +991,7 @@ def collect_ssh_auth(state: StateStore, max_lines: int, *, issues=None) -> List[
             if recovered:
                 events.append(_journal_recovery_event("journald"))
             lines = filter(None, map(_trusted_auth_line, records))
-            sudo_state = state.data.setdefault("sudo_fail_ts", {}) if state is not None else None
+            sudo_state = None if recovered else (state.data.setdefault("sudo_fail_ts", {}) if state is not None else None)
             events.extend(parse_ssh_auth_lines(lines, batch_source="journald", issues=issues, sudo_fail_state=sudo_state))
             return events
 

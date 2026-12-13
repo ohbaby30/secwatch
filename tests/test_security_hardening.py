@@ -907,6 +907,105 @@ class PostV301HardeningTests(unittest.TestCase):
         t1.start(); t2.start(); t1.join(); t2.join()
         self.assertEqual(results, {"a": 12.0, "b": 45.0})
 
+    def test_known_login_ip_exempt_from_global_flood_but_still_subject_to_ip_lock(self) -> None:
+        h = _HubTestHarness(
+            login_max_failures=2,
+            login_lock_seconds=60,
+            login_username_max_failures=100,
+            login_global_soft_failures=2,
+            login_global_max_failures=4,
+            login_global_window_seconds=60,
+        )
+        self.addCleanup(h.close)
+        user = h.runtime.db.get_user_by_username("admin")
+        secret = auth.generate_totp_secret()
+        now = int(time.time())
+        step = now // 30
+        h.runtime.db.set_user_totp(user["id"], secret, True, auth_version=user["auth_version"], matched_step=step - 1)
+        # First successful login from known admin IP.
+        first = auth.attempt_login(
+            h.runtime.db, h.cfg, username="admin", password="TestPassword#2026!",
+            ip="198.51.100.5", user_agent="ua", totp_input=auth.totp_code(secret, for_time=now),
+        )
+        self.assertTrue(first["ok"])
+        # Flood global bucket from rotating unknown IPs.
+        for idx in range(4):
+            res = auth.attempt_login(
+                h.runtime.db, h.cfg, username="admin", password="wrong",
+                ip=f"198.51.100.{idx + 10}", user_agent="ua", sleep_fn=lambda _: None,
+            )
+            self.assertEqual(res["status"], 401)
+        # Unknown IP is blocked BEFORE PBKDF2.
+        with patch.object(auth, "verify_password", side_effect=AssertionError("must not verify")) as vp:
+            blocked = auth.attempt_login(
+                h.runtime.db, h.cfg, username="admin", password="TestPassword#2026!",
+                ip="198.51.100.250", user_agent="ua",
+                totp_input=auth.totp_code(secret, for_time=now + 30),
+                sleep_fn=lambda _: None,
+            )
+        self.assertEqual(blocked["status"], 429)
+        vp.assert_not_called()
+        # Known IP without session cookie bypasses global soft delay and hard cap.
+        sleeps: list[float] = []
+        allowed_known = auth.attempt_login(
+            h.runtime.db, h.cfg, username="admin", password="TestPassword#2026!",
+            ip="198.51.100.5", user_agent="ua",
+            totp_input=auth.totp_code(secret, for_time=now + 30),
+            sleep_fn=sleeps.append,
+        )
+        self.assertTrue(allowed_known["ok"])
+        self.assertEqual(sleeps, [])
+        # Successful login from known IP does NOT clear global bucket for unknown IPs.
+        still_blocked = auth.attempt_login(
+            h.runtime.db, h.cfg, username="admin", password="TestPassword#2026!",
+            ip="198.51.100.251", user_agent="ua",
+            totp_input=auth.totp_code(secret, for_time=now + 60),
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual(still_blocked["status"], 429)
+        # Spoofing the known IP with wrong passwords still hits the per-IP hard lock.
+        for _ in range(2):
+            bad = auth.attempt_login(
+                h.runtime.db, h.cfg, username="admin", password="wrong",
+                ip="198.51.100.5", user_agent="ua", sleep_fn=lambda _: None,
+            )
+            self.assertEqual(bad["status"], 401)
+        ip_locked = auth.attempt_login(
+            h.runtime.db, h.cfg, username="admin", password="TestPassword#2026!",
+            ip="198.51.100.5", user_agent="ua",
+            totp_input=auth.totp_code(secret, for_time=now + 60),
+            sleep_fn=lambda _: None,
+        )
+        self.assertEqual(ip_locked["status"], 429)
+
+    def test_sudo_cursor_reset_recovery_does_not_double_count_persistent_state(self) -> None:
+        sudo_rec = {
+            "SYSLOG_IDENTIFIER": "sudo",
+            "_EXE": "/usr/bin/sudo",
+            "_UID": "1000",
+            "MESSAGE": "alice : 3 incorrect password attempts ; TTY=pts/0 ; PWD=/home/alice ; USER=root ; COMMAND=/usr/bin/id",
+        }
+        state = agent.StateStore("/tmp/secwatch-unused-test-state.json")
+        state.data = {}
+        with patch.object(agent.shutil, "which", return_value="/usr/bin/journalctl"):
+            with patch.object(agent, "_read_journal", return_value=([sudo_rec, sudo_rec], False)):
+                ev_round1 = agent.collect_ssh_auth(state, 100)
+            priv1 = [e for e in ev_round1 if e["rule_id"] == "PRIV-103"]
+            self.assertEqual([e["severity"] for e in priv1], ["medium", "medium"])
+            self.assertEqual(len(state.data["sudo_fail_ts"]["alice"]), 2)
+            # Simulate cursor_reset recovery re-reading the same 2 records.
+            with patch.object(agent, "_read_journal", return_value=([sudo_rec, sudo_rec], True)):
+                ev_recovery = agent.collect_ssh_auth(state, 100)
+            priv_rec = [e for e in ev_recovery if e["rule_id"] == "PRIV-103"]
+            self.assertEqual([e["severity"] for e in priv_rec], ["medium", "medium"])
+            self.assertEqual(len(state.data["sudo_fail_ts"]["alice"]), 2)
+            # Next normal round with 1 new failure reaches 3 and escalates.
+            with patch.object(agent, "_read_journal", return_value=([sudo_rec], False)):
+                ev_round3 = agent.collect_ssh_auth(state, 100)
+            priv3 = [e for e in ev_round3 if e["rule_id"] == "PRIV-103"]
+            self.assertEqual([e["severity"] for e in priv3], ["high"])
+            self.assertEqual(priv3[0]["raw"]["recent_fail_count"], 3)
+
 
 if __name__ == "__main__":
     unittest.main()
