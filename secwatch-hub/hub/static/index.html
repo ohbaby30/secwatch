@@ -555,6 +555,36 @@
   .fx-box:first-child .fx-row {border-left:3px solid transparent}
   .fx-box:first-child .fx-row[data-risk="high"],.fx-box:first-child .fx-row[data-risk="critical"] {border-left-color:var(--high)}
   .focus .kpi-grid>.kpi-card:nth-child(3) .kpi-label {line-height:1.5}
+  .day-tools,.day-axis {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+  .day-tools {margin:8px 0 14px}
+  .day-tools [aria-pressed=false] {opacity:.55;text-decoration:line-through}
+  .day-cards {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;margin-bottom:16px}
+  .day-cards section,.day-list {background:var(--bg-card);border:1px solid var(--border);overflow-wrap:anywhere}
+  .day-cards section {padding:18px;border-radius:12px;line-height:1.85}
+  .day-total {font:700 26px/1.6 var(--mono)}
+  .day-note,.day-axis,#traffic-date {color:var(--text-muted);font-size:12px}
+  .day-note {margin-top:8px}
+  .day-list {table-layout:fixed;font-variant-numeric:tabular-nums}
+  .day-list th:first-child {width:32%}
+  .day-list th:last-child {width:88px}
+  .day-chart {position:relative;min-height:215px;font:12px var(--mono)}
+  .day-axis {justify-content:space-between}
+  .day-chart svg {width:100%;height:184px;display:block;touch-action:pan-y;cursor:crosshair}
+  .day-tip {position:absolute;top:24px;background:var(--bg-elev);border:1px solid var(--border);
+    padding:10px;border-radius:8px;box-shadow:var(--shadow);pointer-events:none;white-space:pre-line;line-height:1.8;max-width:95%}
+  @media(max-width:680px){
+    #btn-today span,.day-list thead {display:none}
+    .topbar {position:static;padding:10px}
+    .brand {flex-wrap:wrap}
+    #traffic-view {padding:10px}
+    .day-cards {grid-template-columns:1fr}
+    .day-list,.day-list tbody,#day-detail,#day-detail td {display:block;width:100%}
+    .day-node {display:grid;grid-template-columns:1fr 1fr auto;align-items:center;border-bottom:1px solid var(--border)}
+    .day-node td {border:none;padding:6px;font-size:12px}
+    .day-node td:last-child {grid-area:1/3/3/4}
+    .day-node td:nth-child(3)::before {content:"↑ "}
+    .day-node td:nth-child(4)::before {content:"↓ "}
+  }
 </style>
 </head>
 <body>
@@ -604,6 +634,7 @@
       <span id="sse-pill" class="sse-pill"><span id="sse-dot" class="dot dot-warn"></span><span id="sse-text">连接中</span></span>
     </div>
     <div class="top-actions">
+      <button id="btn-today" class="btn btn-sm" type="button"><span>今日</span>流量</button>
       <button id="btn-notify-perm" class="btn btn-sm" type="button" title="高危事件浏览器桌面提醒">桌面提醒: 关</button>
       <button id="btn-sound" class="btn btn-sm" type="button">提示音: 关</button>
       <select id="layout-select" class="select" style="width:auto;padding:4px 8px" aria-label="看板布局"><option value="classic">原版</option><option value="focus">极简版</option></select>
@@ -617,7 +648,15 @@
     </div>
   </header>
 
-  <main class="container">
+  <main id="traffic-view" class="container hidden">
+    <div class="day-tools">
+      <button id="traffic-back" type="button" class="btn btn-sm">← 返回安全看板</button>
+      <strong>今日流量</strong><span id="traffic-date"></span>
+      <button id="traffic-refresh" type="button" class="btn btn-sm">刷新</button>
+    </div>
+    <div id="traffic-body"></div>
+  </main>
+  <main id="dashboard" class="container">
     <!-- KPI Row -->
     <div id="coverage-banner" role="status" style="margin-bottom:10px;color:var(--high)">正在读取监控状态…</div>
     <section class="kpi-grid">
@@ -1177,6 +1216,188 @@
     return `${fmtBytes(bps)}/s`;
   }
 
+  let trafficVersion = 0;
+  let trafficDay = "";
+  function trafficTime(data, ts) {
+    const bucket = data.day_start_ts + Math.floor((ts - data.day_start_ts) / 300) * 300;
+    const offset = data.offset_overrides?.[bucket] ?? data.tz_offset_sec;
+    return new Date((ts + offset) * 1000).toISOString().slice(11, 16);
+  }
+
+  function leaveTraffic() {
+    state.trafficOpen = false;
+    $("btn-today").removeAttribute("aria-current");
+    trafficVersion++;
+    $("traffic-view").classList.add("hidden");
+    $("dashboard").classList.remove("hidden");
+    $("traffic-body").replaceChildren();
+    $("traffic-date").textContent = "";
+  }
+
+  async function openTraffic() {
+    state.trafficOpen = true;
+    $("btn-today").setAttribute("aria-current", "page");
+    const version = ++trafficVersion;
+    $("dashboard").classList.add("hidden");
+    $("traffic-view").classList.remove("hidden");
+    $("traffic-date").textContent = "";
+    const body = $("traffic-body");
+    body.textContent = "正在读取今日流量…";
+    window.scrollTo(0, 0);
+    try {
+      const data = await api("/api/traffic/today");
+      if (version !== trafficVersion) return;
+      trafficDay = data.day_key;
+      $("traffic-date").textContent = `${data.day_key} · ${data.timezone} · ${trafficTime(data, data.generated_at)} 更新`;
+      const s = data.summary;
+      const peak = p => p ? `${fmtRate(p.bytes_per_sec)} · ${esc(p.name)} · ${trafficTime(data,p.bucket_ts)}` : "—";
+      const amount = (n, key) => n.has_data ? fmtBytes(n[key]) : "—";
+      body.innerHTML = `
+        <div class="day-cards">
+          <section><strong>今日总流量 · 物理双向</strong>
+            <div class="day-total">${fmtBytes(s.total_bytes)}</div>
+            ↑ 上行 ${fmtBytes(s.tx_bytes)}　↓ 下行 ${fmtBytes(s.rx_bytes)}
+            <div class="day-note">${s.unallocated_bytes ? "含未分时 " + fmtBytes(s.unallocated_bytes) + "　" : ""}
+              ${s.estimated_bytes ? "含跨日估算 " + fmtBytes(s.estimated_bytes) + "　" : ""}
+              ${s.incomplete_nodes ? s.incomplete_nodes + " 台采样不完整" : ""}</div>
+          </section>
+          <section><strong>今日最高 5 分钟均速（节点峰值）</strong>
+            <div>↑ ${peak(data.peaks.tx)}</div><div>↓ ${peak(data.peaks.rx)}</div>
+            <div class="day-note">仅计已结束、覆盖 ≥80% 且无异常的桶，非全站同时带宽峰值。</div>
+          </section>
+        </div>
+        <table class="day-list"><thead><tr><th>节点</th><th>总流量 ↓</th><th>↑ 上行</th><th>↓ 下行</th><th>曲线</th></tr></thead>
+          <tbody>${data.nodes.map(n => `<tr class="day-node">
+            <td>${esc(n.name)}${!n.enabled ? " · 已停用" : n.status === "offline" ? " · 离线" : ""}</td>
+            <td><b>${amount(n,"total_bytes")}</b>${n.estimated ? " · 含估算" : ""}</td>
+            <td>${amount(n,"tx_bytes")}</td><td>${amount(n,"rx_bytes")}</td>
+            <td><button type="button" class="btn btn-sm" aria-expanded="false" data-curve="${esc(n.node_id)}">详情 ⌄</button></td>
+          </tr>`).join("")}</tbody>
+        </table>${data.nodes.length ? "" : "<p>暂无节点</p>"}
+        <p class="day-note">按 Hub 当地自然日统计，流量和速率采用 1024 进制换算。— 表示暂无数据。</p>`;
+    } catch (err) {
+      if (version === trafficVersion) body.textContent = err.message;
+    }
+  }
+
+  $("btn-today").onclick = () => { if (!state.trafficOpen) openTraffic(); };
+  $("traffic-back").onclick = leaveTraffic;
+  $("traffic-refresh").onclick = openTraffic;
+  $("traffic-body").addEventListener("click", async e => {
+    const button = e.target.closest("[data-curve]");
+    if (!button) return;
+    const version = ++trafficVersion;
+    const previous = $("traffic-body").querySelector('[aria-expanded="true"]');
+    if (previous) {
+      previous.setAttribute("aria-expanded", "false");
+      previous.textContent = "详情 ⌄";
+      $("day-detail").remove();
+      if (previous === button) return;
+    }
+    button.setAttribute("aria-expanded", "true");
+    button.textContent = "收起 ⌃";
+    const row = button.closest("tr");
+    const detail = row.parentNode.insertRow(row.sectionRowIndex + 1);
+    detail.id = "day-detail";
+    const cell = detail.insertCell();
+    cell.colSpan = 5;
+    cell.textContent = "正在读取曲线…";
+    try {
+      const data = await api("/api/nodes/" + encodeURIComponent(button.dataset.curve) + "/traffic/today");
+      if (version !== trafficVersion) return;
+      if (data.day_key !== trafficDay) return openTraffic();
+      renderCurve(cell, data);
+    } catch (err) {
+      if (version === trafficVersion) cell.textContent = err.message;
+    }
+  });
+
+  function renderCurve(cell, data) {
+    const points = data.points;
+    const notes = [];
+    if (data.started_at != null && data.started_at > data.day_start_ts)
+      notes.push("今日从 " + trafficTime(data,data.started_at) + " 起采样，之前无完整记录");
+    const gap = data.unallocated_rx_bytes + data.unallocated_tx_bytes;
+    const estimate = data.estimated_rx_bytes + data.estimated_tx_bytes;
+    if (gap || points.some(p => p.quality === "unallocated")) notes.push("离线未分时 " + fmtBytes(gap));
+    if (estimate || points.some(p => p.quality === "estimated")) notes.push("跨日估算 " + fmtBytes(estimate));
+    notes.push("灰底为缺测或不连续，未分时和估算仅计入总量。均速按实际覆盖秒数计算。");
+    cell.innerHTML = `<div class="day-tools"><strong>5 分钟均速</strong>
+      <button class="btn btn-sm" type="button" data-line="tx" aria-pressed="true" style="color:var(--high)">↑ 上行</button>
+      <button class="btn btn-sm" type="button" data-line="rx" aria-pressed="true" style="color:var(--accent)">↓ 下行</button></div>
+      <div class="day-chart"></div><div class="day-note">${esc(notes.join(" · "))}</div>`;
+    const chart = cell.querySelector(".day-chart");
+    const colors = {tx:"var(--high)", rx:"var(--accent)"};
+    const shown = new Set(["tx","rx"]);
+    const continuous = p => p && (p.quality === "ok" || p.quality === "partial");
+    const labels = {missing:"缺测", partial:"部分采样", ok:"有效", estimated:"跨日估算", unallocated:"离线未分时", discontinuous:"采样不连续"};
+    const timeAt = i => trafficTime(data, points[i].ts);
+    function draw() {
+      if (!shown.size) {
+        chart.textContent = "已隐藏全部曲线，点击图例重新显示";
+        return;
+      }
+      const width = 1000, step = width / points.length;
+      const x = i => (i + 0.5) * step;
+      const peak = Math.max(1, ...points.flatMap(p => [...shown].map(d => p[d+"_bytes_per_sec"] || 0)));
+      const y = value => 174 - 160 * value / peak;
+      let svg = "";
+      points.forEach((p,i) => {
+        if (!continuous(p)) svg += `<rect x="${i*step}" width="${step}" height="184" fill="var(--text-muted)" opacity=".15"/>`;
+      });
+      for (const level of [0,0.5,1]) svg += `<path d="M0 ${y(peak*level)}h1000" stroke="var(--border)"/>`;
+      for (const d of shown) {
+        let path = "", dots = "", connected = false;
+        points.forEach((p,i) => {
+          if (!p.covered_sec) { connected = false; return; }
+          // A reconnect bucket may also contain real samples after the gap.
+          if (!continuous(p)) connected = false;
+          const pos = y(p[d+"_bytes_per_sec"]);
+          path += `${connected ? "L" : "M"}${x(i)} ${pos}`;
+          if (!connected && !continuous(points[i+1]))
+            dots += `<circle cx="${x(i)}" cy="${pos}" r="4" fill="${colors[d]}"/>`;
+          connected = true;
+        });
+        svg += `<path d="${path}" fill="none" stroke="${colors[d]}" stroke-width="2" vector-effect="non-scaling-stroke"/>${dots}`;
+      }
+      const ticks = [...new Set([0,Math.floor(points.length/2),points.length-1])];
+      chart.innerHTML = `<div class="day-axis">${fmtRate(peak)}<span>${points.some(p => p.covered_sec) ? "" : "暂无连续采样"}</span></div>
+        <svg viewBox="0 0 1000 184" preserveAspectRatio="none" role="img" aria-label="今日上行与下行均速">
+          ${svg}<path class="day-cross" stroke="var(--text)" stroke-dasharray="5 4" vector-effect="non-scaling-stroke"/>
+          <rect class="day-hit" width="1000" height="184" fill="transparent"/>
+        </svg><div class="day-axis">${ticks.map(i => `<span>${timeAt(i)}</span>`).join("")}</div>
+        <div class="day-tip hidden"></div>`;
+      const hit = chart.querySelector(".day-hit"), cross = chart.querySelector(".day-cross"), tip = chart.querySelector(".day-tip");
+      hit.onpointermove = hit.onpointerdown = e => {
+        const rect = hit.getBoundingClientRect();
+        if (!rect.width || !rect.height) return;
+        const ratio = (e.clientX - rect.left) / rect.width;
+        const i = Math.max(0, Math.min(points.length-1, Math.floor(ratio * points.length)));
+        const p = points[i];
+        cross.setAttribute("d", `M${x(i)} 0v184 M0 ${184*(e.clientY-rect.top)/rect.height}h1000`);
+        const read = d => p.covered_sec ? fmtRate(p[d+"_bytes_per_sec"]) + " · " + fmtBytes(p[d+"_bytes"]) : "—";
+        tip.textContent = `${timeAt(i)} · ${labels[p.quality]} ${p.covered_sec}/300 秒
+5 分钟均速 · 5 分钟流量
+↑ ${read("tx")}
+↓ ${read("rx")}`;
+        tip.style.left = ratio > .5 ? "0" : "auto";
+        tip.style.right = ratio > .5 ? "auto" : "0";
+        tip.classList.remove("hidden");
+      };
+      hit.onpointerleave = hit.onpointercancel = () => {
+        cross.removeAttribute("d");
+        tip.classList.add("hidden");
+      };
+    }
+    cell.querySelectorAll("[data-line]").forEach(btn => btn.onclick = () => {
+      const d = btn.dataset.line;
+      if (shown.has(d)) shown.delete(d); else shown.add(d);
+      btn.setAttribute("aria-pressed", String(shown.has(d)));
+      draw();
+    });
+    draw();
+  }
+
   function trafficModeLabel(mode) {
     return { both: "双向", out: "出站", in: "入站", max: "取大值" }[mode] || "双向";
   }
@@ -1234,6 +1455,7 @@
   }
 
   function showRecoveryRebind() {
+    if (state.trafficOpen) leaveTraffic();
     state.appActive = false;
     if (state.sse) { state.sse.close(); state.sse = null; }
     if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
@@ -1247,6 +1469,7 @@
   }
 
   function showLogin() {
+    if (state.trafficOpen) leaveTraffic();
     if (state.focus) resetFocus();
     state.appActive = false;
     state.sessionVersion++;
@@ -1652,7 +1875,7 @@
       const tags = (n.collectors || []).map((c) => `<span class="tag">${esc(c)}</span>`).join("");
       const tr = n.traffic || {};
       let trafficHtml = "";
-      if (tr.has_data || (tr.quota_gb || 0) > 0) {
+      if (tr.today_has_data || tr.has_data || (tr.quota_gb || 0) > 0) {
         const hasQuota = (tr.quota_gb || 0) > 0;
         const pct = Math.min(100, Number(tr.used_pct || 0));
         const fillCls = pct >= 95 ? "crit" : (pct >= 85 ? "warn" : "");
@@ -1667,6 +1890,7 @@
               <span>${esc(rightTxt)}</span>
             </div>
             ${hasQuota ? `<div class="traffic-track"><div class="traffic-fill ${fillCls}" style="width:${pct}%"></div></div>` : ""}
+            <div class="node-traffic-row" style="pointer-events:none">今日 ${tr.today_has_data ? (tr.today_estimated ? "约 " : "") + fmtBytes(tr.today_total_bytes) : "—"}</div>
           </div>`;
       }
       const sortBar = state.sortMode ? `

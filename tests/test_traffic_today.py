@@ -1,0 +1,271 @@
+"""Isolated Hub traffic tests, also run under each supported test TZ."""
+import json
+import os
+import sqlite3
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from test_security_hardening import _HubTestHarness
+from hub import db
+
+NODE = "node-00000001"
+OTHER = "node-00000002"
+
+
+class TrafficToday(unittest.TestCase):
+    def setUp(self):
+        self.start = db.get_local_day_bounds()["day_start_ts"]
+        clock = patch("hub.db.time.time", return_value=self.start + 1200)
+        self.clock = clock.start()
+        self.addCleanup(clock.stop)
+        self.db = db.Database(":memory:")
+        self.addCleanup(self.db.close)
+        self.conn = self.db._conn
+        self.db.create_node(NODE, "alpha", "hash")
+
+    def beat(self, offset, rx, tx, iface="eth0", boot="boot", node=NODE):
+        self.db.record_node_heartbeat(node, "", "", dict(net_iface=iface, net_boot_id=boot,
+            net_rx_bytes=rx, net_tx_bytes=tx), [], [], [], now_ts=self.start + offset)
+
+    def buckets(self):
+        return list(self.conn.execute("SELECT * FROM node_traffic_5m ORDER BY bucket_ts"))
+
+    def baseline(self):
+        return tuple(self.conn.execute("""SELECT traffic_sample_ts, traffic_sample_rx,
+            traffic_sample_tx, traffic_sample_iface, traffic_sample_boot_id FROM nodes""").fetchone())
+
+    def test_upgrade_idempotent(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = str(Path(folder) / "old.db")
+            old = sqlite3.connect(path)
+            old.executescript(db.SCHEMA_SQL.split("CREATE TABLE IF NOT EXISTS node_traffic_5m")[0])
+            old.execute("ALTER TABLE nodes ADD COLUMN traffic_last_raw_rx INTEGER NOT NULL DEFAULT -1")
+            old.execute("INSERT INTO nodes(id,name,token_hash,created_at,traffic_last_raw_rx) VALUES('n','n','h',1,42)")
+            old.commit()
+            old.close()
+            for _ in range(2):
+                upgraded = db.Database(path)
+                try:
+                    row = upgraded._conn.execute("SELECT * FROM nodes").fetchone()
+                    self.assertEqual(row["traffic_last_raw_rx"], 42)
+                    self.assertEqual([row["traffic_sample_" + k] for k in ("ts","rx","tx","iface","boot_id")],
+                                     [0,-1,-1,"",""])
+                    self.assertIn("idx_node_traffic_5m_ts", [r[1] for r in upgraded._conn.execute(
+                        "PRAGMA index_list(node_traffic_5m)")])
+                finally:
+                    upgraded.close()
+
+    def test_first_invalid_duplicate_and_zero(self):
+        for v in (-1, None, True, 1.5, "1"):
+            self.beat(5, v, 10)
+        self.assertEqual(self.baseline()[0], 0)
+        self.beat(10, 30, 40)
+        self.beat(10, 30, 40)
+        self.assertFalse(self.buckets())
+        self.beat(25, 30, 40)
+        self.beat(25, 30, 40)
+        self.assertEqual(self.buckets()[0]["covered_sec"], 15)
+        report = self.db.traffic_today(NODE)
+        self.assertEqual(report["started_at"], self.start + 10)
+        self.assertEqual(report["points"][0]["rx_bytes_per_sec"], 0)
+        self.assertIsNone(report["points"][1]["rx_bytes_per_sec"])
+        self.assertEqual(len(report["points"]), 5)
+
+    def test_conservation(self):
+        self.beat(299, 1, 2)
+        self.beat(302, 12, 22)
+        self.assertEqual([(r["rx_bytes"], r["tx_bytes"], r["covered_sec"]) for r in self.buckets()],
+                         [(3, 6, 1), (8, 14, 2)])
+
+    def test_midnight_split(self):
+        self.beat(-50, 0, 0)
+        self.beat(100, 100, 11)
+        self.assertEqual([r["bucket_ts"] for r in self.buckets()], [self.start - 300, self.start])
+        self.assertEqual(self.db.traffic_today()["summary"]["total_bytes"], 75)
+        self.assertEqual(self.db.traffic_today(NODE)["started_at"], self.start)
+
+    def test_long_gap_same_day(self):
+        self.beat(43, 3, 5)
+        self.beat(944, 100, 200)
+        bucket, = self.buckets()
+        self.assertEqual((bucket["rx_bytes"], bucket["tx_bytes"], bucket["covered_sec"]), (0, 0, 0))
+        self.assertEqual(self.db.traffic_today()["summary"]["unallocated_bytes"], 292)
+        self.assertEqual(self.db.traffic_today(NODE)["points"][3]["quality"], "unallocated")
+        self.assertEqual(self.db.traffic_today(NODE)["started_at"], self.start + 43)
+
+    def test_multi_day_gap(self):
+        self.beat(-200000, 0, 0)
+        self.beat(1000, 402000, 201000)
+        bucket, = self.buckets()
+        self.assertEqual((bucket["estimated_rx_bytes"], bucket["estimated_tx_bytes"]), (2000,1000))
+        self.assertEqual(self.db.traffic_today()["summary"]["estimated_bytes"], 3000)
+        tr = self.db.get_node(NODE)["traffic"]
+        self.assertTrue(tr["today_estimated"] and tr["today_incomplete"])
+        self.assertIsNone(tr["today_peak_tx"])
+
+    def test_iface_boot_and_counter_change(self):
+        self.beat(1, 30, 30)
+        self.beat(2, 40, 40, "eth1")
+        self.assertFalse(self.buckets())
+        self.beat(3, 50, 50, "eth1", "new")
+        self.beat(301, 49, 60, "eth1", "new")
+        self.beat(601, 60, 70, "eth1", "")
+        self.beat(901, 80, 90, "eth1", "again")
+        self.assertEqual([r["quality_flags"] for r in self.buckets()], [1]*4)
+        self.assertEqual(self.db.traffic_today()["summary"]["total_bytes"], 0)
+
+    def test_partial_first_bucket_not_masked_by_current(self):
+        self.clock.return_value = self.start + 410
+        self.beat(50, 0, 0)
+        self.beat(300, 10, 20)
+        self.beat(410, 15, 30)
+        tr = self.db.get_node(NODE)["traffic"]
+        self.assertTrue(tr["today_incomplete"])
+        self.assertEqual(tr["today_peak_rx"]["bucket_ts"], self.start)
+        self.assertEqual(self.db.traffic_today(NODE)["started_at"], self.start + 50)
+
+    def test_gap_and_normal_data_in_one_bucket(self):
+        self.beat(1, 0, 0)
+        self.beat(610, 50000, 70000)
+        self.beat(900, 50290, 70580)
+        report = self.db.traffic_today(NODE)
+        point = report["points"][2]
+        self.assertEqual((point["quality"], point["rx_bytes_per_sec"]), ("unallocated", 1))
+        self.assertIsNone(self.db.traffic_today()["peaks"]["tx"])
+        self.assertEqual(self.db.traffic_today()["summary"]["total_bytes"], 120870)
+
+    def test_month_reset_independent_and_mode_after_sum(self):
+        self.beat(0, 0, 0)
+        self.beat(300, 100, 0)
+        before = self.baseline()
+        self.db.update_node_traffic_config(NODE, quota_gb=5, mode="max", reset_day=1, reset_usage=True)
+        self.assertEqual(before, self.baseline())
+        self.beat(600, 100, 110)
+        self.db.update_node_traffic_config(NODE, quota_gb=5, mode="max", reset_day=1, calibrated_used_gb=1)
+        tr = self.db.list_nodes()[0]["traffic"]
+        self.assertEqual((tr["today_total_bytes"], tr["today_used_bytes"]), (210, 110))
+        self.assertEqual(tr, self.db.get_node(NODE)["traffic"])
+
+    def test_outer_rollback(self):
+        self.beat(10, 1, 2)
+        before = self.baseline()
+        with self.assertRaises(RuntimeError), self.db.tx():
+            self.beat(50, 100, 100)
+            self.assertTrue(self.buckets())
+            raise RuntimeError
+        self.assertEqual(before, self.baseline())
+        self.assertFalse(self.buckets())
+
+    def test_delete_explicit_and_cascade(self):
+        self.beat(1, 0, 0)
+        self.beat(2, 1, 1)
+        with self.assertRaises(RuntimeError), self.db.tx():
+            self.conn.execute("DELETE FROM nodes")
+            self.assertFalse(self.buckets())
+            raise RuntimeError
+        self.conn.execute("PRAGMA foreign_keys=OFF")
+        self.assertTrue(self.db.delete_node(NODE))
+        self.assertFalse(self.buckets())
+
+    def test_cleanup_batches(self):
+        cutoff = int(time.time()) - 48*3600
+        with self.assertRaises(sqlite3.OperationalError):
+            self.conn.execute("SELECT rowid FROM node_traffic_5m")
+        with self.db.tx():
+            self.conn.executemany("INSERT INTO node_traffic_5m(node_id,bucket_ts) VALUES (?,?)",
+                                  ((NODE, cutoff-i) for i in range(2002)))
+        stop = threading.Event()
+        stop.set()
+        args = dict(high_days=30, medium_days=14, info_days=7, stop_event=stop)
+        self.assertEqual(self.db.cleanup_expired(**args), 0)
+        self.assertEqual(len(self.buckets()), 2002)
+        stop.clear()
+        self.assertEqual(self.db.cleanup_expired(**args), 0)
+        self.assertEqual([r["bucket_ts"] for r in self.buckets()], [cutoff])
+
+    def test_peaks_and_disabled_offline(self):
+        self.db.create_node(OTHER, "beta", "other")
+        self.db.update_node_meta(OTHER, enabled=False)
+        with self.db.tx():
+            for node, ts, rx, tx, sec, flags in (
+                (NODE,0,99999,99999,239,0), (NODE,300,240,480,240,0),
+                (NODE,600,300,600,300,0), (NODE,900,99999,99999,300,1),
+                (NODE,1200,99999,99999,250,0), (OTHER,0,300,0,300,0),
+                (OTHER,300,0,600,300,0)):
+                self.conn.execute("""INSERT INTO node_traffic_5m
+                    (node_id,bucket_ts,rx_bytes,tx_bytes,covered_sec,quality_flags)
+                    VALUES (?,?,?,?,?,?)""", (node,self.start+ts,rx,tx,sec,flags))
+        data = self.db.traffic_today()
+        self.assertEqual(data["peaks"]["rx"]["node_id"], OTHER)
+        self.assertEqual(data["peaks"]["tx"]["node_id"], NODE)
+        self.assertEqual(data["peaks"]["tx"]["bucket_ts"], self.start+300)
+        self.assertEqual(data["peaks"]["tx"]["bytes_per_sec"], 2)
+        self.assertEqual(data["summary"]["total_bytes"], sum(n["total_bytes"] for n in data["nodes"]))
+
+    def test_safe_totals_and_single_group(self):
+        self.db.create_node(OTHER, "beta", "other")
+        with self.db.tx():
+            for ts in (0, 0, 300):
+                db._add_bucket(self.conn, NODE, self.start+ts, db.MAX_SAFE_INTEGER, 3, 200)
+        sql = []
+        self.conn.set_trace_callback(sql.append)
+        tr = self.db.list_nodes()[0]["traffic"]
+        self.assertEqual(sum("GROUP BY node_id" in q and "node_traffic_5m" in q for q in sql), 1)
+        self.assertEqual(tr["today_total_bytes"], db.MAX_SAFE_INTEGER)
+        self.assertEqual(self.buckets()[0]["covered_sec"], 300)
+
+    def test_calendar_dst(self):
+        for month, day, hours in ((3,8,23), (11,1,25)):
+            stamp = time.mktime((2026,month,day,12,0,0,0,0,-1))
+            bounds = db.get_local_day_bounds(stamp)
+            zone = os.environ.get("TZ")
+            if zone == "America/New_York":
+                length = hours
+            elif zone in ("Asia/Shanghai", "UTC"):
+                length = 24
+            else:
+                midnight = time.mktime((2026, month, day, 0, 0, 0, 0, 0, -1))
+                tomorrow = time.mktime((2026, month, day+1, 0, 0, 0, 0, 0, -1))
+                length = (tomorrow - midnight) / 3600
+            self.clock.return_value = bounds["next_day_start_ts"] - 1
+            self.assertEqual(len(self.db.traffic_today(NODE)["points"]), length * 12)
+            self.assertEqual(bounds["next_day_start_ts"] - bounds["day_start_ts"], length*3600)
+            self.assertEqual(bounds["tz_offset_sec"], time.localtime(stamp).tm_gmtoff)
+            self.assertEqual(time.localtime(bounds["next_day_start_ts"]).tm_hour, 0)
+
+
+class TrafficHTTP(unittest.TestCase):
+    def test_auth_privacy_readonly_and_errors(self):
+        h = _HubTestHarness()
+        self.addCleanup(h.close)
+        database = h.runtime.db
+        database.create_node(NODE, "alpha", "secret-hash")
+        database.record_node_heartbeat(NODE, "", "192.0.2.86", dict(net_rx_bytes=1,
+            net_tx_bytes=2, net_boot_id="secret-boot"), [], [], [])
+        paths = ["/api/traffic/today", "/api/nodes/" + NODE + "/traffic/today"]
+        for path in paths:
+            self.assertEqual(h.request("GET", path)[0], 401)
+        status, cookie, _ = h.login()
+        self.assertEqual(status, 200)
+        conn = database._conn
+        changes = conn.total_changes
+        for path in paths + ["/api/nodes", "/api/dashboard/summary"]:
+            status, headers, data = h.request("GET", path, cookie=cookie)
+            self.assertEqual(status, 200)
+            self.assertEqual(headers["cache-control"], "no-store")
+            if path in paths:
+                for private in (b"192.0.2.86", b"token_hash", b"secret-hash", b"boot_id", b"secret-boot", b"traffic_sample"):
+                    self.assertNotIn(private, data)
+            else:
+                self.assertIn("today_total_bytes", json.loads(data)["nodes"][0]["traffic"])
+        for nid in (OTHER, "illegal", "node-ABCDEF00"):
+            self.assertEqual(h.request("GET", "/api/nodes/"+nid+"/traffic/today", cookie=cookie)[0], 404)
+        self.assertEqual(conn.total_changes, changes)
+        with database.tx():
+            conn.execute("UPDATE sessions SET via_recovery=1")
+        for path in paths:
+            self.assertEqual(h.request("GET", path, cookie=cookie)[0], 403)

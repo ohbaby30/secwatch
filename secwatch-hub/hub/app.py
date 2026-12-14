@@ -724,6 +724,21 @@ def make_handler(runtime: HubRuntime):
                     return
                 self._handle_get_event(event_id)
                 return
+            if path == "/api/traffic/today" or (
+                path.startswith("/api/nodes/") and path.endswith("/traffic/today")
+            ):
+                if not self._require_user():
+                    return
+                if path == "/api/traffic/today":
+                    report = runtime.db.traffic_today()
+                else:
+                    match = re.fullmatch(rf"/api/nodes/{NODE_ID}/traffic/today", path)
+                    report = runtime.db.traffic_today(match.group(1)) if match else None
+                if report is None:
+                    self._send_json(404, {"error": "节点不存在"})
+                else:
+                    self._send_json(200, report)
+                return
             if path == "/api/nodes":
                 if not self._require_user():
                     return

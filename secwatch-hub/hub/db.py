@@ -82,6 +82,21 @@ CREATE TABLE IF NOT EXISTS nodes (
     created_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS node_traffic_5m (
+    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    bucket_ts INTEGER NOT NULL,
+    rx_bytes INTEGER NOT NULL DEFAULT 0,
+    tx_bytes INTEGER NOT NULL DEFAULT 0,
+    covered_sec INTEGER NOT NULL DEFAULT 0,
+    unallocated_rx_bytes INTEGER NOT NULL DEFAULT 0,
+    unallocated_tx_bytes INTEGER NOT NULL DEFAULT 0,
+    estimated_rx_bytes INTEGER NOT NULL DEFAULT 0,
+    estimated_tx_bytes INTEGER NOT NULL DEFAULT 0,
+    quality_flags INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (node_id, bucket_ts)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_node_traffic_5m_ts ON node_traffic_5m(bucket_ts);
+
 CREATE TABLE IF NOT EXISTS ingest_receipts (
     node_id TEXT NOT NULL,
     event_uid TEXT NOT NULL,
@@ -235,6 +250,89 @@ def _read_event_count(value: Any) -> int:
 VALID_TRAFFIC_MODES = ("both", "out", "in", "max")
 BYTES_PER_GB = 1024 ** 3
 TOTP_SETUP_TTL = 600
+
+
+BUCKET_SECONDS = 300
+DISCONTINUITY, UNALLOCATED, ESTIMATED = 1, 2, 4
+TRAFFIC_COLUMNS = tuple(prefix + direction + "_bytes"
+                        for prefix in ("", "unallocated_", "estimated_")
+                        for direction in ("rx", "tx"))
+
+
+def get_local_day_bounds(now_ts=None):
+    local = time.localtime(time.time() if now_ts is None else now_ts)
+
+    def midnight(delta):
+        return int(time.mktime((local.tm_year, local.tm_mon, local.tm_mday + delta,
+                                0, 0, 0, 0, 0, -1)))
+
+    return dict(day_key=time.strftime("%Y-%m-%d", local), day_start_ts=midnight(0),
+                next_day_start_ts=midnight(1), timezone=local.tm_zone,
+                tz_offset_sec=local.tm_gmtoff)
+
+
+def _bucket(ts, day):
+    start = day["day_start_ts"]
+    return start + (ts - start) // BUCKET_SECONDS * BUCKET_SECONDS
+
+
+def _add_bucket(conn, node_id, ts, rx=0, tx=0, seconds=0, flag=0):
+    values = (rx, tx) if not flag else (0, 0)
+    values += (rx, tx) if flag == UNALLOCATED else (0, 0)
+    values += (rx, tx) if flag == ESTIMATED else (0, 0)
+    updates = ", ".join(f"{c}=MIN({MAX_SAFE_INTEGER}, {c}+excluded.{c})" for c in TRAFFIC_COLUMNS)
+    conn.execute(f"""INSERT INTO node_traffic_5m
+        (node_id, bucket_ts, {", ".join(TRAFFIC_COLUMNS)}, covered_sec, quality_flags)
+        VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(node_id,bucket_ts) DO UPDATE SET
+        {updates}, covered_sec=MIN(300, covered_sec+excluded.covered_sec),
+        quality_flags=quality_flags | excluded.quality_flags""",
+        (node_id, ts, *(min(MAX_SAFE_INTEGER, value) for value in values), seconds, flag))
+
+
+def _traffic_start(raw, start, now):
+    metrics = _safe_json_loads(raw, {})
+    ts = metrics.get("_traffic_started_at") if isinstance(metrics, dict) else None
+    return ts if type(ts) is int and start <= ts <= now else None
+
+
+def _sample_traffic(conn, node_id, row, now, rx, tx, iface, boot, day):
+    """Return the start of a measured interval, if this sample completes one."""
+    prev, old_rx, old_tx, old_iface, old_boot = (
+        row["traffic_sample_" + key] for key in ("ts", "rx", "tx", "iface", "boot_id"))
+    if (prev, old_rx, old_tx, old_iface, old_boot) == (now, rx, tx, iface, boot):
+        return
+    conn.execute("""UPDATE nodes SET traffic_sample_ts=?, traffic_sample_rx=?,
+        traffic_sample_tx=?, traffic_sample_iface=?, traffic_sample_boot_id=? WHERE id=?""",
+        (now, rx, tx, iface, boot, node_id))
+    if prev <= 0 or min(old_rx, old_tx) < 0 or (iface and old_iface and iface != old_iface):
+        return
+    dt, delta_rx, delta_tx = now - prev, rx - old_rx, tx - old_tx
+    current = _bucket(now, day)
+    if dt <= 0 or not boot or boot != old_boot or iface != old_iface or min(delta_rx, delta_tx) < 0:
+        _add_bucket(conn, node_id, current, flag=DISCONTINUITY)
+        return
+    if dt > BUCKET_SECONDS:
+        elapsed = now - day["day_start_ts"]
+        if dt > elapsed:
+            _add_bucket(conn, node_id, current, delta_rx * elapsed // dt, delta_tx * elapsed // dt, flag=ESTIMATED)
+        else:
+            _add_bucket(conn, node_id, current, delta_rx, delta_tx, flag=UNALLOCATED)
+        return
+
+    # Only the final segment takes the integer rounding remainder.
+    cursor, left_rx, left_tx = prev, delta_rx, delta_tx
+    while cursor < now:
+        bounds = day if cursor >= day["day_start_ts"] else get_local_day_bounds(cursor)
+        ts = _bucket(cursor, bounds)
+        end = min(now, ts + BUCKET_SECONDS, bounds["next_day_start_ts"])
+        seconds = end - cursor
+        part_rx = left_rx if end == now else delta_rx * seconds // dt
+        part_tx = left_tx if end == now else delta_tx * seconds // dt
+        _add_bucket(conn, node_id, ts, part_rx, part_tx, seconds)
+        left_rx -= part_rx
+        left_tx -= part_tx
+        cursor = end
+    return max(prev, day["day_start_ts"])
 
 
 def compute_traffic_period_key(reset_day: int, now_ts: Optional[int] = None) -> str:
@@ -418,6 +516,11 @@ class Database:
             conn.execute("""CREATE INDEX IF NOT EXISTS idx_events_finding
                             ON events(node_id,rule_id,finding_key,id DESC)""")
         traffic_cols = (
+            ("traffic_sample_ts", "INTEGER NOT NULL DEFAULT 0"),
+            ("traffic_sample_rx", "INTEGER NOT NULL DEFAULT -1"),
+            ("traffic_sample_tx", "INTEGER NOT NULL DEFAULT -1"),
+            ("traffic_sample_iface", "TEXT NOT NULL DEFAULT ''"),
+            ("traffic_sample_boot_id", "TEXT NOT NULL DEFAULT ''"),
             ("traffic_quota_gb", "REAL NOT NULL DEFAULT 0"),
             ("traffic_mode", "TEXT NOT NULL DEFAULT 'both'"),
             ("traffic_reset_day", "INTEGER NOT NULL DEFAULT 1"),
@@ -1290,10 +1393,137 @@ class Database:
         assert node is not None
         return node
 
+    def _today_totals(self, day, now, node_id=None):
+        """One range scan for totals and both directions' best eligible buckets."""
+        sums = ", ".join(f"MIN({MAX_SAFE_INTEGER}, SUM({c})) AS {c}" for c in TRAFFIC_COLUMNS)
+        ranks = ", ".join(
+            f"ROW_NUMBER() OVER (PARTITION BY node_id ORDER BY eligible DESC, "
+            f"{d}_bytes * 1.0 / NULLIF(covered_sec,0) DESC, bucket_ts) AS rank_{d}"
+            for d in ("rx", "tx"))
+        peaks = ", ".join(
+            f"MAX(CASE WHEN eligible AND rank_{d}=1 THEN {expr} END) AS {d}_{key}"
+            for d in ("rx", "tx")
+            for key, expr in (("ts", "bucket_ts"), ("rate", f"{d}_bytes * 1.0 / covered_sec")))
+        current = _bucket(now, day)
+        params = [current, day["day_start_ts"], day["next_day_start_ts"]]
+        where = ""
+        if node_id is not None:
+            where = "AND node_id=?"
+            params.append(node_id)
+        rows = self._conn.execute(f"""
+            WITH buckets AS (
+                SELECT *, (bucket_ts < ? AND covered_sec >= 240 AND quality_flags=0) AS eligible
+                FROM node_traffic_5m WHERE bucket_ts >= ? AND bucket_ts < ? {where}
+            ), ranked AS (SELECT *, {ranks} FROM buckets)
+            SELECT node_id, {sums}, {peaks}, SUM(covered_sec) AS coverage,
+                   SUM(CASE WHEN bucket_ts < ?1 THEN covered_sec ELSE 0 END) AS closed_coverage,
+                   MAX(quality_flags) AS flags, MAX(quality_flags & {UNALLOCATED}) AS gap,
+                   MAX(quality_flags & {ESTIMATED}) AS estimated
+            FROM ranked GROUP BY node_id""", params)
+        result = {}
+        for r in rows:
+            item = {k: r[k] for k in TRAFFIC_COLUMNS if k.startswith(("estimated_", "unallocated_"))}
+            for d in ("rx", "tx"):
+                item[d + "_bytes"] = min(MAX_SAFE_INTEGER, sum(r[prefix + d + "_bytes"]
+                    for prefix in ("", "unallocated_", "estimated_")))
+                item["peak_" + d] = (dict(bucket_ts=r[d + "_ts"], bytes_per_sec=r[d + "_rate"])
+                                      if r[d + "_ts"] is not None else None)
+            item.update(total_bytes=min(MAX_SAFE_INTEGER, item["rx_bytes"] + item["tx_bytes"]),
+                        has_data=bool(r["coverage"] or r["estimated"] or r["gap"]),
+                        estimated=bool(r["estimated"]),
+                        incomplete=bool(r["flags"] or r["closed_coverage"] < current - day["day_start_ts"]))
+            result[r["node_id"]] = item
+        return result
+
+    @staticmethod
+    def _today_fields(totals, mode):
+        data = dict(rx_bytes=0, tx_bytes=0, total_bytes=0, has_data=False, estimated=False,
+                    incomplete=True, peak_rx=None, peak_tx=None)
+        if totals:
+            data.update({key: totals[key] for key in data})
+        data["used_bytes"] = min(MAX_SAFE_INTEGER, calc_traffic_used_bytes(
+            data["rx_bytes"], data["tx_bytes"], 0, mode))
+        return {"today_" + k: v for k, v in data.items()}
+
+    def traffic_today(self, node_id=None):
+        with self._lock:
+            now = int(time.time())
+            day = get_local_day_bounds(now)
+            report = dict(**day, generated_at=now, bucket_seconds=BUCKET_SECONDS)
+            if node_id is not None:
+                node = self._conn.execute("SELECT name, metrics_json FROM nodes WHERE id=?",
+                                          (node_id,)).fetchone()
+                if not node:
+                    return None
+                return self._traffic_points(report, node_id, node)
+
+            totals = self._today_totals(day, now)
+            nodes = []
+            for row in self._conn.execute("SELECT id, name, enabled, status FROM nodes"):
+                item = dict(node_id=row["id"], name=row["name"], enabled=bool(row["enabled"]),
+                            status=row["status"], total_bytes=0, has_data=False, estimated=False,
+                            incomplete=True, peak_rx=None, peak_tx=None)
+                item.update(dict.fromkeys(TRAFFIC_COLUMNS, 0))
+                item.update(totals.get(row["id"], {}))
+                nodes.append(item)
+        nodes.sort(key=lambda n: (-n["total_bytes"], n["node_id"]))
+        summary = {k: min(MAX_SAFE_INTEGER, sum(n[k] for n in nodes))
+                   for k in ("rx_bytes", "tx_bytes", "total_bytes")}
+        for kind in ("estimated", "unallocated"):
+            summary[kind + "_bytes"] = min(MAX_SAFE_INTEGER, sum(
+                n[kind + "_" + d + "_bytes"] for n in nodes for d in ("rx", "tx")))
+        summary["incomplete_nodes"] = sum(n["incomplete"] for n in nodes)
+        peaks = {}
+        for d in ("rx", "tx"):
+            candidates = (dict(node_id=n["node_id"], name=n["name"], **n["peak_" + d])
+                          for n in nodes if n["peak_" + d])
+            peaks[d] = min(candidates, default=None,
+                           key=lambda x: (-x["bytes_per_sec"], x["bucket_ts"], x["node_id"]))
+        # A peak may have preceded a daylight saving transition today.
+        report["offset_overrides"] = {
+            p["bucket_ts"]: time.localtime(p["bucket_ts"]).tm_gmtoff for p in peaks.values() if p
+        }
+        return dict(report, summary=summary, peaks=peaks, nodes=nodes)
+
+    def _traffic_points(self, report, node_id, node):
+        now, start = report["generated_at"], report["day_start_ts"]
+        rows = {r["bucket_ts"]: r for r in self._conn.execute(
+            """SELECT * FROM node_traffic_5m WHERE node_id=? AND bucket_ts>=? AND bucket_ts<?
+               ORDER BY bucket_ts""", (node_id, start, report["next_day_start_ts"]))}
+        points = []
+        started = _traffic_start(node["metrics_json"], start, now)
+        offsets = {}
+        for ts in range(start, _bucket(now, report) + 1, BUCKET_SECONDS):
+            row = rows.get(ts)
+            sec = row["covered_sec"] if row else 0
+            flags = row["quality_flags"] if row else 0
+            quality = ("discontinuous" if flags & DISCONTINUITY else
+                       "estimated" if flags & ESTIMATED else "unallocated" if flags & UNALLOCATED else
+                       "missing" if not sec else "partial" if sec < 240 or ts + BUCKET_SECONDS > now else "ok")
+            point = dict(ts=ts, covered_sec=sec, quality=quality)
+            for d in ("rx", "tx"):
+                value = row[d + "_bytes"] if sec else None
+                point[d + "_bytes"] = value
+                point[d + "_bytes_per_sec"] = value / sec if sec else None
+            points.append(point)
+            offset = time.localtime(ts).tm_gmtoff
+            if offset != report["tz_offset_sec"]:
+                offsets[ts] = offset
+            if sec and (started is None or ts < _bucket(started, report)):
+                started = ts
+        for key in TRAFFIC_COLUMNS[2:]:
+            report[key] = min(MAX_SAFE_INTEGER, sum(r[key] for r in rows.values()))
+        return dict(report, node_id=node_id, name=node["name"], points=points,
+                    started_at=started, offset_overrides=offsets)
+
     def get_node(self, node_id: str, mask_ip: bool = False) -> Optional[Dict[str, Any]]:
         with self._lock:
             row = self._conn.execute("SELECT * FROM nodes WHERE id = ?", (node_id,)).fetchone()
-            return self._serialize_node(row, mask_ip=mask_ip) if row else None
+            if not row:
+                return None
+            now = int(time.time())
+            totals = self._today_totals(get_local_day_bounds(now), now, node_id)
+            return self._serialize_node(row, mask_ip=mask_ip, today=totals.get(node_id))
 
     def get_node_by_token_hash(self, token_hash: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -1310,8 +1540,10 @@ class Database:
                 ).fetchall()
             }
             result = []
+            now = int(time.time())
+            totals = self._today_totals(get_local_day_bounds(now), now)
             for idx, row in enumerate(rows, start=1):
-                item = self._serialize_node(row, mask_ip=mask_ip)
+                item = self._serialize_node(row, mask_ip=mask_ip, today=totals.get(row["id"]))
                 item["seq"] = idx
                 item["open_high_count"] = open_counts.get(item["id"], 0)
                 result.append(item)
@@ -1372,6 +1604,7 @@ class Database:
 
     def delete_node(self, node_id: str) -> bool:
         with self.tx() as conn:
+            conn.execute("DELETE FROM node_traffic_5m WHERE node_id = ?", (node_id,))
             cur = conn.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
             deleted = cur.rowcount > 0
             if deleted:
@@ -1402,6 +1635,8 @@ class Database:
                        traffic_quota_gb, traffic_mode, traffic_reset_day, traffic_period_key,
                        traffic_rx_bytes, traffic_tx_bytes, traffic_offset_bytes,
                        traffic_last_raw_rx, traffic_last_raw_tx, traffic_last_iface,
+                       metrics_json, traffic_sample_ts, traffic_sample_rx, traffic_sample_tx,
+                       traffic_sample_iface, traffic_sample_boot_id,
                        traffic_last_boot_id, traffic_alert_level, token_hash, enabled
                 FROM nodes WHERE id = ?
                 """,
@@ -1433,6 +1668,18 @@ class Database:
             raw_tx_val = metrics.get("net_tx_bytes") if isinstance(metrics, dict) else None
             curr_iface = str(metrics.get("net_iface") or "").strip()[:32] if isinstance(metrics, dict) else ""
             curr_boot_id = str(metrics.get("net_boot_id") or "").strip()[:36] if isinstance(metrics, dict) else ""
+            # Coverage alone cannot recover the first sample after a gap. Keep its
+            # exact timestamp in the private snapshot, never trusting an Agent value.
+            snapshot = dict(metrics) if isinstance(metrics, dict) else {}
+            snapshot.pop("_traffic_started_at", None)
+            day = get_local_day_bounds(now)
+            started = _traffic_start(row["metrics_json"], day["day_start_ts"], now) if row else None
+            if row and all(type(v) is int and v >= 0 for v in (raw_rx_val, raw_tx_val)):
+                interval_start = _sample_traffic(conn, node_id, row, now, raw_rx_val, raw_tx_val,
+                                                 curr_iface, curr_boot_id, day)
+                started = started or interval_start or now
+            if started is not None:
+                snapshot["_traffic_started_at"] = started
             curr_period = compute_traffic_period_key(reset_day, now)
             if raw_rx_val is not None and raw_tx_val is not None and curr_period >= period_key:
                 try:
@@ -1508,7 +1755,7 @@ class Database:
                     os_info[:120],
                     ip[:64],
                     agent_version[:32],
-                    json.dumps(metrics, ensure_ascii=False),
+                    json.dumps(snapshot, ensure_ascii=False),
                     json.dumps(collectors, ensure_ascii=False),
                     json.dumps(listening_ports[:100], ensure_ascii=False),
                     json.dumps(service_clients[:200], ensure_ascii=False),
@@ -1661,11 +1908,11 @@ class Database:
             conn.execute("UPDATE nodes SET collector_health_json=? WHERE id=?", (json.dumps(records), node_id))
             return collector_health.describe(records, now, now, self.offline_seconds)["collector_health"]
 
-    def _serialize_node(self, row: sqlite3.Row, mask_ip: bool = False) -> Dict[str, Any]:
+    def _serialize_node(self, row: sqlite3.Row, mask_ip: bool = False, today=None) -> Dict[str, Any]:
         keys = set(row.keys())
         raw_metrics = _safe_json_loads(row["metrics_json"], {})
         metrics = {
-            k: v for k, v in raw_metrics.items() if is_valid_metric(k, v)
+            k: v for k, v in raw_metrics.items() if k != "_traffic_started_at" and is_valid_metric(k, v)
         } if isinstance(raw_metrics, dict) else {}
         stored_quota = row["traffic_quota_gb"] if "traffic_quota_gb" in keys else None
         quota_gb = float(stored_quota) if is_valid_metric("traffic_quota_gb", stored_quota) else 0.0
@@ -1721,6 +1968,7 @@ class Database:
             "listening_ports": listening_ports,
             "service_clients": service_clients,
             "traffic": {
+                **self._today_fields(today, mode),
                 "iface": iface,
                 "rx_bps": max(0, rx_bps),
                 "tx_bps": max(0, tx_bps),
@@ -2702,6 +2950,18 @@ class Database:
                         ORDER BY received_at LIMIT 2000)""", (now - RECEIPT_DAYS * 86400,),
                 ).rowcount
             if removed < 2000:
+                break
+            time.sleep(0.01)
+        while True:
+            if stop_event is not None and stop_event.is_set():
+                return 0
+            with self.tx() as conn:
+                removed = conn.execute(
+                    """DELETE FROM node_traffic_5m WHERE (node_id,bucket_ts) IN
+                       (SELECT node_id,bucket_ts FROM node_traffic_5m WHERE bucket_ts < ?
+                        ORDER BY bucket_ts LIMIT 1000)""", (now - 48 * 3600,),
+                ).rowcount
+            if removed < 1000:
                 break
             time.sleep(0.01)
         # Expire stale work even when dispatch is backed up. Don't race a live lease.
