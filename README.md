@@ -116,3 +116,7 @@ docker compose up -d
 ---
 
 版本变更与升级说明请查看 [GitHub Releases](https://github.com/ohbaby30/secwatch/releases)。
+
+## 许可证
+
+本项目基于 [MIT License](LICENSE) 开源。
