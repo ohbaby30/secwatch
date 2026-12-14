@@ -338,8 +338,18 @@ class HubRuntime:
         return event
 
     def emit_hub_lockout_event(self, ip: str, failures: int, scope: str = "ip") -> None:
-        titles = {"ip": "来源 IP 登录受限", "username": "账号验证暂时受限", "global": "已启动全局登录保护"}
-        target = {"ip": "该来源 IP", "username": "同一账号", "global": "看板全局"}[scope]
+        titles = {
+            "ip": "来源 IP 登录受限",
+            "username": "账号验证暂时受限",
+            "global": "已启动全局登录保护",
+            "recovery_rebind": "恢复重绑密码验证受限",
+        }
+        target = {
+            "ip": "该来源 IP",
+            "username": "同一账号",
+            "global": "看板全局",
+            "recovery_rebind": "恢复重绑流程",
+        }[scope]
         with self.db.tx(immediate=True):
             ev = self.store_hub_event(
                 node_id="hub", node_name="SecWatch Hub", rule_id="HUB-901", ts=int(time.time()),
@@ -834,7 +844,7 @@ def make_handler(runtime: HubRuntime):
             if path == "/api/auth/2fa/enable":
                 user = self._require_user(check_csrf=True)
                 if user:
-                    self._handle_2fa_enable(user)
+                    self._sensitive_request(self._handle_2fa_enable, user)
                 return
             if path == "/api/auth/2fa/disable":
                 user = self._require_user(check_csrf=True)
@@ -982,6 +992,46 @@ def make_handler(runtime: HubRuntime):
                         lockout_failures = runtime.config.login_max_failures
             return retry_after, lockout_failures
 
+        def _rebind_failure_limit(self) -> int:
+            return min(5, runtime.config.login_max_failures) if runtime.config.login_max_failures > 0 else 5
+
+        def _check_rebind_auth_rate_limit(self, user_id: int, token_hash: str) -> Optional[int]:
+            remaining = runtime.db.rebind_retry_after(
+                user_id, "rebind_fail:" + token_hash[:16],
+                self._rebind_failure_limit(),
+                runtime.config.login_window_seconds,
+                runtime.config.login_lock_seconds,
+                int(time.time()),
+            )
+            return None if remaining <= 0 else remaining
+
+        def _record_rebind_auth_failure(
+            self, client_ip: str, user_id: int, username: str, token_hash: str,
+        ) -> Optional[int]:
+            ua = redact_node_secret(self.headers.get("User-Agent", ""))
+            limit = self._rebind_failure_limit()
+            reason = "rebind_fail:" + token_hash[:16]
+            with runtime.db.tx(immediate=True):
+                now = int(time.time())
+                before = runtime.db.rebind_retry_after(
+                    user_id, reason, limit,
+                    runtime.config.login_window_seconds,
+                    runtime.config.login_lock_seconds,
+                    now,
+                )
+                if before > 0:
+                    return before
+                runtime.db.record_login_attempt(client_ip, False, username, ua, reason, account_id=user_id)
+                after = runtime.db.rebind_retry_after(
+                    user_id, reason, limit,
+                    runtime.config.login_window_seconds,
+                    runtime.config.login_lock_seconds,
+                    now,
+                )
+                if after > 0:
+                    runtime.emit_hub_lockout_event(client_ip, limit, "recovery_rebind")
+            return None
+
         def _handle_login(self) -> None:
             body, code = self._read_json_body()
             if body is None:
@@ -1106,9 +1156,31 @@ def make_handler(runtime: HubRuntime):
                     or int(time.time()) - db_user["updated_at"] >= TOTP_SETUP_TTL):
                 self._send_json(409, {"error": "此两步验证设置页已失效，请重新生成密钥和二维码"})
                 return
+            user_id = int(user["user_id"])
+            client_ip = self._client_ip()
+            retry_after = self._check_sensitive_auth_rate_limit(client_ip, user_id, db_user["username"])
+            if retry_after is not None:
+                self._send_json(429, {"error": f"验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
+                return
+            password = str(body.get("password") or "")
+            if not verify_password(password, db_user["password_hash"]):
+                retry_after, _ = self._record_sensitive_auth_failure(
+                    client_ip, user_id, db_user["username"], "2fa_enable_bad_password",
+                )
+                if retry_after is not None:
+                    self._send_json(429, {"error": f"验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
+                else:
+                    self._send_json(400, {"error": "当前密码错误", "password_invalid": True})
+                return
             matched_step = match_totp_step(str(db_user["totp_secret"]), totp_input)
             if matched_step is None:
-                self._send_json(400, {"error": "动态验证码错误，请确认设备时间同步后重试"})
+                retry_after, _ = self._record_sensitive_auth_failure(
+                    client_ip, user_id, db_user["username"], "2fa_enable_bad_totp",
+                )
+                if retry_after is not None:
+                    self._send_json(429, {"error": f"验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
+                else:
+                    self._send_json(400, {"error": "动态验证码错误，请确认设备时间同步后重试"})
                 return
             secret = db_user["totp_secret"]
             recovery_codes, recovery_hashes = generate_recovery_codes()
@@ -1258,15 +1330,16 @@ def make_handler(runtime: HubRuntime):
             if not db_user or not db_user.get("totp_enabled"):
                 self._send_json(400, {"error": "当前账号未启用两步验证"})
                 return
-            retry_after = self._check_sensitive_auth_rate_limit(client_ip, user_id, db_user["username"])
+            token_hash = sha256_hex(self._get_session_token() or "")
+            retry_after = self._check_rebind_auth_rate_limit(user_id, token_hash)
             if retry_after is not None:
                 self._send_json(429, {"error": f"密码验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
                 return
             password = str(body.get("password") or "")
             password_ok = verify_password(password, db_user["password_hash"])
             if not password_ok:
-                retry_after, _ = self._record_sensitive_auth_failure(
-                    client_ip, user_id, db_user["username"], "rebind_bad_password",
+                retry_after = self._record_rebind_auth_failure(
+                    client_ip, user_id, db_user["username"], token_hash,
                 )
                 if retry_after is not None:
                     self._send_json(429, {"error": f"密码验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
@@ -1308,20 +1381,65 @@ def make_handler(runtime: HubRuntime):
                 return
             recovery_codes, recovery_hashes = generate_recovery_codes()
             token = self._get_session_token() or ""
-            if not self._admin_write(
-                runtime.db.complete_recovery_totp_rebind,
-                int(user["user_id"]), pending_secret, recovery_hashes,
-                auth_version=int(user["auth_version"]),
-                session_token_hash=sha256_hex(token), matched_step=matched_step,
-                allow_recovery=True,
-            ):
+            new_token = secrets.token_urlsafe(32)
+            ttl = runtime.config.session_ttl_seconds
+            expires_at = int(time.time()) + ttl
+            client_ip = self._client_ip()
+            ua = redact_node_secret(self.headers.get("User-Agent", ""))
+
+            def complete_and_audit() -> Optional[dict]:
+                # Nested writes share the immediate transaction opened by _admin_write.
+                if not runtime.db.complete_recovery_totp_rebind(
+                    int(user["user_id"]), pending_secret, recovery_hashes,
+                    auth_version=int(user["auth_version"]),
+                    session_token_hash=sha256_hex(token), matched_step=matched_step,
+                    new_session=(sha256_hex(new_token), client_ip[:64], ua[:256], expires_at),
+                    username=user["username"],
+                ):
+                    return None
+                return runtime.store_hub_event(
+                    node_id="hub",
+                    node_name="SecWatch Hub",
+                    rule_id="HUB-900",
+                    ts=int(time.time()),
+                    severity="info",
+                    category="hub",
+                    title="管理员完成 2FA 恢复重绑",
+                    summary=f"账号 {user['username']} 从 {client_ip or '-'} 完成两步验证恢复重绑，已吊销旧会话并签发新会话",
+                    src_ip=client_ip,
+                    target=user["username"],
+                    count=1,
+                    status="resolved",
+                    whitelisted=0,
+                    raw={
+                        "action": "recovery_rebind",
+                        "username": user["username"],
+                        "ip": client_ip,
+                        "user_agent": ua[:200],
+                    },
+                )
+
+            try:
+                ev = self._admin_write(complete_and_audit, allow_recovery=True)
+            except SessionExpired:
+                raise
+            except Exception as exc:
+                LOG.error("Recovery rebind transaction failed (%s)", type(exc).__name__)
+                self._send_json(503, {"error": "暂时无法完成重绑，请稍后重试"})
+                return
+            if ev is None:
                 self._send_json(409, {"error": "账号认证状态已变更，请重新登录"})
                 return
+            # A failed live update must not withhold the new cookie or one-time codes.
+            try:
+                runtime.publish_event(ev, False)
+            except Exception as exc:
+                LOG.warning("Recovery rebind live update failed (%s)", type(exc).__name__)
             LOG.info("Admin action=2fa_recovery_rebind target=%s", user["username"])
             self._send_json(
                 200,
-                {"ok": True, "enabled": True, "recovery_codes": recovery_codes, "relogin_required": True},
-                extra_headers={"Set-Cookie": self._build_session_cookie("", 0)},
+                {"ok": True, "enabled": True, "recovery_codes": recovery_codes, "relogin_required": False},
+                extra_headers={"Set-Cookie": self._build_session_cookie(new_token, ttl)},
             )
 
         def _handle_logout(self) -> None:

@@ -5,6 +5,7 @@ from dataclasses import replace
 import http.client
 import json
 from pathlib import Path
+import secrets
 import sys
 import tempfile
 import threading
@@ -20,6 +21,9 @@ import secwatch_agent as agent
 from hub import app as hub_app
 from hub import auth, cli, config, db, rules
 
+FIXTURE_PASSWORD = secrets.token_urlsafe(24)
+INVALID_PASSWORD = secrets.token_urlsafe(24)
+
 
 class _HubTestHarness:
     def __init__(self) -> None:
@@ -31,7 +35,7 @@ class _HubTestHarness:
             port=0,
             db_path=str(self.data_dir / "secwatch.db"),
             admin_user="admin",
-            admin_pass="TestPassword#2026!",
+            admin_pass=FIXTURE_PASSWORD,
             trust_proxy=False,
             secure_cookie=False,
             geoip_enabled=False,
@@ -79,7 +83,7 @@ class _HubTestHarness:
         finally:
             conn.close()
 
-    def login(self, password: str = "TestPassword#2026!", totp_code: str = "", recovery_code: str = "") -> tuple[int, str, dict]:
+    def login(self, password: str = FIXTURE_PASSWORD, totp_code: str = "", recovery_code: str = "") -> tuple[int, str, dict]:
         status, hdrs, data = self.request(
             "POST",
             "/api/auth/login",
@@ -108,7 +112,7 @@ class TotpRecoveryAndRebindTests(unittest.TestCase):
         st, _, enable_raw = self.h.request(
             "POST",
             "/api/auth/2fa/enable",
-            {"code": code_now, "setup_token": setup["setup_token"]},
+            {"password": FIXTURE_PASSWORD, "code": code_now, "setup_token": setup["setup_token"]},
             cookie=cookie,
         )
         self.assertEqual(st, 200)
@@ -142,13 +146,13 @@ class TotpRecoveryAndRebindTests(unittest.TestCase):
             self.assertTrue(json.loads(err_raw).get("recovery_rebind_required"), blocked)
 
         # 4. Recovery rebind start with wrong password returns 400 + password_invalid without kicking session.
-        st, _, wrong_raw = self.h.request("POST", "/api/auth/2fa/recovery-rebind/start", {"password": "wrong"}, cookie=rc_cookie)
+        st, _, wrong_raw = self.h.request("POST", "/api/auth/2fa/recovery-rebind/start", {"password": INVALID_PASSWORD}, cookie=rc_cookie)
         self.assertEqual(st, 400)
         self.assertTrue(json.loads(wrong_raw).get("password_invalid"))
         st_me, _, _ = self.h.request("GET", "/api/auth/me", cookie=rc_cookie)
         self.assertEqual(st_me, 200)
         st, _, start_raw = self.h.request(
-            "POST", "/api/auth/2fa/recovery-rebind/start", {"password": "TestPassword#2026!"}, cookie=rc_cookie
+            "POST", "/api/auth/2fa/recovery-rebind/start", {"password": FIXTURE_PASSWORD}, cookie=rc_cookie
         )
         self.assertEqual(st, 200)
         new_secret = json.loads(start_raw)["secret"]
@@ -180,7 +184,7 @@ class TotpRecoveryAndRebindTests(unittest.TestCase):
         self.assertEqual(st, 200)
         # Wrong password on recovery-codes/regenerate returns 400 + password_invalid without revoking session.
         st, _, regen_err = self.h.request(
-            "POST", "/api/auth/2fa/recovery-codes/regenerate", {"password": "wrong"}, cookie=fresh_cookie
+            "POST", "/api/auth/2fa/recovery-codes/regenerate", {"password": INVALID_PASSWORD}, cookie=fresh_cookie
         )
         self.assertEqual(st, 400)
         self.assertTrue(json.loads(regen_err).get("password_invalid"))
@@ -595,12 +599,12 @@ class ReviewFixRegressionTests(unittest.TestCase):
 
         # Repeated wrong passwords trigger HUB-901 at limit and 429 lockout on next attempt.
         self.h.runtime.config = replace(self.h.runtime.config, login_max_failures=2)
-        st1, _, _ = self.h.request("POST", "/api/auth/2fa/recovery-rebind/start", {"password": "bad1"}, cookie=rc_cookie)
-        self.assertEqual(st1, 400)
-        st2, _, _ = self.h.request("POST", "/api/auth/2fa/recovery-rebind/start", {"password": "bad2"}, cookie=rc_cookie)
-        self.assertEqual(st2, 400)
-        st3, _, _ = self.h.request("POST", "/api/auth/2fa/recovery-rebind/start", {"password": "bad3"}, cookie=rc_cookie)
-        self.assertEqual(st3, 429)
+        for expected in (400, 400, 429):
+            invalid = secrets.token_urlsafe(24)
+            status, _, _ = self.h.request(
+                "POST", "/api/auth/2fa/recovery-rebind/start", {"password": invalid}, cookie=rc_cookie,
+            )
+            self.assertEqual(status, expected)
         lockouts, _ = self.h.runtime.db.query_events(rule_id="HUB-901", limit=5)
         self.assertTrue(len(lockouts) >= 1)
 

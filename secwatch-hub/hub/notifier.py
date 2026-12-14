@@ -90,9 +90,21 @@ def is_http_url(url: str) -> bool:
 
 
 _DISALLOWED_WEBHOOK_HOSTS = frozenset({
-    "localhost", "ip6-localhost", "ip6-loopback", "metadata.google.internal",
+    "localhost", "ip6-localhost", "ip6-loopback", "metadata",
+    "metadata.google.internal", "metadata.goog", "instance-data",
+    "instance-data.ec2.internal", "metadata.tencentyun.com",
+    "metadata.platformequinix.com", "metadata.azure.internal",
 })
+_DISALLOWED_WEBHOOK_HOST_SUFFIXES = (".localhost", ".metadata.google.internal")
 _DISALLOWED_WEBHOOK_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa")
+_DISALLOWED_WEBHOOK_NETWORKS = (
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("192.0.0.0/24"),
+    ipaddress.ip_network("fd00:ec2::/32"),
+    ipaddress.ip_network("64:ff9b::/96"),
+    ipaddress.ip_network("64:ff9b:1::/48"),
+)
 _PRIVATE_WEBHOOK_NETWORKS = (
     ipaddress.ip_network("10.0.0.0/8"),
     ipaddress.ip_network("172.16.0.0/12"),
@@ -101,19 +113,41 @@ _PRIVATE_WEBHOOK_NETWORKS = (
 )
 
 
+def _is_disallowed_webhook_host(host: str, *, allow_private: bool = False) -> bool:
+    norm = (host or "").strip().rstrip(".").lower()
+    if not norm or norm in _DISALLOWED_WEBHOOK_HOSTS or norm.endswith(_DISALLOWED_WEBHOOK_HOST_SUFFIXES):
+        return True
+    if not allow_private and norm.endswith(_DISALLOWED_WEBHOOK_SUFFIXES):
+        return True
+    return False
+
+
 def _is_disallowed_webhook_ip(
     addr: ipaddress.IPv4Address | ipaddress.IPv6Address,
     *,
     allow_private: bool = False,
 ) -> bool:
-    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
-        addr = addr.ipv4_mapped
-    if addr.is_loopback or addr.is_link_local or addr.is_multicast or addr.is_unspecified:
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        else:
+            if addr.sixtofour is not None and _is_disallowed_webhook_ip(addr.sixtofour, allow_private=allow_private):
+                return True
+            if addr.teredo is not None:
+                if any(_is_disallowed_webhook_ip(part, allow_private=allow_private) for part in addr.teredo):
+                    return True
+    if (
+        addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_unspecified
+        or any(addr in net for net in _DISALLOWED_WEBHOOK_NETWORKS)
+    ):
         return True
     if allow_private:
-        if addr.is_global or any(addr in net for net in _PRIVATE_WEBHOOK_NETWORKS):
+        if any(addr in net for net in _PRIVATE_WEBHOOK_NETWORKS):
             return False
-        return True
+        return not addr.is_global or addr.is_private or addr.is_reserved
     return not addr.is_global or addr.is_private or addr.is_reserved
 
 
@@ -135,9 +169,7 @@ def is_safe_webhook_url(url: str, *, allow_private: bool = False) -> bool:
         return False
     parsed = urllib.parse.urlsplit(url)
     host = (parsed.hostname or "").strip().rstrip(".").lower()
-    if not host or host in _DISALLOWED_WEBHOOK_HOSTS or host.endswith(".localhost"):
-        return False
-    if not allow_private and host.endswith(_DISALLOWED_WEBHOOK_SUFFIXES):
+    if _is_disallowed_webhook_host(host, allow_private=allow_private):
         return False
     literal = _parse_literal_ip(host)
     if literal is not None and _is_disallowed_webhook_ip(literal, allow_private=allow_private):
@@ -146,10 +178,7 @@ def is_safe_webhook_url(url: str, *, allow_private: bool = False) -> bool:
 
 
 def _resolve_public_webhook_addrs(host: str, port: int, *, allow_private: bool = False) -> list:
-    norm = (host or "").strip().rstrip(".").lower()
-    if not norm or norm in _DISALLOWED_WEBHOOK_HOSTS or norm.endswith(".localhost"):
-        raise OSError("Webhook 目标地址被禁止")
-    if not allow_private and norm.endswith(_DISALLOWED_WEBHOOK_SUFFIXES):
+    if _is_disallowed_webhook_host(host, allow_private=allow_private):
         raise OSError("Webhook 目标地址被禁止")
     literal = _parse_literal_ip(host)
     if literal is not None:
