@@ -204,6 +204,21 @@
   .kpi-label { color: var(--text-muted); font-size: 12px; margin-bottom: 4px; }
   .kpi-val { font-size: 24px; font-weight: 700; font-family: var(--mono); }
   .kpi-sub { font-size: 11px; color: var(--text-muted); margin-top: 3px; }
+  .jitter-note {
+    display: inline-block;
+    margin-top: 4px;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    line-height: 1.4;
+    text-align: left;
+    cursor: pointer;
+    text-decoration: underline dotted;
+    text-underline-offset: 2px;
+  }
+  .jitter-note:hover { color: var(--text); }
 
   /* Nodes Matrix */
   .section-title {
@@ -610,6 +625,7 @@
         <div class="kpi-label">受控服务器</div>
         <div id="kpi-nodes" class="kpi-val">—</div>
         <div id="kpi-nodes-sub" class="kpi-sub">在线 / 总计</div>
+        <button id="btn-jitter-note" class="jitter-note hidden" type="button"></button>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">待审核高危告警</div>
@@ -1318,12 +1334,41 @@
     if (nodes.some(n => n.coverage_state === "degraded")) messages.push("监控覆盖降级");
     if (nodes.some(n => n.status !== "online" || !["ok","stale","degraded"].includes(n.coverage_state)))
       messages.push("部分节点状态待确认");
-    if (nodes.some(n => n.last_issue_at && Date.now()/1000 - n.last_issue_at < 86400))
+    const nowSec = Date.now() / 1000;
+    const daySec = 86400;
+    const briefMaxSec = 120;
+    let hasSevereGap = false;
+    let briefJitterCount = 0;
+    for (const n of nodes) {
+      if (!(n.last_issue_at && nowSec - n.last_issue_at < daySec)) continue;
+      const recent = Object.entries(n.collector_health || {}).filter(([, v]) =>
+        v && v.last_issue_at && nowSec - v.last_issue_at < daySec
+      );
+      if (!recent.length) {
+        hasSevereGap = true;
+        continue;
+      }
+      const allBrief = recent.every(([, v]) => {
+        if (v.status !== "ok" || v.degraded || v.stale) return false;
+        const reason = v.last_issue_reason;
+        if (!reason || reason === "truncated" || reason === "cursor_reset") return false;
+        if (!v.recovered_at || v.recovered_at < v.last_issue_at) return false;
+        const start = v.issue_started_at || v.last_issue_at;
+        const span = v.recovered_at - start;
+        return span >= 0 && span < briefMaxSec;
+      });
+      if (allBrief) briefJitterCount += recent.length;
+      else hasSevereGap = true;
+    }
+    if (hasSevereGap)
       messages.push("近一天存在监控缺口，请查看节点记录");
     const warning = messages.join(" · ");
     $("coverage-banner").textContent = warning;
     $("coverage-banner").classList.toggle("hidden", !warning);
     $("kpi-nodes-sub").textContent = warning || "全部受控主机正常";
+    const showJitter = !warning && briefJitterCount > 0;
+    $("btn-jitter-note").textContent = showJitter ? `近 24h 有 ${briefJitterCount} 次短暂抖动已恢复 ›` : "";
+    $("btn-jitter-note").classList.toggle("hidden", !showJitter);
     const available = k && feeds.summary === "ok";
     $("kpi-nodes").textContent = available ? k.online_nodes + " / " + k.total_nodes : "—";
     for (const [id, key] of [["high","open_high_alerts"],["attacks","attacks_24h"],["ips","unique_attack_ips_24h"]]) {
@@ -2280,9 +2325,21 @@
     }
   }
 
-  async function openManageModal() {
+  function switchModalTab(tab) {
+    $("modal-backdrop").querySelectorAll(".tab-btn").forEach((b) => {
+      b.classList.toggle("active", b.getAttribute("data-tab") === tab);
+    });
+    ["nodes", "whitelist", "notify", "account", "diag"].forEach((t) => {
+      $(`tab-${t}`).classList.toggle("hidden", t !== tab);
+    });
+    if (tab === "account") loadAccountSecurity();
+    if (tab === "diag") loadDiagnostics();
+  }
+
+  async function openManageModal(initialTab) {
     parkTrafficBox(true);
     $("modal-backdrop").classList.remove("hidden");
+    if (typeof initialTab === "string") switchModalTab(initialTab);
     await Promise.all([loadNodesManage(), loadWhitelistManage(), loadNotifySettings(), loadAccountSecurity()]);
   }
 
@@ -2800,20 +2857,14 @@
     }
   });
 
-  $("btn-manage").addEventListener("click", openManageModal);
+  $("btn-manage").addEventListener("click", () => openManageModal());
+  $("btn-jitter-note").addEventListener("click", () => openManageModal("diag"));
   $("btn-close-modal").addEventListener("click", () => {
     $("modal-backdrop").classList.add("hidden");
   });
   $("modal-backdrop").querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      $("modal-backdrop").querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-      btn.classList.add("active");
-      const tab = btn.getAttribute("data-tab");
-      ["nodes", "whitelist", "notify", "account", "diag"].forEach((t) => {
-        $(`tab-${t}`).classList.toggle("hidden", t !== tab);
-      });
-      if (tab === "account") loadAccountSecurity();
-      if (tab === "diag") loadDiagnostics();
+      switchModalTab(btn.getAttribute("data-tab"));
     });
   });
 
@@ -3188,19 +3239,55 @@
       ]);
       const nodes = nodesData.nodes || [];
       const online = nodes.filter((n) => n.status === "online").length;
-      sum.textContent = `Hub v${nodesData.hub_version || "-"} · 最新 Agent v${nodesData.latest_agent_version || "-"} · 在线 ${online}/${nodes.length} 台 · 近 24h 采集缺口 ${gapsData.total || 0} 条`;
-      if (!nodes.length) {
-        box.innerHTML = '<div class="muted">暂无节点</div>';
-        return;
-      }
-      box.innerHTML = nodes.map((n) => {
+      const collectorNames = { ssh:"SSH", fim:"文件完整性", proc:"进程", network:"网络", docker:"Docker", web:"Web", firewall:"防火墙", frp:"FRP" };
+      const reasonNames = {
+        command_timeout:"采集超时", command_failed:"命令执行失败", io_error:"日志读取异常",
+        permission_denied:"权限不足", source_missing:"日志源缺失", not_installed:"未安装",
+        not_configured:"未配置", truncated:"日志洪峰熔断", cursor_reset:"游标重置续读",
+        incomplete:"采集不完整", hash_pending:"哈希计算排队", stale:"上报超时", invalid:"状态异常",
+      };
+      const fmtSpan = (start, end) => {
+        if (!start || !end || end <= start) return "";
+        const s = Math.max(1, Math.round(end - start));
+        if (s < 60) return s + " 秒";
+        const totalMin = Math.round(s / 60);
+        if (totalMin < 60) return totalMin + " 分钟";
+        const h = Math.floor(totalMin / 60), m = totalMin % 60;
+        return m ? h + " 小时 " + m + " 分钟" : h + " 小时";
+      };
+      const nowSec = Date.now() / 1000;
+      const daySec = 86400;
+      let recentIssuesTotal = 0;
+      const cards = nodes.map((n) => {
         const ch = n.collector_health || {};
         const items = Object.entries(ch).map(([k, v]) => {
           const cls = v.degraded ? "sev-high" : (v.status === "ok" ? "st-resolved" : "st-ignored");
           return `<span class="badge ${cls}" style="margin:2px">${esc(k)}: ${esc(v.status)}${v.reason ? " (" + esc(v.reason) + ")" : ""}</span>`;
         }).join("");
-        return `<div class="cmd-card"><div class="cmd-top"><strong>#${esc(n.seq || "-")} ${esc(n.name)} (${esc(n.status)})</strong><span class="mono">Agent ${esc(n.agent_version || "-")} · 覆盖: ${esc(n.coverage_state || "unknown")}</span></div><div>${items || '<span class="muted">暂无采集器健康上报</span>'}</div></div>`;
+        const details = Object.entries(ch).filter(([, v]) =>
+          v && (v.degraded || (v.last_issue_at && nowSec - v.last_issue_at < daySec))
+        ).map(([k, v]) => {
+          recentIssuesTotal++;
+          const label = collectorNames[k] || k;
+          const code = v.last_issue_reason || v.reason || "";
+          const reason = v.stale ? "上报超时" : (reasonNames[code] || code || v.status || "异常");
+          if (v.degraded) {
+            return `当前异常：${label} · ${reason}${v.last_issue_at ? " · 最近 " + fmtTime(v.last_issue_at) : ""}`;
+          }
+          const span = fmtSpan(v.issue_started_at || v.last_issue_at, v.recovered_at);
+          return `近 24h 已恢复：${label} · ${reason}${span ? " · 持续 " + span : ""}${v.last_issue_at ? " · 发生 " + fmtTime(v.last_issue_at) : ""}${v.recovered_at ? " · 恢复 " + fmtTime(v.recovered_at) : ""}`;
+        });
+        const detailHtml = details.length
+          ? `<div class="muted" style="margin-top:6px;font-size:12px;line-height:1.5">${details.map((text) => `<div>${esc(text)}</div>`).join("")}</div>`
+          : "";
+        return `<div class="cmd-card"><div class="cmd-top"><strong>#${esc(n.seq || "-")} ${esc(n.name)} (${esc(n.status)})</strong><span class="mono">Agent ${esc(n.agent_version || "-")} · 覆盖: ${esc(n.coverage_state || "unknown")}</span></div><div>${items || '<span class="muted">暂无采集器健康上报</span>'}</div>${detailHtml}</div>`;
       }).join("");
+      sum.textContent = `Hub v${nodesData.hub_version || "-"} · 最新 Agent v${nodesData.latest_agent_version || "-"} · 在线 ${online}/${nodes.length} 台 · 近 24h 采集缺口事件 ${gapsData.total || 0} 条 · 采集抖动/异常记录 ${recentIssuesTotal} 条`;
+      if (!nodes.length) {
+        box.innerHTML = '<div class="muted">暂无节点</div>';
+        return;
+      }
+      box.innerHTML = cards;
     } catch (err) {
       box.innerHTML = `<div class="muted" style="color:var(--critical)">${esc(err.message)}</div>`;
     }

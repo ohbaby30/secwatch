@@ -532,6 +532,122 @@ assert.match(okHtml,/文件完整性 · 命令执行失败 · 恢复 T100 · 采
 assert.match(okHtml,/进程 · 命令执行失败 · 采集已恢复，期间日志完整性待核实/);
 """)
 
+    def test_tiered_brief_jitter_display_and_real_gap_banner(self):
+        self.run_ui("""
+const now = Math.floor(Date.now() / 1000);
+const clsState = {};
+const track = id => {
+  const el = $(id);
+  el.classList = {
+    toggle(name, force) { clsState[id + ':' + name] = force === undefined ? !clsState[id + ':' + name] : Boolean(force); },
+    remove(name) { clsState[id + ':' + name] = false; },
+  };
+  return el;
+};
+for (const id of ['coverage-banner','kpi-nodes-sub','kpi-nodes','kpi-high','kpi-attacks','kpi-ips','ev-total-badge','btn-jitter-note']) track(id);
+state.feeds = {summary:'ok', events:'ok'};
+state.kpi = {online_nodes:2,total_nodes:2,offline_nodes:0,open_high_alerts:0,attacks_24h:0,unique_attack_ips_24h:0};
+const baseNode = (id, ch, lastIssueAt) => ({
+  id, enabled:true, status:'online', coverage_state:'ok',
+  collector_health: ch, last_issue_at: lastIssueAt,
+});
+
+// 1. Two brief recovered jitters (<120s, non truncated/cursor_reset) -> subtle note, no banner, KPIs stay "0".
+state.nodes = [
+  baseNode('n1', {
+    ssh: {status:'ok', degraded:false, stale:false, last_issue_reason:'io_error',
+          issue_started_at: now - 300, last_issue_at: now - 280, recovered_at: now - 277},
+  }, now - 280),
+  baseNode('n2', {
+    docker: {status:'ok', degraded:false, stale:false, last_issue_reason:'command_timeout',
+             issue_started_at: now - 100, last_issue_at: now - 85, recovered_at: now - 81},
+  }, now - 85),
+];
+updateFeed('summary', 'ok');
+assert.equal($('coverage-banner').textContent, '');
+assert.equal(clsState['coverage-banner:hidden'], true);
+assert.equal($('kpi-nodes-sub').textContent, '全部受控主机正常');
+assert.equal($('kpi-high').textContent, '0');
+assert.equal($('kpi-attacks').textContent, '0');
+assert.equal($('kpi-ips').textContent, '0');
+assert.equal(clsState['btn-jitter-note:hidden'], false);
+assert.match($('btn-jitter-note').textContent, /近 24h 有 2 次短暂抖动已恢复/);
+
+// 2. Real gap cases stay on the prominent banner and mask zero KPIs as "—".
+const assertBanner = (label, nodes) => {
+  state.nodes = nodes;
+  updateFeed('summary', 'ok');
+  assert.match($('coverage-banner').textContent, /近一天存在监控缺口，请查看节点记录/, label);
+  assert.equal(clsState['coverage-banner:hidden'], false, label);
+  assert.equal(clsState['btn-jitter-note:hidden'], true, label);
+  assert.equal($('kpi-high').textContent, '—', label);
+};
+assertBanner('truncated', [baseNode('n1', {
+  web: {status:'ok', degraded:false, stale:false, last_issue_reason:'truncated',
+        issue_started_at: now - 60, last_issue_at: now - 55, recovered_at: now - 50},
+}, now - 55)]);
+assertBanner('cursor_reset', [baseNode('n1', {
+  ssh: {status:'ok', degraded:false, stale:false, last_issue_reason:'cursor_reset',
+        issue_started_at: now - 60, last_issue_at: now - 55, recovered_at: now - 50},
+}, now - 55)]);
+assertBanner('span >= 120s', [baseNode('n1', {
+  docker: {status:'ok', degraded:false, stale:false, last_issue_reason:'command_timeout',
+           issue_started_at: now - 200, last_issue_at: now - 100, recovered_at: now - 80},
+}, now - 100)]);
+assertBanner('missing recovered_at', [baseNode('n1', {
+  ssh: {status:'ok', degraded:false, stale:false, last_issue_reason:'io_error',
+        issue_started_at: now - 60, last_issue_at: now - 50},
+}, now - 50)]);
+assertBanner('missing collector_health', [baseNode('n1', {}, now - 50)]);
+
+// 3. Issue older than 24h -> neither banner nor jitter note.
+state.nodes = [baseNode('n1', {
+  ssh: {status:'ok', degraded:false, stale:false, last_issue_reason:'io_error',
+        issue_started_at: now - 90020, last_issue_at: now - 90000, recovered_at: now - 89997},
+}, now - 90000)];
+updateFeed('summary', 'ok');
+assert.equal($('coverage-banner').textContent, '');
+assert.equal(clsState['coverage-banner:hidden'], true);
+assert.equal(clsState['btn-jitter-note:hidden'], true);
+assert.equal($('kpi-high').textContent, '0');
+""")
+
+    def test_diagnostics_renders_recent_recovered_jitter_details(self):
+        import re
+        import subprocess
+        html = (ROOT / "secwatch-hub/hub/static/index.html").read_text()
+        diag_fn = re.search(r"^  async function loadDiagnostics\([\s\S]*?^  }$", html, re.M)[0]
+        script = diag_fn + """
+const assert = require('node:assert/strict'), elements = {};
+const $ = id => elements[id] ||= {textContent:'',innerHTML:''};
+const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+const fmtTime = t => 'T' + t;
+const now = Math.floor(Date.now() / 1000);
+const api = async url => {
+  if (url === '/api/nodes') return {
+    hub_version:'3.0.6', latest_agent_version:'3.0.6',
+    nodes:[{
+      id:'n1', seq:1, name:'node<1>', status:'online', agent_version:'3.0.6', coverage_state:'ok',
+      collector_health:{
+        ssh:{status:'ok', degraded:false, stale:false, last_issue_reason:'io_error',
+             issue_started_at: now - 300, last_issue_at: now - 280, recovered_at: now - 277},
+        docker:{status:'partial', degraded:true, stale:false, reason:'command_timeout',
+                last_issue_reason:'command_timeout', last_issue_at: now - 20},
+      },
+    }],
+  };
+  return {total:0, events:[]};
+};
+(async () => {
+  await loadDiagnostics();
+  assert.match($('diag-summary').textContent, /近 24h 采集缺口事件 0 条 · 采集抖动\\/异常记录 2 条/);
+  assert.match($('diag-matrix').innerHTML, /node&lt;1&gt;/);
+  assert.match($('diag-matrix').innerHTML, /近 24h 已恢复：SSH · 日志读取异常 · 持续 23 秒/);
+  assert.match($('diag-matrix').innerHTML, /当前异常：Docker · 采集超时/);
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        subprocess.run(["node", "-e", script], check=True)
+
 
 class AgentReliabilityFixTests(unittest.TestCase):
     def test_post_ingest_reuses_ssl_context(self):
