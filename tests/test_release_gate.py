@@ -16,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 HUB_DIR = REPO_ROOT / "secwatch-hub"
@@ -171,3 +172,18 @@ class ReleaseGateTests(unittest.TestCase):
             self.addCleanup(store.close)
             row = store.get_event(5)
             self.assertEqual((row["id"], row["presence_state"], row["first_raw"]), (5, "unknown", None))
+
+    def test_default_event_retention_days(self):
+        with mock.patch.dict(os.environ, {}, clear=True):
+            cfg = app.load_config()
+        self.assertEqual(
+            (cfg.retention_high_days, cfg.retention_medium_days, cfg.retention_info_days),
+            (30, 14, 7),
+        )
+        env_example = (HUB_DIR / ".env.example").read_text(encoding="utf-8")
+        for expected in (
+            "SECWATCH_RETENTION_HIGH_DAYS=30",
+            "SECWATCH_RETENTION_MEDIUM_DAYS=14",
+            "SECWATCH_RETENTION_INFO_DAYS=7",
+        ):
+            self.assertIn(expected, env_example)

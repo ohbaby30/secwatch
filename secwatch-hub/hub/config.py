@@ -8,7 +8,7 @@ import os
 import re
 
 
-HUB_VERSION = "3.0.7"
+HUB_VERSION = "3.0.8"
 TELEGRAM_TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]{20,}")
 
 
@@ -106,9 +106,9 @@ def load_config() -> HubConfig:
         trust_proxy=_env_bool("SECWATCH_TRUST_PROXY", True),
         secure_cookie=_env_bool("SECWATCH_SECURE_COOKIE", True),
         offline_seconds=_env_int("SECWATCH_OFFLINE_SECONDS", 90, minimum=15),
-        retention_high_days=_env_int("SECWATCH_RETENTION_HIGH_DAYS", 90, minimum=1),
-        retention_medium_days=_env_int("SECWATCH_RETENTION_MEDIUM_DAYS", 30, minimum=1),
-        retention_info_days=_env_int("SECWATCH_RETENTION_INFO_DAYS", 14, minimum=1),
+        retention_high_days=_env_int("SECWATCH_RETENTION_HIGH_DAYS", 30, minimum=1),
+        retention_medium_days=_env_int("SECWATCH_RETENTION_MEDIUM_DAYS", 14, minimum=1),
+        retention_info_days=_env_int("SECWATCH_RETENTION_INFO_DAYS", 7, minimum=1),
         geoip_enabled=_env_bool("SECWATCH_GEOIP_ENABLED", True),
         geoip_endpoint=os.environ.get(
             "SECWATCH_GEOIP_ENDPOINT",

@@ -138,7 +138,7 @@ Compose 默认使用 `ghcr.io/ohbaby30/secwatch-hub:latest`。需要固定版本
 
 - **Telegram** 使用出站长轮询。可用 `/status`、`/pending` 查询状态与待处理事件。群聊默认仅允许查询，开放处理权限前请配置允许的用户 ID。
 - **Webhook** 与 Telegram 独立重试。私网地址默认关闭，按需设置 `SECWATCH_ALLOW_PRIVATE_WEBHOOK=1`。回环、链路本地和云元数据等受限目标仍会被拒绝。
-- **数据保留** 默认高危及严重事件 90 天、中危 30 天、信息记录 14 天。查询公网 IP 归属地时会访问外部服务，可用 `SECWATCH_GEOIP_ENABLED=false` 关闭。
+- **数据保留** 默认高危及严重事件 30 天、中危 14 天、信息记录 7 天。查询公网 IP 归属地时会访问外部服务，可用 `SECWATCH_GEOIP_ENABLED=false` 关闭。
 
 ## 账号救援
 
