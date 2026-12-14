@@ -281,6 +281,12 @@ def attempt_login(
     rc_hash = hash_recovery_code(recovery_code)
     if not allowed and not recovery_code.strip():
         return locked(retry_after)
+    ch_reservation = None
+    challenge_committed = False
+    if not totp_input.strip() and not recovery_code.strip():
+        ch_retry, ch_reservation = db.reserve_totp_challenge(ip, username, int(time.time()))
+        if ch_retry > 0:
+            return locked(ch_retry)
     valid_rc = bool(rc_hash and totp_user and db.has_unused_recovery_code(user["id"], rc_hash))
     rc_reason = "rc_fail:" + rc_hash[:16]
     lockout_failures = 0
@@ -315,6 +321,7 @@ def attempt_login(
         }
 
     def finish_login() -> Dict[str, Any]:
+        nonlocal challenge_committed
         if valid_rc:
             if not db.has_unused_recovery_code(user["id"], rc_hash):
                 return failed("invalid_recovery_code", "恢复码无效或已使用", totp_required=True)
@@ -347,6 +354,17 @@ def attempt_login(
                 if not recovery_code_hash or not db.has_unused_recovery_code(user["id"], recovery_code_hash):
                     return failed("invalid_recovery_code", "恢复码无效或已使用", totp_required=True)
                 used_recovery = True
+            elif not totp_input.strip():
+                challenge_committed = True
+                return {
+                    "ok": False,
+                    "token": None,
+                    "error": "请输入两步验证码",
+                    "status": 401,
+                    "totp_required": True,
+                    "is_new_ip": False,
+                    "via_recovery": False,
+                }
             else:
                 matched_step = match_totp_step(user["totp_secret"], totp_input)
                 if matched_step is None:
@@ -376,6 +394,7 @@ def attempt_login(
             ip, success=True, username=username, user_agent=user_agent,
             reason="ok_recovery" if used_recovery else "ok",
         )
+        db.clear_totp_challenge(ip, username)
 
         return {
             "ok": True,
@@ -388,20 +407,23 @@ def attempt_login(
         }
 
     # Serialize only genuine recovery attempts, without holding SQLite during PBKDF2.
-    with db.recovery_verify_lock if valid_rc else nullcontext():
-        # A competing login or rebind may have consumed the code while we waited.
-        if valid_rc and not db.has_unused_recovery_code(user["id"], rc_hash):
-            if not allowed:
-                return locked(retry_after)
-            valid_rc = False
-        if valid_rc:
-            remaining = db.recovery_retry_after(user["id"], rc_reason, int(time.time()))
-            if remaining:
-                return locked(remaining)
-        password_ok = verify_password(password, user["password_hash"] if user else DUMMY_PASSWORD_HASH)
-        account_id = user["id"] if user and password_ok and user["totp_enabled"] else None
-        with db.tx(immediate=True):
-            result = finish_login()
+    try:
+        with db.recovery_verify_lock if valid_rc else nullcontext():
+            # A competing login or rebind may have consumed the code while we waited.
+            if valid_rc and not db.has_unused_recovery_code(user["id"], rc_hash):
+                if not allowed:
+                    return locked(retry_after)
+                valid_rc = False
+            if valid_rc:
+                remaining = db.recovery_retry_after(user["id"], rc_reason, int(time.time()))
+                if remaining:
+                    return locked(remaining)
+            password_ok = verify_password(password, user["password_hash"] if user else DUMMY_PASSWORD_HASH)
+            account_id = user["id"] if user and password_ok and user["totp_enabled"] else None
+            with db.tx(immediate=True):
+                result = finish_login()
+    finally:
+        db.finish_totp_challenge(ch_reservation, commit=challenge_committed, now=int(time.time()))
     if lockout_failures and on_lockout is not None:
         on_lockout(ip, lockout_failures)
     return result

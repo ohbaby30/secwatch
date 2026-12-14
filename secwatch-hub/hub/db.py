@@ -299,6 +299,9 @@ class Database:
         self._lock = threading.RLock()
         self._analytics_sem = threading.BoundedSemaphore(2)
         self._analytics_cache_lock = threading.Lock()
+        self._totp_challenge_lock = threading.Lock()
+        self._totp_challenge_ip: OrderedDict[Tuple[str, str], List[Any]] = OrderedDict()
+        self._totp_challenge_user: OrderedDict[str, List[Any]] = OrderedDict()
         self._cache_generation = 0
         self._invalidate_pending = False
         self._after_commit = []
@@ -692,8 +695,10 @@ class Database:
     def complete_recovery_totp_rebind(
         self, user_id: int, new_secret: str, new_code_hashes: List[str], *, auth_version: int,
         session_token_hash: Optional[str] = None, matched_step: int = -1,
+        new_session: Optional[Tuple[str, str, str, int]] = None,
+        username: str = "",
     ) -> bool:
-        """Atomically replace TOTP secret, issue fresh recovery codes, bump auth_version, and revoke all sessions."""
+        """Atomically replace TOTP secret, issue fresh recovery codes, bump auth_version, revoke old sessions, and optionally rotate to a new normal session."""
         now = int(time.time())
         with self.tx(immediate=True) as conn:
             if session_token_hash is not None:
@@ -720,6 +725,20 @@ class Database:
                 [(user_id, h, now) for h in new_code_hashes],
             )
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
+            if new_session is not None:
+                new_token_hash, ip, user_agent, expires_at = new_session
+                conn.execute(
+                    """INSERT INTO sessions(token_hash, user_id, ip, user_agent, created_at, expires_at, via_recovery)
+                       VALUES (?, ?, ?, ?, ?, ?, 0)""",
+                    (new_token_hash, user_id, str(ip or "")[:64], str(user_agent or "")[:256], now, expires_at),
+                )
+                clean_user = str(username or "").strip()[:80]
+                norm_user = normalize_login_username(username)
+                conn.execute(
+                    """INSERT INTO login_attempts(ip, ts, success, username, username_norm, user_agent, reason, account_id)
+                       VALUES (?, ?, 1, ?, ?, ?, 'ok_recovery_rebind', ?)""",
+                    (str(ip or "")[:64], now, clean_user, norm_user, str(user_agent or "")[:256], user_id),
+                )
             return True
 
     def count_users(self) -> int:
@@ -899,7 +918,11 @@ class Database:
                     "success": bool(r["success"]),
                     "username": r["username"] or "",
                     "user_agent": r["user_agent"] or "",
-                    "reason": "recovery_auth_failed" if (r["reason"] or "").startswith("rc_fail:") else r["reason"] or "",
+                    "reason": (
+                        "recovery_auth_failed" if (r["reason"] or "").startswith("rc_fail:")
+                        else "rebind_bad_password" if (r["reason"] or "").startswith("rebind_fail:")
+                        else r["reason"] or ""
+                    ),
                     "geo": geo,
                 })
             return out
@@ -1021,6 +1044,144 @@ class Database:
                 ).fetchone()
         return last + duration if count == limit and last - first < window else 0
 
+    @staticmethod
+    def _unpack_challenge_bucket(raw: Any, cutoff: int) -> Tuple[List[int], int]:
+        if isinstance(raw, list) and len(raw) == 2 and isinstance(raw[0], list) and isinstance(raw[1], int):
+            return [t for t in raw[0] if t > cutoff], max(0, raw[1])
+        if isinstance(raw, list):
+            return [t for t in raw if isinstance(t, int) and t > cutoff], 0
+        return [], 0
+
+    @staticmethod
+    def _evict_challenge_store(store: OrderedDict, max_keys: int = 256) -> None:
+        if len(store) <= max_keys:
+            return
+        for k in list(store.keys()):
+            if len(store) <= max_keys:
+                break
+            entry = store.get(k)
+            inflight = entry[1] if isinstance(entry, list) and len(entry) == 2 and isinstance(entry[1], int) else 0
+            if inflight == 0:
+                store.pop(k, None)
+
+    def reserve_totp_challenge(
+        self, ip: str, username: str, now: int, *,
+        window: int = 60, ip_limit: int = 10, user_limit: int = 20,
+    ) -> Tuple[int, Optional[Tuple[Tuple[str, str], str]]]:
+        """Atomically reserve one slot for an uncompleted empty-TOTP challenge across concurrent requests."""
+        ip_key = (str(ip or "").strip()[:64], normalize_login_username(username))
+        user_key = ip_key[1]
+        if not user_key:
+            return 0, None
+        cutoff = now - window
+        with self._totp_challenge_lock:
+            retry = 0
+            for store, key, limit in (
+                (self._totp_challenge_ip, ip_key, ip_limit),
+                (self._totp_challenge_user, user_key, user_limit),
+            ):
+                if limit <= 0:
+                    continue
+                kept, inflight = self._unpack_challenge_bucket(store.get(key), cutoff)
+                if kept or inflight:
+                    store[key] = [kept, inflight]
+                    store.move_to_end(key)
+                else:
+                    store.pop(key, None)
+                if len(kept) + inflight >= limit:
+                    if len(kept) >= limit:
+                        retry = max(retry, kept[-limit] + window - now)
+                    else:
+                        retry = max(retry, 1)
+            if retry > 0:
+                return retry, None
+            for store, key in ((self._totp_challenge_ip, ip_key), (self._totp_challenge_user, user_key)):
+                kept, inflight = self._unpack_challenge_bucket(store.get(key), cutoff)
+                store[key] = [kept, inflight + 1]
+                store.move_to_end(key)
+                self._evict_challenge_store(store)
+            return 0, (ip_key, user_key)
+
+    def finish_totp_challenge(
+        self, reservation: Optional[Tuple[Tuple[str, str], str]], *,
+        commit: bool, now: int, window: int = 60,
+    ) -> None:
+        """Release an in-flight challenge slot and optionally record a completed challenge timestamp."""
+        if reservation is None:
+            return
+        ip_key, user_key = reservation
+        cutoff = now - window
+        with self._totp_challenge_lock:
+            for store, key in ((self._totp_challenge_ip, ip_key), (self._totp_challenge_user, user_key)):
+                kept, inflight = self._unpack_challenge_bucket(store.get(key), cutoff)
+                new_inflight = max(0, inflight - 1)
+                if commit:
+                    kept.append(now)
+                    kept = kept[-64:]
+                if kept or new_inflight:
+                    store[key] = [kept, new_inflight]
+                    store.move_to_end(key)
+                    self._evict_challenge_store(store)
+                else:
+                    store.pop(key, None)
+
+    def totp_challenge_retry_after(
+        self, ip: str, username: str, now: int, *,
+        window: int = 60, ip_limit: int = 10, user_limit: int = 20,
+    ) -> int:
+        """Bounded in-memory limiter for uncompleted empty-TOTP 2FA challenges."""
+        ip_key = (str(ip or "").strip()[:64], normalize_login_username(username))
+        user_key = ip_key[1]
+        if not user_key:
+            return 0
+        cutoff = now - window
+        with self._totp_challenge_lock:
+            retry = 0
+            for store, key, limit in (
+                (self._totp_challenge_ip, ip_key, ip_limit),
+                (self._totp_challenge_user, user_key, user_limit),
+            ):
+                if limit <= 0:
+                    continue
+                kept, inflight = self._unpack_challenge_bucket(store.get(key), cutoff)
+                if kept or inflight:
+                    store[key] = [kept, inflight]
+                    store.move_to_end(key)
+                    if len(kept) + inflight >= limit:
+                        retry = max(retry, (kept[-limit] + window - now) if len(kept) >= limit else 1)
+                else:
+                    store.pop(key, None)
+            return retry
+
+    def record_totp_challenge(self, ip: str, username: str, now: int, *, window: int = 60) -> None:
+        """Record one normal empty-TOTP challenge without polluting login_attempts."""
+        ip_key = (str(ip or "").strip()[:64], normalize_login_username(username))
+        user_key = ip_key[1]
+        if not user_key:
+            return
+        cutoff = now - window
+        with self._totp_challenge_lock:
+            for store, key in ((self._totp_challenge_ip, ip_key), (self._totp_challenge_user, user_key)):
+                kept, inflight = self._unpack_challenge_bucket(store.get(key), cutoff)
+                kept.append(now)
+                store[key] = [kept[-64:], inflight]
+                store.move_to_end(key)
+                self._evict_challenge_store(store)
+
+    def clear_totp_challenge(self, ip: str, username: str) -> None:
+        """Clear challenge timestamps after a legitimate login completes without losing active inflight counts."""
+        ip_key = (str(ip or "").strip()[:64], normalize_login_username(username))
+        user_key = ip_key[1]
+        if not user_key:
+            return
+        with self._totp_challenge_lock:
+            for store, key in ((self._totp_challenge_ip, ip_key), (self._totp_challenge_user, user_key)):
+                entry = store.get(key)
+                if isinstance(entry, list) and len(entry) == 2 and isinstance(entry[1], int) and entry[1] > 0:
+                    store[key] = [[], entry[1]]
+                else:
+                    store.pop(key, None)
+
     def recovery_retry_after(self, user_id: int, reason: str, now: int) -> int:
         """Five wrong passwords per account or recovery code in 15 minutes."""
         with self._lock:
@@ -1033,6 +1194,26 @@ class Database:
                 ).fetchone()
                 if row:
                     retry = max(retry, int(row["ts"]) + 900 - now)
+            return retry
+
+    def rebind_retry_after(
+        self, user_id: int, session_reason: str, limit: int, window: int, duration: int, now: int,
+    ) -> int:
+        """Dedicated fixed-deadline failure budget for recovery-rebind password checks."""
+        if limit <= 0:
+            return 0
+        with self._lock:
+            retry = 0
+            for where, value in (("account_id = ?", user_id), ("reason = ?", session_reason)):
+                first, last, count = self._conn.execute(
+                    f"""SELECT MIN(ts), MAX(ts), COUNT(*) FROM (
+                        SELECT ts FROM login_attempts
+                        WHERE success = 0 AND reason GLOB 'rebind_fail:*' AND {where} AND ts > ?
+                        ORDER BY ts DESC LIMIT ?)""",
+                    (value, now - window - duration, limit),
+                ).fetchone()
+                if count == limit and last - first < window and last + duration > now:
+                    retry = max(retry, int(last) + duration - now)
             return retry
 
     def count_recent_login_failures(self, ip: str, since_ts: int, *, account_id: Optional[int] = None) -> int:

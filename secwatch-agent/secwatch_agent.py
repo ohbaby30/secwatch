@@ -3,6 +3,7 @@
 
 from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import errno
 import fcntl
@@ -27,13 +28,13 @@ import sys
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 import urllib.error
 import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "3.0.3"
+AGENT_VERSION = "3.0.6"
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
 MAX_FIM_SCAN_BYTES = 8 * 1024 * 1024
@@ -145,10 +146,10 @@ def parse_critical_ports(raw: str) -> Tuple[Tuple[str, int], ...]:
     seen: Set[Tuple[str, int]] = set()
     result: List[Tuple[str, int]] = []
     for item in (raw or "").split(","):
-        token = item.strip().lower()
-        if not token or "/" not in token:
+        port_spec = item.strip().lower()
+        if not port_spec or "/" not in port_spec:
             continue
-        proto, port_s = token.split("/", 1)
+        proto, port_s = port_spec.split("/", 1)
         proto = proto.strip()
         port_s = port_s.strip()
         if proto not in ("tcp", "udp") or not port_s.isdigit():
@@ -216,7 +217,7 @@ class AgentConfig:
             insecure_tls=os.environ.get("SECWATCH_INSECURE_TLS", "").lower() in {"1", "true", "yes"},
             once=os.environ.get("SECWATCH_ONCE", "").lower() in {"1", "true", "yes"},
             svc_min_scans=max(1, min(20, int(os.environ.get("SECWATCH_SVC_MIN_SCANS", "2") or "2"))),
-            allow_http=os.environ.get("SECWATCH_ALLOW_HTTP", "").strip().lower() in {"1", "true", "yes"},
+            allow_http=os.environ.get("SECWATCH_ALLOW_HTTP") == "1",
         )
 
 
@@ -541,34 +542,341 @@ def redact_fields(value: Any, node_secret: str = "") -> Any:
 
 
 SUDO_FAIL_ESCALATION_WINDOW = 300
+SUDO_FAIL_RETENTION_WINDOW = 1800
+SUDO_DEDUP_RETENTION_SECONDS = 1800
+MAX_SUDO_DEDUP_ENTRIES = 256
+# A default collection tick can contain 2,000 records. Retain compact identities
+# for overflow, without retaining usernames, messages or raw journal cursors.
+MAX_SUDO_OVERFLOW_IDS = 2048
+SUDO_CROSS_SOURCE_SKEW_SECONDS = 1
+SUDO_FAIL_FUTURE_SKEW = 300
 SUDO_FAIL_ESCALATION_THRESHOLD = 3
 MAX_SUDO_FAIL_ACTORS = 64
 MAX_SUDO_FAIL_TIMESTAMPS = 20
 
+_RE_RFC3339_PREFIX = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:?\d{2})\s+"
+)
+_RE_BSD_SYSLOG_PREFIX = re.compile(
+    r"^(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(\d{1,2})\s+(\d{2}):(\d{2}):(\d{2})\s+"
+)
+_SYSLOG_MONTHS = {
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+}
+_RE_SUDO_IDENT_PREFIX = re.compile(r"\bsudo(?:\[\d+\])?:\s*")
 
-def _record_sudo_failure(
-    sudo_fail_state: Dict[str, List[int]],
-    actor: str,
-    ts: int,
-) -> int:
-    """Record a sudo failure timestamp within the rolling 5-minute window and return recent count."""
-    cutoff = ts - SUDO_FAIL_ESCALATION_WINDOW
-    for key in list(sudo_fail_state.keys()):
-        raw_list = sudo_fail_state.get(key)
-        kept = [int(t) for t in raw_list if isinstance(t, (int, float)) and int(t) > cutoff] if isinstance(raw_list, list) else []
-        if kept:
-            sudo_fail_state[key] = kept[-MAX_SUDO_FAIL_TIMESTAMPS:]
-        else:
-            del sudo_fail_state[key]
-    actor_key = str(actor or "unknown")[:64]
-    if actor_key not in sudo_fail_state and len(sudo_fail_state) >= MAX_SUDO_FAIL_ACTORS:
-        oldest_key = min(sudo_fail_state, key=lambda k: sudo_fail_state[k][-1])
-        del sudo_fail_state[oldest_key]
-    entries = sudo_fail_state.setdefault(actor_key, [])
-    entries.append(int(ts))
+
+def _journal_event_ts(item: Dict[str, Any], now: int) -> Optional[int]:
+    """Parse trusted journald __REALTIME_TIMESTAMP (microseconds) to epoch seconds."""
+    raw_us = item.get("__REALTIME_TIMESTAMP")
+    if raw_us is None or isinstance(raw_us, bool):
+        return None
+    try:
+        us = int(raw_us)
+    except (TypeError, ValueError):
+        return None
+    if us <= 0:
+        return None
+    ev_ts = us // 1_000_000
+    if ev_ts <= 0 or ev_ts > now + SUDO_FAIL_FUTURE_SKEW:
+        return None
+    return ev_ts
+
+
+def _parse_syslog_line_ts(line: str, now: int) -> Tuple[Optional[int], bool]:
+    """Return (event_ts, has_prefix) for RFC 3339 or BSD syslog lines (Python 3.8 compatible)."""
+    m_iso = _RE_RFC3339_PREFIX.match(line)
+    if m_iso:
+        year_s, month_s, day_s, hour_s, min_s, sec_s, tz_raw = m_iso.groups()
+        try:
+            if tz_raw == "Z":
+                tz_obj = timezone.utc
+            else:
+                tz_clean = tz_raw.replace(":", "")
+                sign = 1 if tz_clean[0] == "+" else -1
+                tz_h = int(tz_clean[1:3])
+                tz_m = int(tz_clean[3:5])
+                if not (0 <= tz_h <= 23 and 0 <= tz_m <= 59):
+                    return None, True
+                tz_obj = timezone(timedelta(hours=sign * tz_h, minutes=sign * tz_m))
+            dt = datetime(
+                int(year_s), int(month_s), int(day_s),
+                int(hour_s), int(min_s), int(sec_s), tzinfo=tz_obj,
+            )
+            ev_ts = int(dt.timestamp())
+        except (ValueError, OverflowError, OSError):
+            return None, True
+        if ev_ts <= 0 or ev_ts > now + SUDO_FAIL_FUTURE_SKEW:
+            return None, True
+        return ev_ts, True
+
+    m_bsd = _RE_BSD_SYSLOG_PREFIX.match(line)
+    if m_bsd:
+        mon_str, day_s, hour_s, min_s, sec_s = m_bsd.groups()
+        month = _SYSLOG_MONTHS[mon_str]
+        day = int(day_s)
+        hour = int(hour_s)
+        minute = int(min_s)
+        second = int(sec_s)
+        now_lt = time.localtime(now)
+        year = now_lt.tm_year
+        candidates = (year, year - 1) if (month == 2 and day == 29) else (year,)
+        dt_valid = None
+        ev_ts = 0
+        for cand_year in candidates:
+            try:
+                dt_valid = datetime(cand_year, month, day, hour, minute, second)
+                ev_ts = int(time.mktime((cand_year, month, day, hour, minute, second, 0, 0, -1)))
+                break
+            except (ValueError, OverflowError, OSError):
+                dt_valid = None
+        if dt_valid is None:
+            return None, True
+        if ev_ts > now + SUDO_FAIL_FUTURE_SKEW:
+            # Handle Dec -> Jan year rollover with strict calendar validation.
+            try:
+                datetime(dt_valid.year - 1, month, day, hour, minute, second)
+                ev_ts = int(time.mktime((dt_valid.year - 1, month, day, hour, minute, second, 0, 0, -1)))
+            except (ValueError, OverflowError, OSError):
+                return None, True
+        if ev_ts <= 0 or ev_ts > now + SUDO_FAIL_FUTURE_SKEW:
+            return None, True
+        return ev_ts, True
+
+    return None, False
+
+
+def _sudo_failure_body_fp(actor: str, line: str) -> str:
+    """Compute a canonical body fingerprint independent of timestamp for ±1s cross-source dedup."""
+    m = _RE_SUDO_IDENT_PREFIX.search(line)
+    body = line[m.end():] if m else line
+    body = " ".join(redact_node_secret(body).split())
+    payload = f"{actor}|{body}".encode("utf-8", errors="replace")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def _normalize_sudo_entries(raw_list: Any, cutoff: int) -> List[Dict[str, Any]]:
+    """Normalize legacy integer timestamps or v3.0.6 dict entries within retention window."""
+    if not isinstance(raw_list, list):
+        return []
+    out: List[Dict[str, Any]] = []
+    for item in raw_list:
+        if isinstance(item, dict):
+            raw_ts = item.get("ts")
+            if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+                continue
+            t_val = int(raw_ts)
+            if t_val <= cutoff:
+                continue
+            srcs = item.get("srcs")
+            clean_srcs = [str(s)[:32] for s in srcs if isinstance(s, str) and s] if isinstance(srcs, list) else []
+            entry: Dict[str, Any] = {
+                "ts": t_val,
+                "fp": str(item.get("fp") or "")[:16],
+                "cur": str(item.get("cur") or "")[:16],
+                "srcs": clean_srcs[:4],
+            }
+            if item.get("legacy") is True:
+                entry["legacy"] = True
+            out.append(entry)
+        elif not isinstance(item, bool) and isinstance(item, (int, float)):
+            t_val = int(item)
+            if t_val > cutoff:
+                out.append({"ts": t_val, "fp": "", "cur": "", "srcs": [], "legacy": True})
+    out.sort(key=lambda e: e["ts"])
+    return out[-MAX_SUDO_FAIL_TIMESTAMPS:]
+
+
+def _normalize_sudo_dedup(raw_dedup: Any, cutoff: int) -> Dict[str, Any]:
+    """Restore the previous batch, including compact overflow identities."""
+    if not isinstance(raw_dedup, dict):
+        raw_dedup = {}
+    raw_entries = raw_dedup.get("entries")
+    entries: List[Dict[str, Any]] = []
+    if isinstance(raw_entries, list):
+        for item in raw_entries:
+            if not isinstance(item, dict):
+                continue
+            raw_ts = item.get("ts")
+            if isinstance(raw_ts, bool) or not isinstance(raw_ts, (int, float)):
+                continue
+            t_val = int(raw_ts)
+            if t_val <= cutoff:
+                continue
+            srcs = item.get("srcs")
+            clean_srcs = [str(s)[:32] for s in srcs if isinstance(s, str) and s] if isinstance(srcs, list) else []
+            file_ts = item.get("file_ts")
+            entries.append({
+                "ts": t_val,
+                "actor": str(item.get("actor") or "unknown")[:64],
+                "bfp": str(item.get("bfp") or "")[:16],
+                "cur": str(item.get("cur") or "")[:16],
+                "srcs": clean_srcs[:4],
+                "file_ts": file_ts if isinstance(file_ts, int) else t_val,
+            })
+    older = []
+    overflow = raw_dedup.get("overflow")
+    if isinstance(overflow, list):
+        for row in overflow[-MAX_SUDO_OVERFLOW_IDS:]:
+            if not isinstance(row, list) or len(row) != 5:
+                continue
+            ts, bfp, cur, mask, file_ts = row
+            if (not isinstance(ts, int) or ts <= cutoff or not isinstance(bfp, str)
+                    or not isinstance(cur, str) or not isinstance(file_ts, int)
+                    or not isinstance(mask, int) or mask not in (1, 2, 3)):
+                continue
+            sources = [name for bit, name in ((1, "journald"), (2, "/var/log/auth.log")) if mask & bit]
+            older.append({"ts": ts, "bfp": bfp[:16], "cur": cur[:16], "srcs": sources, "file_ts": file_ts})
+    # Older rows must precede newer rows with the same timestamp.
+    entries = older + entries
+    entries.sort(key=lambda e: e["ts"])
+    lost = {}
+    raw_lost = raw_dedup.get("lost")
+    if isinstance(raw_lost, dict):
+        for key, ts in raw_lost.items():
+            if isinstance(key, str) and len(key) == 17 and isinstance(ts, int) and ts > cutoff:
+                lost[key] = ts
+    return {"entries": entries, "lost": lost}
+
+
+def _save_sudo_dedup(state: dict, entries: List[dict], lost: dict, cutoff: int) -> None:
+    entries = sorted((e for e in entries if e["ts"] > cutoff), key=lambda e: e["ts"])
+    overflow = entries[:-MAX_SUDO_DEDUP_ENTRIES]
+    for e in overflow[:-MAX_SUDO_OVERFLOW_IDS]:
+        for name in e["srcs"]:
+            key = ("j" if name == "journald" else "f") + e["bfp"]
+            lost[key] = max(e["ts"], lost.get(key, 0))
+    compact = []
+    for e in overflow[-MAX_SUDO_OVERFLOW_IDS:]:
+        mask = int("journald" in e["srcs"]) | (2 if "/var/log/auth.log" in e["srcs"] else 0)
+        if mask:
+            compact.append([e["ts"], e["bfp"], e["cur"], mask, e.get("file_ts", e["ts"])])
+    state.clear()
+    state.update(entries=entries[-MAX_SUDO_DEDUP_ENTRIES:], overflow=compact,
+                 lost=dict(heapq.nlargest(MAX_SUDO_DEDUP_ENTRIES, lost.items(), key=lambda pair: pair[1])))
+
+
+def _record_sudo_failure(stats: Dict[str, List[Any]], actor: str, item: dict) -> int:
+    """Count in arrival order, using event times for the rolling window."""
+    if actor not in stats and len(stats) >= MAX_SUDO_FAIL_ACTORS:
+        oldest = min(stats, key=lambda key: stats[key][-1]["ts"])
+        del stats[oldest]
+    entries = stats.setdefault(actor, [])
+    ev_ts = item["ts"]
+    entries.append(item)
+    entries.sort(key=lambda e: e["ts"])
     if len(entries) > MAX_SUDO_FAIL_TIMESTAMPS:
         del entries[:-MAX_SUDO_FAIL_TIMESTAMPS]
-    return len(entries)
+
+    times = [e["ts"] for e in entries]
+    max_count = 0
+    for t_end in times:
+        if ev_ts <= t_end < ev_ts + SUDO_FAIL_ESCALATION_WINDOW:
+            win_start = t_end - SUDO_FAIL_ESCALATION_WINDOW
+            cnt = sum(1 for t in times if win_start < t <= t_end)
+            if cnt > max_count:
+                max_count = cnt
+    return max_count
+
+
+def _apply_sudo_batch(
+    events: List[Dict[str, Any]], pending: List[Tuple[int, str, str]],
+    stats: Dict[str, List[Any]], dedup: Dict[str, Any],
+    now: int, source: str, recovered: bool,
+) -> None:
+    """Match a batch against prior observations before counting any new failures."""
+    if not pending:
+        return
+    source = source[:32]
+    anchor = max(now, max(events[i]["ts"] for i, _, _ in pending))
+    for actor in list(stats):
+        kept = _normalize_sudo_entries(stats[actor], anchor - SUDO_FAIL_RETENTION_WINDOW)
+        if kept:
+            stats[actor] = kept
+        else:
+            del stats[actor]
+
+    cutoff = anchor - SUDO_DEDUP_RETENTION_SECONDS
+    previous = _normalize_sudo_dedup(dedup, cutoff)
+    entries = previous["entries"]
+    cursors = {e["cur"] for e in entries if e["cur"]}
+    cross = defaultdict(deque)
+    same = Counter()
+    for e in entries:
+        if source in e["srcs"]:
+            observed = e["file_ts"] if source == "/var/log/auth.log" else e["ts"]
+            same[e["bfp"], observed] += 1
+        elif source and e["srcs"]:
+            # The body fingerprint includes the actor. Each observation is used once.
+            cross[e["bfp"]].append(e)
+    legacy = {key: deque(e for e in items if e.get("legacy")) for key, items in stats.items()}
+    duplicates: Set[int] = set()
+    fresh = {}
+    # Both sides sorted by event time: take the earliest feasible counterpart.
+    # A nearest-first match can steal the only match for the next adjacent second.
+    for i, bfp, cursor in sorted(pending, key=lambda x: events[x[0]]["ts"]):
+        event = events[i]
+        ts = event["ts"]
+        actor = event["target"][:64]
+        cur = hashlib.sha256(cursor.encode("utf-8", errors="replace")).hexdigest()[:16] if cursor else ""
+        if cur:
+            if cur in cursors:
+                duplicates.add(i)
+                continue
+            cursors.add(cur)
+        elif recovered and source and same[bfp, ts]:
+            same[bfp, ts] -= 1
+            duplicates.add(i)
+            continue
+        candidates = cross[bfp]
+        while candidates and candidates[0]["ts"] < ts - SUDO_CROSS_SOURCE_SKEW_SECONDS:
+            candidates.popleft()
+        if candidates and candidates[0]["ts"] <= ts + SUDO_CROSS_SOURCE_SKEW_SECONDS:
+            match = candidates.popleft()
+            match["srcs"].append(source)
+            if source == "/var/log/auth.log":
+                match["file_ts"] = ts
+            if cur:
+                match["cur"] = cur
+            duplicates.add(i)
+            continue
+
+        # A timestamp alone cannot prove duplication. Beyond both identity
+        # limits, keep ambiguous replay evidence but don't count it toward high.
+        own, other = ("j", "f") if source == "journald" else ("f", "j")
+        lost = previous["lost"]
+        possible_replay = recovered and ts <= lost.get(own + bfp, 0)
+        possible_mirror = other + bfp in lost and ts <= lost[other + bfp] + SUDO_CROSS_SOURCE_SKEW_SECONDS
+        if ts <= cutoff or possible_replay or possible_mirror:
+            event["raw"]["dedup_uncertain"] = True
+            continue
+        sources = [source] if source else []
+        item = {"ts": ts, "fp": bfp, "cur": cur, "srcs": sources}
+        entries.append({"ts": ts, "actor": actor, "bfp": bfp, "cur": cur, "srcs": sources})
+        old = legacy.get(actor)
+        while old and old[0]["ts"] < ts - SUDO_CROSS_SOURCE_SKEW_SECONDS:
+            old.popleft()
+        if (recovered or source) and old and old[0]["ts"] <= ts + SUDO_CROSS_SOURCE_SKEW_SECONDS:
+            match = old.popleft()
+            match.clear()
+            match.update(item)
+            duplicates.add(i)
+        else:
+            fresh[i] = item
+
+    _save_sudo_dedup(dedup, entries, previous["lost"], cutoff)
+    for i, _, _ in pending:
+        if i not in fresh:
+            continue
+        event = events[i]
+        count = _record_sudo_failure(stats, event["target"][:64], fresh[i])
+        if count >= SUDO_FAIL_ESCALATION_THRESHOLD:
+            event["severity"] = "high"
+            event["raw"]["recent_fail_count"] = count
+            event["summary"] = (event["summary"] + f"（近 5 分钟累计失败 {count} 次）")[:240]
+    if duplicates:
+        events[:] = [event for i, event in enumerate(events) if i not in duplicates]
 
 
 def parse_ssh_auth_lines(
@@ -577,18 +885,32 @@ def parse_ssh_auth_lines(
     *,
     batch_source: str = "",
     issues: Optional[List[str]] = None,
-    sudo_fail_state: Optional[Dict[str, List[int]]] = None,
+    sudo_fail_state: Optional[Dict[str, List[Any]]] = None,
+    sudo_dedup_state: Optional[Dict[str, Any]] = None,
+    recovered: bool = False,
+    line_meta: Optional[Sequence[Tuple[Optional[int], str]]] = None,
 ) -> List[Dict[str, Any]]:
     """Parse SSH/sudo/account log lines into structured events."""
     ts = now or int(time.time())
     events: List[Dict[str, Any]] = []
     ssh_fail_agg: Dict[str, Dict[str, Any]] = {}
-    sudo_failures: Dict[str, List[int]] = sudo_fail_state if sudo_fail_state is not None else {}
+    sudo_failures: Dict[str, List[Any]] = sudo_fail_state if sudo_fail_state is not None else {}
+    sudo_dedup: Dict[str, Any] = sudo_dedup_state if sudo_dedup_state is not None else {}
+    pending_sudo: List[Tuple[int, str, str]] = []
     truncated_stats = False
     seq = 0
 
-    for line in lines:
+    for idx, line in enumerate(lines):
         seq += 1
+        if line_meta is not None and idx < len(line_meta):
+            ev_ts, ev_cursor = line_meta[idx]
+        else:
+            parsed_ts, has_prefix = _parse_syslog_line_ts(line, ts)
+            if has_prefix:
+                ev_ts = parsed_ts
+            else:
+                ev_ts = None if (batch_source or recovered) else ts
+            ev_cursor = ""
         m_acc = RE_SSH_ACCEPT.search(line)
         if m_acc:
             method, user, src_ip, fp = m_acc.groups()
@@ -662,8 +984,8 @@ def parse_ssh_auth_lines(
             pam_body = m_sudo_pam.group(1) or ""
             pam = dict(RE_SUDO_PAM_USER.findall(pam_body))
             actor = pam.get("user") or pam.get("ruser") or pam.get("logname") or "unknown"
-            recent_fails = _record_sudo_failure(sudo_failures, actor, ts)
-            escalated = recent_fails >= SUDO_FAIL_ESCALATION_THRESHOLD
+            if ev_ts is not None:
+                pending_sudo.append((len(events), _sudo_failure_body_fp(actor, line), ev_cursor))
             summary = f"{actor} 使用 sudo 认证失败"
             raw_pam: Dict[str, Any] = {
                 **pam,
@@ -672,13 +994,12 @@ def parse_ssh_auth_lines(
                 "outcome": "auth_failed",
                 "line": redact_node_secret(line)[:400],
             }
-            if escalated:
-                summary += f"（近 5 分钟累计失败 {recent_fails} 次）"
-                raw_pam["recent_fail_count"] = recent_fails
+            if ev_ts is not None:
+                raw_pam["event_ts"] = ev_ts
             events.append({
                 "rule_id": "PRIV-103",
-                "ts": ts,
-                "severity": "high" if escalated else "medium",
+                "ts": ev_ts if ev_ts is not None else ts,
+                "severity": "medium",
                 "category": "privilege",
                 "title": f"sudo 认证失败: {actor}",
                 "summary": summary[:240],
@@ -708,14 +1029,13 @@ def parse_ssh_auth_lines(
                     outcome = "not_in_sudoers" if re.search(
                         r"NOT in sudoers|command not allowed|NOT authorized", result, re.I
                     ) else "auth_failed"
-                    recent_fails = _record_sudo_failure(sudo_failures, actor, ts)
-                    escalated = recent_fails >= SUDO_FAIL_ESCALATION_THRESHOLD
+                    if ev_ts is not None:
+                        pending_sudo.append((len(events), _sudo_failure_body_fp(actor, line), ev_cursor))
                     title = f"sudo 权限/认证失败: {actor}"
                     summary = f"{actor} sudo 认证失败或无权限" + (f"（尝试命令: {cmd}）" if cmd else "")
-                    if escalated:
-                        summary += f"（近 5 分钟累计失败 {recent_fails} 次）"
-                        raw_sudo["recent_fail_count"] = recent_fails
-                    severity = "high" if escalated else "medium"
+                    if ev_ts is not None:
+                        raw_sudo["event_ts"] = ev_ts
+                    severity = "medium"
                 else:
                     outcome = "command"
                     title = f"sudo 提权活动: {actor}"
@@ -724,7 +1044,7 @@ def parse_ssh_auth_lines(
                 raw_sudo["outcome"] = outcome
                 events.append({
                     "rule_id": "PRIV-103",
-                    "ts": ts,
+                    "ts": (ev_ts if ev_ts is not None else ts) if is_fail else ts,
                     "severity": severity,
                     "category": "privilege",
                     "title": title,
@@ -770,6 +1090,8 @@ def parse_ssh_auth_lines(
                 "count": 1,
                 "raw": {"operation": operation, "user": account, "line": redact_node_secret(line)[:400]},
             })
+
+    _apply_sudo_batch(events, pending_sudo, sudo_failures, sudo_dedup, ts, batch_source, recovered)
 
     if truncated_stats and issues is not None and "truncated" not in issues:
         issues.append("truncated")
@@ -990,9 +1312,22 @@ def collect_ssh_auth(state: StateStore, max_lines: int, *, issues=None) -> List[
                         issues.append(code)
             if recovered:
                 events.append(_journal_recovery_event("journald"))
-            lines = filter(None, map(_trusted_auth_line, records))
-            sudo_state = None if recovered else (state.data.setdefault("sudo_fail_ts", {}) if state is not None else None)
-            events.extend(parse_ssh_auth_lines(lines, batch_source="journald", issues=issues, sudo_fail_state=sudo_state))
+            now_ts = int(time.time())
+            trusted_lines: List[str] = []
+            trusted_meta: List[Tuple[Optional[int], str]] = []
+            for item in records:
+                line = _trusted_auth_line(item)
+                if line is not None:
+                    cur = item.get("__CURSOR")
+                    trusted_lines.append(line)
+                    trusted_meta.append((_journal_event_ts(item, now_ts), cur if isinstance(cur, str) else ""))
+            sudo_state = state.data.setdefault("sudo_fail_ts", {}) if state is not None else None
+            sudo_dedup = state.data.setdefault("sudo_seen_dedup", {}) if state is not None else None
+            events.extend(parse_ssh_auth_lines(
+                trusted_lines, now=now_ts, batch_source="journald", issues=issues,
+                sudo_fail_state=sudo_state, sudo_dedup_state=sudo_dedup,
+                recovered=recovered, line_meta=trusted_meta,
+            ))
             return events
 
     # Fallback to /var/log/auth.log
@@ -1025,7 +1360,11 @@ def collect_ssh_auth(state: StateStore, max_lines: int, *, issues=None) -> List[
             "raw": {"limit": max_lines},
         })
     sudo_state = state.data.setdefault("sudo_fail_ts", {}) if state is not None else None
-    events.extend(parse_ssh_auth_lines(lines, batch_source="/var/log/auth.log", issues=issues, sudo_fail_state=sudo_state))
+    sudo_dedup = state.data.setdefault("sudo_seen_dedup", {}) if state is not None else None
+    events.extend(parse_ssh_auth_lines(
+        lines, batch_source="/var/log/auth.log", issues=issues,
+        sudo_fail_state=sudo_state, sudo_dedup_state=sudo_dedup,
+    ))
     return events
 
 

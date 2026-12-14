@@ -561,12 +561,12 @@
       <label for="login-pass">登录密码</label>
       <input id="login-pass" class="input" type="password" autocomplete="current-password" required>
     </div>
-    <div id="login-totp-wrap" class="field hidden">
+    <div id="login-totp-wrap" class="field">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
-        <label for="login-totp" style="margin:0">两步验证码（6 位动态码）</label>
+        <label for="login-totp" style="margin:0">两步验证码（开启 2FA 时填写）</label>
         <button id="btn-use-recovery" class="btn btn-sm" type="button" style="padding:2px 7px;font-size:11px">改用恢复码</button>
       </div>
-      <input id="login-totp" class="input mono" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="输入认证器 6 位数字">
+      <input id="login-totp" class="input mono" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="未开启 2FA 可留空；开启后填 6 位动态码">
     </div>
     <div id="login-recovery-wrap" class="field hidden">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:5px">
@@ -971,7 +971,8 @@
                 <img id="twofa-qr-img" alt="2FA 二维码" style="width:176px;height:176px;border-radius:8px;border:1px solid var(--border);background:#fff;display:block;margin:8px auto 10px" class="hidden">
                 <div id="twofa-qr-hint" class="muted hidden" style="text-align:center;margin:8px 0"></div>
                 <div class="muted" style="text-align:center;margin-bottom:6px">手动密钥: <span id="twofa-secret-txt" class="mono"></span></div>
-                <form id="form-2fa-enable" style="display:flex;gap:8px">
+                <form id="form-2fa-enable" style="display:grid;grid-template-columns:1fr 1fr auto;gap:8px;align-items:center">
+                  <input id="twofa-enable-pw" class="input" type="password" autocomplete="current-password" placeholder="当前密码" required>
                   <input id="twofa-enable-code" class="input mono" type="text" inputmode="numeric" maxlength="6" placeholder="输入 6 位动态码" required>
                   <button class="btn btn-primary btn-sm" type="submit">验证并启用</button>
                 </form>
@@ -1243,11 +1244,12 @@
     $("modal-backdrop").classList.add("hidden");
     $("recovery-rebind-backdrop").classList.add("hidden");
     $("login-recovery-wrap").classList.add("hidden");
+    $("login-totp-wrap").classList.remove("hidden");
     state.currentEvent = null;
     parkTrafficBox(true);
     hideInstallCmd();
     clearTotpSetup();
-    for (const id of ["twofa-dis-pw", "twofa-dis-code", "twofa-regen-pw", "twofa-regen-code", "login-totp", "login-recovery", "rebind-pw", "rebind-code", "n-tg-token", "n-webhook", "pw-old", "pw-new"]) {
+    for (const id of ["twofa-dis-pw", "twofa-dis-code", "twofa-regen-pw", "twofa-regen-code", "twofa-enable-pw", "login-totp", "login-recovery", "rebind-pw", "rebind-code", "n-tg-token", "n-webhook", "pw-old", "pw-new"]) {
       if ($(id)) $(id).value = "";
     }
     $("app-screen").classList.add("hidden");
@@ -2477,6 +2479,7 @@
     $("twofa-setup-box").classList.add("hidden");
     $("twofa-secret-txt").textContent = "";
     $("twofa-enable-code").value = "";
+    if ($("twofa-enable-pw")) $("twofa-enable-pw").value = "";
     $("twofa-qr-img").removeAttribute("src");
     $("twofa-qr-img").classList.add("hidden");
     $("twofa-qr-hint").textContent = "";
@@ -2547,7 +2550,7 @@
       $("login-pass").value = "";
       $("login-totp").value = "";
       $("login-recovery").value = "";
-      $("login-totp-wrap").classList.add("hidden");
+      $("login-totp-wrap").classList.remove("hidden");
       $("login-recovery-wrap").classList.add("hidden");
       if (res && res.via_recovery) {
         showRecoveryRebind();
@@ -2850,10 +2853,12 @@
       const res = await api("/api/auth/2fa/enable", {
         method: "POST",
         body: JSON.stringify({
+          password: $("twofa-enable-pw").value,
           code: $("twofa-enable-code").value.trim(),
           setup_token: state.totpSetupToken,
         }),
       });
+      $("twofa-enable-pw").value = "";
       $("twofa-enable-code").value = "";
       $("modal-backdrop").classList.add("hidden");
       if (Array.isArray(res.recovery_codes) && res.recovery_codes.length) {
@@ -2939,8 +2944,12 @@
       $("rebind-code").value = "";
       $("recovery-rebind-backdrop").classList.add("hidden");
       showRecoveryCodes(res.recovery_codes || [], () => {
-        showLogin();
-        showToast("新 2FA 已绑定，请等待下一组动态码再登录");
+        if (res && res.relogin_required === false) {
+          showApp().then(() => showToast("新 2FA 已绑定，已为您切换至新会话")).catch(() => showLogin());
+        } else {
+          showLogin();
+          showToast("新 2FA 已绑定，请等待下一组动态码再登录");
+        }
       });
     } catch (err) {
       $("rebind-err").textContent = err.message;

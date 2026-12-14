@@ -534,6 +534,11 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
             title = event.get("title") or f"宿主机 CLI 解锁账号: {uname}"
             summary = f"管理员在宿主机通过 CLI 重置了账号 {uname} 的登录失败计数水位（清除活跃计数 {cleared} 条），未删除审计日志。"
             steps = ["确认是否为本人在主控端宿主机执行的账号解锁操作。", "核对该账号同期失败记录，建议为管理员账号开启两步验证（2FA）。"]
+        elif action == "recovery_rebind":
+            uname = _text(raw.get("username")) or "管理员"
+            title = event.get("title") or "管理员完成 2FA 恢复重绑"
+            summary = f"账号 {uname} 已完成两步验证（2FA）恢复重绑，已吊销旧会话并签发新会话与新恢复码。"
+            steps = ["确认是否为本人发起的 2FA 恢复重绑操作。", "请妥善离线保存新生成的一次性恢复码；如非本人操作，立即更换密码并在宿主机检查会话。"]
         elif raw.get("via_recovery") is True:
             title = "管理员使用恢复码登录看板"
             summary = "管理员通过单次恢复码登录看板（受限恢复会话，需重新绑定两步验证）。" + ("该来源 IP 首次出现。" if raw.get("is_new_ip") is True else "")
@@ -542,7 +547,7 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
             summary = "看板管理员登录成功。" + ("该来源 IP 首次出现。" if raw.get("is_new_ip") is True else "")
             steps = ["核对登录时间、来源 IP 和设备。", "若非本人操作，退出陌生会话并更换看板密码。"]
     elif rule == "HUB-901":
-        scope = {"ip": "该来源 IP", "username": "同一账号", "global": "看板全局"}.get(_text(raw.get("scope")), "看板登录")
+        scope = {"ip": "该来源 IP", "username": "同一账号", "global": "看板全局", "recovery_rebind": "恢复重绑流程"}.get(_text(raw.get("scope")), "看板登录")
         summary = f"{scope}累计验证失败 {count} 次，触发了看板自身的登录限制。"
         steps = ["检查是否为自己的设备反复输错密码。", "查看同期看板登录成功记录，核对陌生来源。"]
     elif rule == "NODE-902":
