@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="364" viewBox="0 0 1200 364" role="img" aria-labelledby="title">
+  <title id="title">SecWatch · Linux 多机安全看板</title>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".3">
+      <stop stop-color="#070f21"/><stop offset=".56" stop-color="#0d203d"/><stop offset="1" stop-color="#072c40"/>
+    </linearGradient>
+    <radialGradient id="glow">
+      <stop stop-color="#00dcda" stop-opacity=".42"/><stop offset="1" stop-color="#0574bd" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="glass" x2=".75" y2="1">
+      <stop stop-color="#73fff4"/><stop offset=".4" stop-color="#1485c7"/><stop offset="1" stop-color="#173876"/>
+    </linearGradient>
+    <linearGradient id="rim" x2=".45" y2="1">
+      <stop stop-color="#efffff"/><stop offset=".56" stop-color="#70edff"/><stop offset="1" stop-color="#478bff"/>
+    </linearGradient>
+    <linearGradient id="sweep" x1=".15" y1=".16" x2=".54" y2=".8">
+      <stop stop-color="#32ffe2" stop-opacity="0"/><stop offset="1" stop-color="#32ffe2" stop-opacity=".32"/>
+    </linearGradient>
+    <pattern id="grid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#9de4ff" opacity=".16"/>
+    </pattern>
+    <clipPath id="frame"><rect width="1200" height="364" rx="24"/></clipPath>
+    <g id="signal" fill="#58f8d7">
+      <circle r="19" opacity=".1"/><circle r="11" opacity=".28"/><circle r="5" stroke="#d8fffb" stroke-width="2"/>
+    </g>
+    <path id="shield" d="M0 -98 Q38 -73 83 -66 V-9 Q83 63 0 105 Q-83 63 -83 -9 V-66 Q-38 -73 0 -98Z"/>
+  </defs>
+  <g clip-path="url(#frame)" font-family="Arial, Helvetica, sans-serif">
+    <rect width="1200" height="364" fill="url(#bg)"/>
+    <rect x="480" width="720" height="364" fill="url(#grid)"/>
+    <g transform="translate(894 182)">
+      <circle r="360" fill="url(#glow)"/>
+      <g fill="none" stroke="#7eeafa">
+        <circle r="277" opacity=".15"/><circle r="216" opacity=".32"/>
+        <circle r="206" stroke-width="5" stroke-dasharray="1 8" opacity=".5"/>
+        <circle r="152" opacity=".43"/><circle r="124" opacity=".25"/>
+        <path d="M-310 0H312M0 -190V190M-241 -152L241 152M-241 152L241 -152" opacity=".18"/>
+        <path d="M-195 -93A216 216 0 0 1 -149 -156M195 93A216 216 0 0 1 149 156" stroke-width="4"/>
+      </g>
+      <path d="M0 0L107 -252A274 274 0 0 1 263 -77Z" fill="url(#sweep)"/>
+      <path d="M0 0L265 -78" stroke="#62f7dc" stroke-width="2"/>
+      <use href="#signal" x="207" y="-61"/><use href="#signal" x="-129" y="-81"/>
+      <use href="#signal" x="129" y="81"/><use href="#signal" x="-194" y="95"/>
+      <use href="#shield" fill="#051839" transform="translate(0 10)"/>
+      <use href="#shield" fill="url(#glass)" stroke="url(#rim)" stroke-width="4" stroke-linejoin="round"/>
+      <use href="#shield" fill="#062a55" stroke="#8eefff" stroke-width="1.5" transform="scale(.88)"/>
+      <path d="M0 -86V91Q-72 54 -72 -8V-58Q-35 -64 0 -86" fill="#25afce" opacity=".26"/>
+      <path d="M-55 0H-31L-15 -31L5 31L23 -8L32 0H55" stroke="#87ffea" stroke-width="8" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
+    </g>
+    <path d="M74 78H102" stroke="#59f6d3" stroke-width="4"/>
+    <text x="116" y="84" font-size="17" letter-spacing="3" font-weight="bold" fill="#9ce9fa">LINUX SECURITY MONITORING</text>
+    <text x="67" y="194" font-size="100" font-weight="bold" letter-spacing="-5" fill="#f7fbff">Sec<tspan fill="#69f4d7">Watch</tspan></text>
+    <text x="73" y="259" font-size="33" font-weight="bold" letter-spacing="4" fill="#ecf7ff" font-family="PingFang SC,Microsoft YaHei,Noto Sans CJK SC,sans-serif">多机安全看板</text>
+    <path d="M75 303H424" stroke="#4b91ae" opacity=".6"/><path d="M75 303H148" stroke="#63f2d7" stroke-width="3"/>
+  </g>
+</svg>
