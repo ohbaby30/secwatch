@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import gzip
 import hashlib
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -24,6 +25,9 @@ import time
 from typing import Any, Dict, List, Optional, Tuple
 import unicodedata
 import urllib.parse
+import zlib
+
+from hub import transfer
 
 from hub.auth import (
     RECOVERY_SESSION_TTL_SECONDS,
@@ -167,8 +171,10 @@ class SSEBroker:
         self._lock = threading.Lock()
         self._clients: List["queue.Queue[str]"] = []
 
-    def subscribe(self) -> Optional["queue.Queue[str]"]:
+    def subscribe(self, compact=False) -> Optional["queue.Queue[str]"]:
         q: "queue.Queue[str]" = queue.Queue(maxsize=128)
+        q.compact = compact
+        q.next_heartbeat = 0.0
         with self._lock:
             if len(self._clients) >= self.max_clients:
                 return None
@@ -184,13 +190,28 @@ class SSEBroker:
         msg = f"event: {event_name}\ndata: {json.dumps(payload, allow_nan=False)}\n\n"
         with self._lock:
             clients = list(self._clients)
+        short = msg
+        regular = event_name == "heartbeat" and "ingested" in payload
+        if regular:
+            short = "event: heartbeat\ndata: {}\n\n"
+        elif event_name == "event":
+            notice = {k: payload[k] for k in ("notify", "severity", "status", "title",
+                      "node_name", "node_id", "src_ip", "summary") if k in payload} if payload.get("notify") else {}
+            short = "event: event\ndata: " + transfer.encode(notice).decode() + "\n\n"
         for q in clients:
+            if q.compact and regular:
+                with self._lock:
+                    now = time.monotonic()
+                    if now < q.next_heartbeat:
+                        continue
+                    q.next_heartbeat = now + 15
+            wire = short if q.compact else msg
             try:
-                q.put_nowait(msg)
+                q.put_nowait(wire)
             except queue.Full:
                 try:
                     q.get_nowait()
-                    q.put_nowait(msg)
+                    q.put_nowait(wire)
                 except Exception:
                     pass
 
@@ -220,6 +241,8 @@ class HubRuntime:
         self._stop = threading.Event()
         self.geoip = GeoIPWorker(self.db, self.config, stop_event=self._stop)
         self.notifier = Notifier(self.db, self.config, stop_event=self._stop)
+        self.dashboard_bases = transfer.Baselines()
+        self.report_bases = transfer.Baselines()
         self.sse = SSEBroker(max_clients=self.config.max_sse_clients)
         self.telegram_bot = TelegramBotWorker(self.db, self.config, self.notifier, self.sse, stop_event=self._stop)
         self._ingest_lock = threading.Lock()
@@ -439,7 +462,7 @@ def make_handler(runtime: HubRuntime):
             kind = "ordinary"
             if self.command == "GET" and path == "/healthz" and not self._body_length:
                 kind = "health"
-            elif self.command == "POST" and path in ("/api/v1/ingest", "/api/v2/ingest"):
+            elif self.command == "POST" and path in ("/api/v1/ingest", "/api/v2/ingest", "/api/v3/ingest"):
                 self._ingest_node = self._authenticated_agent()
                 if self._ingest_node is not None:
                     kind = "ingest"
@@ -514,7 +537,7 @@ def make_handler(runtime: HubRuntime):
             real_ip = parse_ip(self.headers.get("X-Real-IP"))
             return str(real_ip) if real_ip is not None and not trusted(real_ip) else peer_text
 
-        def _read_json_body(self) -> Tuple[Optional[Dict[str, Any]], int]:
+        def _read_json_body(self, *, compressed=False) -> Tuple[Optional[Dict[str, Any]], int]:
             length = self._body_length
             if length == 0:
                 return {}, 200
@@ -535,6 +558,13 @@ def make_handler(runtime: HubRuntime):
             finally:
                 self.connection.settimeout(HTTP_BODY_SECONDS)
             self._body_length = 0
+            if compressed:
+                try:
+                    raw = transfer.inflate(raw, runtime.config.max_body_bytes)
+                except OverflowError:
+                    return None, 413
+                except (ValueError, zlib.error):
+                    return None, 400
             try:
                 data = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant, parse_float=_parse_json_float)
                 # Escaped, unpaired surrogates cannot be encoded by SQLite.
@@ -552,6 +582,27 @@ def make_handler(runtime: HubRuntime):
             extra_headers: Optional[Dict[str, str]] = None,
         ) -> None:
             body = json.dumps(payload, allow_nan=False).encode("utf-8")
+            self._write_json(status, body, extra_headers)
+
+        def _send_dashboard(self, payload):
+            base = self.headers.get("X-SecWatch-Base")
+            if base is None:
+                self._send_json(200, payload)
+                return
+            token = self._get_session_token()
+            if not token:
+                self._send_json(401, {"error": "未登录"})
+                return
+            owner = (sha256_hex(token), sha256_hex(self.path))
+            body, compressed = transfer.dashboard_body(
+                runtime.dashboard_bases, owner, base, payload,
+                transfer.accepts_gzip(self.headers.get("Accept-Encoding", "")))
+            headers = {"Vary": "Accept-Encoding, X-SecWatch-Base"}
+            if compressed:
+                headers["Content-Encoding"] = "gzip"
+            self._write_json(200, body, headers)
+
+        def _write_json(self, status, body, extra_headers):
             self.send_response(status)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
@@ -567,6 +618,10 @@ def make_handler(runtime: HubRuntime):
 
         def _send_html(self, body: bytes) -> None:
             self.send_response(200)
+            self.send_header("Vary", "Accept-Encoding")
+            if transfer.accepts_gzip(self.headers.get("Accept-Encoding", "")):
+                body = gzip.compress(body, compresslevel=3)
+                self.send_header("Content-Encoding", "gzip")
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-cache")
@@ -701,7 +756,9 @@ def make_handler(runtime: HubRuntime):
                 summary["generated_at"] = int(time.time())
                 summary["hub_version"] = HUB_VERSION
                 summary["latest_agent_version"] = latest_ver
-                self._send_json(200, summary)
+                if "X-SecWatch-Base" in self.headers:
+                    transfer.compact_nodes(summary["nodes"])
+                self._send_dashboard(summary)
                 return
             if path == "/api/analytics/cross-node-ips":
                 if not self._require_user():
@@ -803,7 +860,7 @@ def make_handler(runtime: HubRuntime):
             if path == "/api/stream":
                 if not self._require_user():
                     return
-                self._handle_sse(sha256_hex(self._get_session_token()))
+                self._handle_sse(sha256_hex(self._get_session_token()), compact=qs.get("compact") == ["1"])
                 return
             if path == "/api/v1/agent/script":
                 self._handle_agent_download(
@@ -834,7 +891,7 @@ def make_handler(runtime: HubRuntime):
             parsed = urllib.parse.urlsplit(self.path)
             path = parsed.path
 
-            if path in ("/api/v1/ingest", "/api/v2/ingest"):
+            if path in ("/api/v1/ingest", "/api/v2/ingest", "/api/v3/ingest"):
                 try:
                     self._handle_ingest()
                 except RecursionError:
@@ -1568,10 +1625,29 @@ def make_handler(runtime: HubRuntime):
                 self._send_json(429, {"error": "节点请求频率超限"}, {"Retry-After": str(retry_after)})
                 return
 
-            body, code = self._read_json_body()
-            if body is None:
-                self._send_json(code, {"error": "无效的 JSON 负载"})
+            v3 = urllib.parse.urlsplit(self.path).path == "/api/v3/ingest"
+            encoding = self.headers.get_all("Content-Encoding", [])
+            if encoding and (not v3 or len(encoding) != 1 or encoding[0].lower() != "gzip"):
+                self._send_json(415, {"error": "不支持的上报编码"})
                 return
+            body, code = self._read_json_body(compressed=True) if encoding else self._read_json_body()
+            if body is None or (v3 and not body):
+                self._send_json(code if body is None else 400, {"error": "无效的 JSON 负载"})
+                return
+            owner = (node["id"], token_hash)
+            base = body.get("base") if v3 else None
+            if v3:
+                try:
+                    transfer.expand_report(runtime.report_bases, owner, body, runtime.config.max_body_bytes)
+                except LookupError:
+                    self._send_json(409, {"error": "需要完整上报", "full_required": True})
+                    return
+                except OverflowError:
+                    self._send_json(413, {"error": "还原后请求体过大"})
+                    return
+                except (ValueError, TypeError):
+                    self._send_json(400, {"error": "无效的增量上报"})
+                    return
 
             os_info = str(body.get("os_info") or "")
             metrics = redact_fields(body.get("metrics", {}), node_secret)
@@ -1624,7 +1700,7 @@ def make_handler(runtime: HubRuntime):
             if retry_after:
                 self._send_json(429, {"error": "节点事件上报频率超限"}, {"Retry-After": str(retry_after)})
                 return
-            strict_ack = urllib.parse.urlsplit(self.path).path == "/api/v2/ingest"
+            strict_ack = v3 or urllib.parse.urlsplit(self.path).path == "/api/v2/ingest"
             batch_id = body.get("batch_id")
             def valid_id(value):
                 return isinstance(value, str) and re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", value)
@@ -1683,6 +1759,10 @@ def make_handler(runtime: HubRuntime):
             ack = {"ok": True, "ingested": len(events)}
             if batch_id is not None:
                 ack["batch_id"] = batch_id
+            if v3 or (strict_ack and self.headers.get("X-SecWatch-Delta") == "1"):
+                fields = {k: body[k] for k in transfer.SNAPSHOT_FIELDS if k in body}
+                if fields:
+                    ack["base"] = runtime.report_bases.put(owner, transfer.encode(fields), replace=base)
             self._send_json(200, ack)
 
         def _store_ingest(
@@ -1973,7 +2053,10 @@ def make_handler(runtime: HubRuntime):
                     item["oracle_revision"] = presentation["oracle_revision"]
                 item["display_title"] = presentation["display_title"]
                 item["display_summary"] = presentation["display_summary"]
-            self._send_json(200, {"events": items, "total": total})
+                if "X-SecWatch-Base" in self.headers:
+                    for key in ("raw", "first_raw", "instance_samples"):
+                        item.pop(key, None)
+            self._send_dashboard({"events": items, "total": total})
 
         def _handle_get_event(self, event_id: int) -> None:
             ev = runtime.db.get_event(event_id)
@@ -2324,8 +2407,8 @@ def make_handler(runtime: HubRuntime):
             runtime.telegram_bot.wake()
             self._send_json(200, {"ok": True})
 
-        def _handle_sse(self, token_hash: str) -> None:
-            q = runtime.sse.subscribe()
+        def _handle_sse(self, token_hash: str, *, compact=False) -> None:
+            q = runtime.sse.subscribe(compact=compact)
             if q is None:
                 self._send_json(503, {"error": "实时连接数已达上限"})
                 return

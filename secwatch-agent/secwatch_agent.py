@@ -9,6 +9,7 @@ import errno
 import fcntl
 import fnmatch
 import glob
+import gzip
 import hashlib
 import heapq
 import http.client
@@ -34,7 +35,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "3.0.6"
+AGENT_VERSION = "3.0.12"
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
 MAX_FIM_SCAN_BYTES = 8 * 1024 * 1024
@@ -3132,17 +3133,48 @@ def post_ingest(
     except ValueError as exc:
         print(f"[SecWatch Agent] {exc}", file=sys.stderr, flush=True)
         return False
-    # An old Hub rejects this route before writing. Never retry an ambiguous v1
-    # success as a second legacy insert.
-    url = f"{base_url}/api/v2/ingest"
+    # Only a validated v2 acknowledgement can opt this process into v3.
+    # Invalidate before I/O: a lost reply never advances the baseline or queue.
+    now = time.monotonic()
+    owner = (base_url, hashlib.sha256(config.token.encode()).digest())
+    previous = getattr(config, "_report_base", None)
+    config._report_base = None
+    delta = previous is not None and previous[0] == owner and now < previous[1]
+    fields = {key: json.dumps(payload[key], sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+              for key in ("os_info", "node_name", "collectors", "listening_ports", "service_clients",
+                          "collector_health", "active_findings", "active_finding_keys") if key in payload}
     batch_id = secrets.token_hex(16)
-    data = json.dumps({**payload, "batch_id": batch_id}, ensure_ascii=False,
-                      separators=(",", ":")).encode("utf-8")
+    report = {**payload, "batch_id": batch_id}
     headers = {
         "Content-Type": "application/json",
         "Authorization": f"Bearer {config.token}",
         "User-Agent": f"SecWatch-Agent/{AGENT_VERSION}",
     }
+    if delta:
+        url = f"{base_url}/api/v3/ingest"
+        report["base"] = previous[2]
+        report["reuse"] = [key for key, value in fields.items() if previous[3].get(key) == value]
+        for key in report["reuse"]:
+            del report[key]
+    else:
+        url = f"{base_url}/api/v2/ingest"
+        if now >= getattr(config, "_delta_disabled_until", 0):
+            headers["X-SecWatch-Delta"] = "1"
+    data = json.dumps(report, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if delta and len(data) >= 512:
+        packed = gzip.compress(data, compresslevel=3)
+        if len(packed) < len(data):
+            data = packed
+            headers["Content-Encoding"] = "gzip"
+
+    def full_report(code):
+        # Only explicit route/encoding rejection or a missing baseline merits
+        # immediate fallback. Timeouts and ambiguous failures stay queued.
+        if code != 409 or now < getattr(config, "_last_miss_until", 0):
+            config._delta_disabled_until = time.monotonic() + 600
+        config._last_miss_until = now + 300
+        return post_ingest(config, payload, sender, on_rate_limit)
+
     ctx = _ssl_context(True) if config.insecure_tls else None
     try:
         if sender is not None:
@@ -3159,17 +3191,28 @@ def post_ingest(
             )
             with opener.open(req, timeout=8) as resp:
                 status, raw = resp.status, resp.read(4097)
+        if delta and status in (404, 405, 409, 415):
+            return full_report(status)
         if status != 200 or len(raw) > 4096:
+            if delta and status in (400, 403, 413):
+                config._delta_disabled_until = now + 600
             return False
         ack = json.loads(raw)
-        return (isinstance(ack, dict) and ack.get("ok") is True
+        valid = (isinstance(ack, dict) and ack.get("ok") is True
                 and ack.get("batch_id") == batch_id
                 and type(ack.get("ingested")) is int
                 and ack["ingested"] == len(payload["events"]))
+        if valid and isinstance(ack.get("base"), str) and re.fullmatch(r"[A-Za-z0-9_-]{22}", ack["base"]):
+            config._report_base = (owner, previous[1] if delta else now + 300, ack["base"], fields)
+        return valid
     except urllib.error.HTTPError as exc:
         retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
         code = exc.code
         exc.close()
+        if delta and code in (404, 405, 409, 415):
+            return full_report(code)
+        if delta and code in (400, 403, 413):
+            config._delta_disabled_until = now + 600
         if code == 429:
             delay = _parse_retry_after(retry_after)
             _set_rate_limit_delay(delay)

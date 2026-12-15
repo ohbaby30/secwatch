@@ -1501,6 +1501,7 @@
     state.appActive = true;
     state.suspended = document.hidden;
     state.startedAt = {};
+    state.dashboardBases = {};
     state.summaryAt = state.eventsAt = 0;
     state.sessionVersion++;
     $("login-screen").classList.add("hidden");
@@ -1562,6 +1563,7 @@
   function stopPolling() {
     clearInterval(state.pollTimer);
     state.pollTimer = null;
+    state.dashboardBases = null;
     cancelRefreshes();
   }
 
@@ -1676,6 +1678,42 @@
     }
   }
 
+  function decodeDashboard(packet, base) {
+    if (packet.full) return packet.full;
+    if (!base || packet.base !== base.revision || !Array.isArray(packet.changes))
+      throw new Error("需要重新同步看板");
+    // Never modify a displayed row or a previous revision before validation.
+    const data = JSON.parse(JSON.stringify(base.data));
+    if (packet.rows) {
+      data.events = packet.rows.map(row => {
+        if (typeof row !== "number") return row;
+        if (!Number.isSafeInteger(row) || !data.events[row]) throw new Error("事件基线已失效");
+        return data.events[row];
+      });
+    }
+    for (const [path, value] of packet.changes) {
+      if (!Array.isArray(path) || !path.length) throw new Error("看板增量无效");
+      let target = data;
+      for (let i = 0; i < path.length; i++) {
+        const key = path[i];
+        if (!target || typeof target !== "object" || !Object.prototype.hasOwnProperty.call(target, key))
+          throw new Error("看板基线已失效");
+        if (i + 1 === path.length) target[key] = value;
+        else target = target[key];
+      }
+    }
+    return data;
+  }
+
+  async function fetchDashboard(url, feed, bases) {
+    const last = bases[feed];
+    const base = last && last.url === url ? last : null;
+    const packet = await api(url, {headers: {"X-SecWatch-Base": base?.revision || "full"}});
+    // A legacy Hub (or proxy stripping the opt-in header) returns plain JSON.
+    if (!Object.prototype.hasOwnProperty.call(packet, "revision")) return {data:packet};
+    return {url, revision:packet.revision, data:decodeDashboard(packet, base)};
+  }
+
   function createRefresher(getUrl, render, getVersion = () => 0, feed = "") {
     let inflight = null;
     let pending = false;
@@ -1697,11 +1735,15 @@
           const query = queryVersion;
           const version = getVersion();
           const session = state.sessionVersion;
+          const bases = feed && state.dashboardBases;
           try {
-            const data = await api(url);
+            const reply = bases ? await fetchDashboard(url, feed, bases) : {data:await api(url)};
+            const data = reply.data;
             if (session === state.sessionVersion && version === getVersion() &&
                 query === queryVersion && url === getUrl()) {
-              render(data);
+              // Keep baseline objects private even if renderers mutate their view.
+              render(reply.revision ? JSON.parse(JSON.stringify(data)) : data);
+              if (bases) bases[feed] = reply.revision ? reply : null;
               if (feed) {
                 state[feed + "At"] = Date.now();
                 updateFeed(feed, "ok");
@@ -1711,6 +1753,7 @@
           } catch (err) {
             if (session === state.sessionVersion && version === getVersion() &&
                 query === queryVersion && url === getUrl()) {
+              if (bases) delete bases[feed];
               if (feed) updateFeed(feed, "error");
               error = err;
             }
@@ -1894,7 +1937,7 @@
       const mem = Math.min(100, Math.round(m.mem_pct || 0));
       const disk = Math.min(100, Math.round(m.disk_pct || 0));
       const dotCls = !n.enabled || (n.status === "online" && n.coverage_state !== "ok") ? "dot-warn" : (n.status === "online" ? "dot-ok" : "dot-bad");
-      const visitors = (n.service_clients || []).length;
+      const visitors = n.visitor_count ?? (n.service_clients || []).length;
       const activeCls = state.selectedNodeId === n.id ? "active" : "";
       const sortCls = state.sortMode ? "sort-mode" : "";
       const highBadge = n.open_high_count > 0
@@ -2544,7 +2587,7 @@
 
   function connectSSE() {
     if (state.sse) state.sse.close();
-    const es = new EventSource("/api/stream", { withCredentials: true });
+    const es = new EventSource("/api/stream?compact=1", { withCredentials: true });
     state.sse = es;
     let needsSync = false;
     es.onopen = () => {
