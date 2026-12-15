@@ -1138,6 +1138,9 @@
     sse: null,
     pollTimer: null,
     refreshTimer: null,
+    suspended: false,
+    autoTimers: {},
+    startedAt: {},
     appActive: false,
     sessionVersion: 0,
     selectedEventIds: new Set(),
@@ -1457,8 +1460,9 @@
   function showRecoveryRebind() {
     if (state.trafficOpen) leaveTraffic();
     state.appActive = false;
+    state.sessionVersion++;
     if (state.sse) { state.sse.close(); state.sse = null; }
-    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    stopPolling();
     $("login-screen").classList.add("hidden");
     $("app-screen").classList.add("hidden");
     $("rebind-err").classList.add("hidden");
@@ -1473,12 +1477,10 @@
     if (state.focus) resetFocus();
     state.appActive = false;
     state.sessionVersion++;
-    clearTimeout(state.refreshTimer);
-    state.refreshTimer = null;
     state.selectedEventIds.clear();
     syncEventSelection();
     if (state.sse) { state.sse.close(); state.sse = null; }
-    if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+    stopPolling();
     $("drawer-backdrop").classList.add("hidden");
     $("modal-backdrop").classList.add("hidden");
     $("recovery-rebind-backdrop").classList.add("hidden");
@@ -1497,6 +1499,9 @@
 
   async function showApp() {
     state.appActive = true;
+    state.suspended = document.hidden;
+    state.startedAt = {};
+    state.summaryAt = state.eventsAt = 0;
     state.sessionVersion++;
     $("login-screen").classList.add("hidden");
     $("app-screen").classList.remove("hidden");
@@ -1505,7 +1510,20 @@
     updateFeed("summary", "loading");
     updateFeed("events", "loading");
     connectSSE();
-    await Promise.allSettled([loadRules().catch(() => showToast("规则列表读取失败")), refreshAll()]);
+    state.rulesPending = true;
+    if (!state.suspended) await Promise.allSettled([ensureRules(), refreshAll()]);
+  }
+
+  async function ensureRules() {
+    if (!state.rulesPending) return;
+    state.rulesPending = false;
+    const session = state.sessionVersion;
+    try { await loadRules(); }
+    catch (_) {
+      if (session !== state.sessionVersion) return;
+      state.rulesPending = true;
+      showToast("规则列表读取失败");
+    }
   }
 
   async function loadRules() {
@@ -1534,13 +1552,61 @@
     await Promise.all([loadSummary(), loadEvents()]);
   }
 
-  function scheduleRefresh() {
+  function cancelRefreshes() {
+    clearTimeout(state.refreshTimer);
+    state.refreshTimer = null;
+    for (const timer of Object.values(state.autoTimers)) clearTimeout(timer.id);
+    state.autoTimers = {};
+  }
+
+  function stopPolling() {
+    clearInterval(state.pollTimer);
+    state.pollTimer = null;
+    cancelRefreshes();
+  }
+
+  // Coalesce bursts without moving the deadline on every incoming message.
+  function queueFeed(feed, interval) {
+    const due = Math.max(Date.now() + 250, (state.startedAt[feed] || 0) + interval);
+    const current = state.autoTimers[feed];
+    if (current && current.due <= due) return;
+    if (current) clearTimeout(current.id);
+    const id = setTimeout(() => {
+      delete state.autoTimers[feed];
+      if (!state.appActive || state.suspended || document.hidden || state.refreshTimer !== null) return;
+      const load = feed === "summary" ? loadSummary : loadEvents;
+      load().catch(() => {});
+    }, due - Date.now());
+    state.autoTimers[feed] = { id, due };
+  }
+
+  function scheduleRefresh(reason = "action") {
+    if (!state.appActive || state.suspended || document.hidden) return;
     if (state.refreshTimer !== null) return;
+    if (reason === "heartbeat" || reason === "node" || reason === "event") {
+      queueFeed("summary", reason === "heartbeat" ? 15000 : 3000);
+      if (reason === "event") queueFeed("events", 3000);
+      return;
+    }
     state.refreshTimer = setTimeout(() => {
       state.refreshTimer = null;
-      if (state.appActive) refreshAll().catch(() => {});
+      if (state.appActive && !state.suspended && !document.hidden) refreshAll().catch(() => {});
     }, 250);
   }
+
+  function syncVisibility(event) {
+    if (!state.appActive) return;
+    const wasHidden = state.suspended;
+    state.suspended = document.hidden || event.type === "pagehide";
+    if (state.suspended) cancelRefreshes();
+    else if (wasHidden || event.persisted) {
+      if (state.rulesPending) ensureRules();
+      scheduleRefresh();
+    }
+  }
+  document.addEventListener("visibilitychange", syncVisibility);
+  window.addEventListener("pagehide", syncVisibility);
+  window.addEventListener("pageshow", syncVisibility);
 
   function updateFeed(name, status) {
     const feeds = state.feeds ||= {};
@@ -1619,7 +1685,13 @@
     async function drain() {
       let error = null;
       try {
-        while (pending && state.appActive) {
+        while (pending && state.appActive && !state.suspended) {
+          if (feed && state.startedAt) {
+            // A manual request also satisfies any queued work for this feed.
+            state.startedAt[feed] = Date.now();
+            if (state.autoTimers[feed]) clearTimeout(state.autoTimers[feed].id);
+            delete state.autoTimers[feed];
+          }
           pending = false;
           const url = getUrl();
           const query = queryVersion;
@@ -1736,7 +1808,7 @@
       if (session === state.sessionVersion) {
         renderNodes(state.nodes);
         if (!$("modal-backdrop").classList.contains("hidden")) renderNodesManage(state.managedNodes);
-        scheduleRefresh();
+        scheduleRefresh("node");
       }
     }
   }
@@ -2474,15 +2546,22 @@
     if (state.sse) state.sse.close();
     const es = new EventSource("/api/stream", { withCredentials: true });
     state.sse = es;
+    let needsSync = false;
     es.onopen = () => {
+      if (state.sse !== es) return;
+      if (needsSync) scheduleRefresh();
+      needsSync = true;
       $("sse-dot").className = "dot dot-ok";
       $("sse-text").textContent = "实时流已连接";
     };
     es.onerror = () => {
+      if (state.sse !== es) return;
+      needsSync = true;
       $("sse-dot").className = "dot dot-warn";
       $("sse-text").textContent = "重连中";
     };
     es.addEventListener("event", (e) => {
+      if (state.sse !== es) return;
       try {
         const ev = JSON.parse(e.data);
         if (ev.notify === true && (ev.severity === "critical" || ev.severity === "high") && ev.status === "open") {
@@ -2494,18 +2573,29 @@
           }
         }
       } catch (_) {}
-      scheduleRefresh();
+      scheduleRefresh("event");
     });
-    es.addEventListener("heartbeat", scheduleRefresh);
-    es.addEventListener("node_update", scheduleRefresh);
-    es.addEventListener("event_update", scheduleRefresh);
+    es.addEventListener("heartbeat", e => {
+      if (state.sse !== es) return;
+      let data;
+      try { data = JSON.parse(e.data); } catch (_) { return; }
+      scheduleRefresh(data?.reordered || data?.traffic_updated ? "node" : "heartbeat");
+    });
+    es.addEventListener("node_update", () => { if (state.sse === es) scheduleRefresh("node"); });
+    es.addEventListener("event_update", () => { if (state.sse === es) scheduleRefresh("event"); });
     if (!state.pollTimer) {
       state.pollTimer = setInterval(() => {
+        if (!state.appActive || state.suspended || document.hidden || state.refreshTimer !== null) return;
+        const now = Date.now();
         for (const feed of ["summary", "events"]) {
-          if (Date.now() - state[feed + "At"] > 45000) updateFeed(feed, "stale");
+          const age = now - state[feed + "At"];
+          const sinceStart = now - (state.startedAt[feed] || 0);
+          if (age > (feed === "summary" ? 45000 : 90000) &&
+              state.feeds[feed] === "ok" && sinceStart > 10000) updateFeed(feed, "stale");
+          // Keep detecting outages even when the stream goes quiet.
+          if (sinceStart >= (feed === "summary" ? 30000 : 60000)) queueFeed(feed, 0);
         }
-        scheduleRefresh();
-      }, 20000);
+      }, 5000);
     }
   }
 
@@ -3139,10 +3229,8 @@
       if (Array.isArray(res.recovery_codes) && res.recovery_codes.length) {
         state.appActive = false;
         state.sessionVersion++;
-        clearTimeout(state.refreshTimer);
-        state.refreshTimer = null;
         if (state.sse) { state.sse.close(); state.sse = null; }
-        if (state.pollTimer) { clearInterval(state.pollTimer); state.pollTimer = null; }
+        stopPolling();
         showRecoveryCodes(res.recovery_codes, () => {
           showLogin();
           showToast("两步验证已开启，请等待下一组动态码再登录");
