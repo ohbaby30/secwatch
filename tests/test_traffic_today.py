@@ -1,6 +1,7 @@
 """Isolated Hub traffic tests, also run under each supported test TZ."""
 import json
 import os
+import secrets
 import sqlite3
 import tempfile
 import threading
@@ -328,7 +329,7 @@ class TrafficHTTP(unittest.TestCase):
         from hub.rules import build_remediation_commands, event_presentation
         h = _HubTestHarness()
         self.addCleanup(h.close)
-        token = "agent-secret-token-traf702"
+        token = secrets.token_urlsafe(32)
         h.runtime.db.create_node(NODE, "seoul", sha256_hex(token))
         auth = {"Authorization": f"Bearer {token}"}
         # Agent cannot spoof HUB_ONLY rule TRAF-702
