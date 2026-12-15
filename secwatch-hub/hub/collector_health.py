@@ -1,7 +1,9 @@
 """Collector protocol and freshness. Agent input never supplies UI prose or Hub timestamps."""
 
 CORE = ("ssh", "fim", "proc", "network")
-COLLECTORS = CORE + ("docker", "web", "firewall", "frp")
+OPTIONAL = ("docker", "web", "firewall", "frp")
+COLLECTORS = CORE + OPTIONAL
+RETIRABLE_REASONS = ("not_configured", "not_installed")
 REASONS = ("", "permission_denied", "io_error", "not_installed", "not_configured", "source_missing",
            "truncated", "command_timeout", "command_failed", "incomplete", "hash_pending", "cursor_reset", "invalid")
 RULES = {"PROC-301": "proc", "PROC-302": "proc", "DOCK-501": "docker", "NET-304": "network"}
@@ -43,18 +45,31 @@ def merge(previous, incoming, now):
         expected = (name in CORE or report.get("enabled") is True or old.get("expected", False)
                     or status in ("ok", "partial", "failed"))
         record = dict(status=status, reason=reason if reason in REASONS else "invalid",
+                      enabled=report["enabled"] if type(report.get("enabled")) is bool else None,
                       last_run_ts=run, last_ok_ts=success if status == "ok" else old.get("last_ok_ts", success),
                       interval=period, received_at=now, expected=expected,
+                      retired_at=None if expected else old.get("retired_at"),
                       last_issue_at=old.get("last_issue_at"), last_issue_reason=old.get("last_issue_reason"),
                       issue_started_at=old.get("issue_started_at") or old.get("last_issue_at"),
                       recovered_at=old.get("recovered_at"))
         # Preserve gaps observed offline or while the browser was disconnected.
         issue = _timestamp(report.get("last_issue_ts"), now)
-        new_issue = issue > (record["last_issue_at"] or 0)
+        issue_code = report.get("last_issue_reason")
+        old_retired_at = old.get("retired_at")
+        is_retirable_issue = issue_code in RETIRABLE_REASONS or not issue_code
+        suppress_retired_issue = (
+            name in OPTIONAL
+            and old_retired_at is not None
+            and is_retirable_issue
+            and (
+                (not expected and status == "unavailable" and record["reason"] in RETIRABLE_REASONS)
+                or (status == "ok" and issue <= old_retired_at)
+            )
+        )
+        new_issue = (not suppress_retired_issue) and issue > (record["last_issue_at"] or 0)
         if new_issue:
             record["last_issue_at"] = issue
-            code = report.get("last_issue_reason")
-            record["last_issue_reason"] = code if code in REASONS else "incomplete"
+            record["last_issue_reason"] = issue_code if issue_code in REASONS else "incomplete"
             record["recovered_at"] = None
         if old and old["status"] == "ok" and stale(old, now) and not record["last_issue_at"]:
             record.update(last_issue_at=now, last_issue_reason="stale", recovered_at=None)
@@ -95,6 +110,43 @@ def log_issues_at(records, ts):
     return issues
 
 
+def can_retire_record(name, record, *, degraded=None, expired=False):
+    if name not in OPTIONAL or not isinstance(record, dict) or expired:
+        return False
+    is_degraded = (bool(record.get("expected")) and record.get("status") != "ok") if degraded is None else bool(degraded)
+    return (
+        is_degraded
+        and record.get("enabled") is False
+        and record.get("status") == "unavailable"
+        and record.get("reason") in RETIRABLE_REASONS
+    )
+
+
+def retire(records, name, now, *, last_seen=0, offline_seconds=90):
+    if name not in OPTIONAL:
+        raise ValueError("仅可选采集器支持确认停用")
+    if not isinstance(records, dict) or name not in records:
+        raise ValueError("未找到该采集器记录")
+    current = records[name]
+    overdue = bool(last_seen and now - last_seen > offline_seconds)
+    expired = overdue or stale(current, now)
+    if expired:
+        raise ValueError("节点离线或采集记录已过期，恢复上报后才能确认停用")
+    if not can_retire_record(name, current, expired=expired):
+        raise ValueError("仅未配置或未安装且处于降级状态的可选采集器可确认停用")
+    updated = dict(records)
+    updated[name] = {
+        **current,
+        "expected": False,
+        "retired_at": int(now),
+        "last_issue_at": None,
+        "last_issue_reason": None,
+        "issue_started_at": None,
+        "recovered_at": None,
+    }
+    return updated
+
+
 def describe(records, last_seen, now, offline_seconds):
     overdue = bool(last_seen and now - last_seen > offline_seconds)
     health = {}
@@ -102,7 +154,8 @@ def describe(records, last_seen, now, offline_seconds):
     for name, record in records.items():
         expired = overdue or stale(record, now)
         degraded = record["expected"] and (expired or record["status"] != "ok")
-        health[name] = dict(record, stale=expired, degraded=degraded)
+        health[name] = dict(record, stale=expired, degraded=degraded,
+                            can_retire=can_retire_record(name, record, degraded=degraded, expired=expired))
         if degraded:
             if expired and record["status"] == "ok":
                 state = "stale"

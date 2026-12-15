@@ -4,11 +4,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import ipaddress
+import math
 import os
 import re
 
 
-HUB_VERSION = "3.0.9"
+HUB_VERSION = "3.0.10"
 TELEGRAM_TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]{20,}")
 
 
@@ -38,6 +39,19 @@ def _env_int(name: str, default: int, minimum: int = 1) -> int:
     except ValueError:
         return default
     return max(value, minimum)
+
+
+def _env_float(name: str, default: float, minimum: float = 0.0, maximum: float = 1_000_000.0) -> float:
+    raw = os.environ.get(name)
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = float(raw.strip())
+    except ValueError:
+        return default
+    if not math.isfinite(value) or value < minimum or value > maximum:
+        return default
+    return value
 
 
 @dataclass(frozen=True)
@@ -81,6 +95,7 @@ class HubConfig:
     telegram_group_actions: bool = False
     telegram_allowed_user_ids: tuple[int, ...] = ()
     allow_private_webhook: bool = False
+    daily_traffic_alert_gb: float = 100.0
 
 
 def load_config() -> HubConfig:
@@ -121,6 +136,7 @@ def load_config() -> HubConfig:
         telegram_allowed_user_ids=parse_telegram_user_ids(os.environ.get("SECWATCH_TELEGRAM_ALLOWED_USER_IDS", "")),
         webhook_url=os.environ.get("SECWATCH_WEBHOOK_URL", "").strip(),
         notify_cooldown_seconds=_env_int("SECWATCH_NOTIFY_COOLDOWN_SECONDS", 300, minimum=0),
+        daily_traffic_alert_gb=_env_float("SECWATCH_DAILY_TRAFFIC_ALERT_GB", 100.0, minimum=0.0),
         mask_node_ip=_env_bool("SECWATCH_MASK_NODE_IP", True),
         login_username_max_failures=_env_int("SECWATCH_LOGIN_USERNAME_MAX_FAILURES", 10, minimum=0),
         login_username_lock_seconds=_env_int("SECWATCH_LOGIN_USERNAME_LOCK_SECONDS", 60, minimum=1),

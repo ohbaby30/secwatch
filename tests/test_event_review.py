@@ -91,7 +91,7 @@ class PresentationTests(unittest.TestCase):
         return rules.event_presentation(dict(rule_id=rule, raw=raw, target="demo", status="open"))["display_summary"]
 
     def test_catalog_and_variants(self):
-        self.assertEqual(len(rules.RULE_CATALOG), 26)
+        self.assertEqual(len(rules.RULE_CATALOG), 27)
         for rule in rules.RULE_CATALOG:
             e = dict(rule_id=rule, raw={}, status="open", title="历史标题", summary="历史摘要")
             result = rules.event_presentation(e)
@@ -633,6 +633,8 @@ const api = async url => {
              issue_started_at: now - 300, last_issue_at: now - 280, recovered_at: now - 277},
         docker:{status:'partial', degraded:true, stale:false, reason:'command_timeout',
                 last_issue_reason:'command_timeout', last_issue_at: now - 20},
+        frp:{status:'unavailable', degraded:true, stale:false, reason:'not_configured',
+             can_retire:true, last_issue_reason:'not_configured', last_issue_at: now - 10},
       },
     }],
   };
@@ -640,13 +642,150 @@ const api = async url => {
 };
 (async () => {
   await loadDiagnostics();
-  assert.match($('diag-summary').textContent, /近 24h 采集缺口事件 0 条 · 采集抖动\\/异常记录 2 条/);
+  assert.match($('diag-summary').textContent, /近 24h 采集缺口事件 0 条 · 采集抖动\\/异常记录 3 条/);
   assert.match($('diag-matrix').innerHTML, /node&lt;1&gt;/);
   assert.match($('diag-matrix').innerHTML, /近 24h 已恢复：SSH · 日志读取异常 · 持续 23 秒/);
   assert.match($('diag-matrix').innerHTML, /当前异常：Docker · 采集超时/);
+  assert.match($('diag-matrix').innerHTML, /当前异常：FRP · 未配置.*确认已停用/);
 })().catch(e => { console.error(e); process.exitCode = 1; });
 """
         subprocess.run(["node", "-e", script], check=True)
+
+    def test_retire_optional_collector_lifecycle_and_auth(self):
+        from test_security_hardening import _HubTestHarness
+        h = _HubTestHarness()
+        self.addCleanup(h.close)
+        node_id = "node-0000cafe"
+        h.runtime.db.create_node(node_id, "seoul", "secret-hash")
+        now = int(time.time())
+        base_ok = {"status": "ok", "reason": "", "interval": 15, "last_run_ts": now, "last_ok_ts": now}
+        h.runtime.db.record_health(node_id, {
+            "ssh": base_ok,
+            "fim": base_ok,
+            "proc": base_ok,
+            "network": base_ok,
+            "frp": dict(base_ok),
+            "web": dict(base_ok, enabled=True),
+        })
+        # FRP stopped -> unavailable (not_configured) -> degraded and retirable
+        h.runtime.db.record_health(node_id, {
+            "ssh": base_ok,
+            "fim": base_ok,
+            "proc": base_ok,
+            "network": base_ok,
+            "frp": {"status": "unavailable", "reason": "not_configured", "enabled": False,
+                    "interval": 15, "last_run_ts": now, "last_ok_ts": now - 60,
+                    "last_issue_ts": now, "last_issue_reason": "not_configured"},
+            "web": {"status": "unavailable", "reason": "source_missing", "enabled": True,
+                    "interval": 15, "last_run_ts": now, "last_ok_ts": now - 60,
+                    "last_issue_ts": now, "last_issue_reason": "source_missing"},
+        })
+        node = h.runtime.db.get_node(node_id)
+        self.assertEqual(node["coverage_state"], "degraded")
+        self.assertTrue(node["collector_health"]["frp"]["can_retire"])
+        self.assertFalse(node["collector_health"]["web"]["can_retire"])
+        self.assertFalse(node["collector_health"]["ssh"]["can_retire"])
+
+        # Auth and CSRF checks
+        path = f"/api/nodes/{node_id}/collectors/frp/retire"
+        self.assertEqual(h.request("POST", path, {})[0], 401)
+        st, cookie, _ = h.login()
+        self.assertEqual(st, 200)
+        self.assertEqual(h.request("POST", path, {}, cookie=cookie, headers={"X-SecWatch-CSRF": ""})[0], 403)
+        self.assertEqual(h.request("POST", "/api/nodes/node-deadbeef/collectors/frp/retire", {}, cookie=cookie)[0], 404)
+        # Stale/offline collector cannot be retired until fresh heartbeat arrives
+        h.runtime.db.record_health(node_id, {
+            "ssh": base_ok, "fim": base_ok, "proc": base_ok, "network": base_ok, "docker": dict(base_ok),
+        })
+        frp_unavail = {"status": "unavailable", "reason": "not_configured", "enabled": False,
+                       "interval": 15, "last_run_ts": now, "last_ok_ts": now - 60,
+                       "last_issue_ts": now, "last_issue_reason": "not_configured"}
+        h.runtime.db.record_health(node_id, {
+            "ssh": base_ok, "fim": base_ok, "proc": base_ok, "network": base_ok,
+            "frp": frp_unavail,
+            "docker": {"status": "unavailable", "reason": "not_installed", "enabled": False,
+                       "interval": 15, "last_run_ts": now, "last_ok_ts": now - 60,
+                       "last_issue_ts": now, "last_issue_reason": "not_installed"},
+        })
+        self.assertTrue(h.runtime.db.get_node(node_id)["collector_health"]["docker"]["can_retire"])
+        with h.runtime.db.tx() as conn:
+            conn.execute("UPDATE nodes SET last_seen_at = ? WHERE id = ?", (now - 300, node_id))
+        self.assertFalse(h.runtime.db.get_node(node_id)["collector_health"]["docker"]["can_retire"])
+        self.assertEqual(h.request("POST", f"/api/nodes/{node_id}/collectors/docker/retire", {}, cookie=cookie)[0], 400)
+        with h.runtime.db.tx() as conn:
+            conn.execute("UPDATE nodes SET last_seen_at = ? WHERE id = ?", (now, node_id))
+
+        # Core collector, ok collector, enabled=True/malformed collector cannot be retired
+        self.assertEqual(h.request("POST", f"/api/nodes/{node_id}/collectors/ssh/retire", {}, cookie=cookie)[0], 400)
+        self.assertEqual(h.request("POST", f"/api/nodes/{node_id}/collectors/web/retire", {}, cookie=cookie)[0], 400)
+        h.runtime.db.record_health(node_id, {
+            "ssh": base_ok, "fim": base_ok, "proc": base_ok, "network": base_ok,
+            "frp": frp_unavail,
+            "firewall": {"status": "unavailable", "reason": "not_configured", "enabled": "invalid",
+                         "interval": 15, "last_run_ts": now, "last_ok_ts": now - 60,
+                         "last_issue_ts": now, "last_issue_reason": "not_configured"},
+        })
+        self.assertEqual(h.request("POST", f"/api/nodes/{node_id}/collectors/firewall/retire", {}, cookie=cookie)[0], 400)
+
+        # Restricted recovery session cannot retire collectors
+        from hub.auth import RECOVERY_SESSION_TTL_SECONDS, sha256_hex
+        rec_token = "rec-tok-retire"
+        admin_user = h.runtime.db.get_user_by_username("admin")
+        with h.runtime.db.tx() as conn:
+            conn.execute(
+                "INSERT INTO sessions(token_hash, user_id, ip, user_agent, created_at, expires_at, via_recovery) VALUES(?,?,?,?,?,?,1)",
+                (sha256_hex(rec_token), admin_user["id"], "127.0.0.1", "ua", now, now + RECOVERY_SESSION_TTL_SECONDS),
+            )
+        self.assertEqual(h.request("POST", path, {}, cookie=f"secwatch_sid={rec_token}")[0], 403)
+
+        # Retire FRP -> clears degraded and suppresses subsequent v3.0.6 not_configured heartbeats
+        status, _, body = h.request("POST", path, {}, cookie=cookie)
+        self.assertEqual(status, 200)
+        retired = json.loads(body)["health"]["collector_health"]["frp"]
+        self.assertFalse(retired["expected"])
+        self.assertFalse(retired["degraded"])
+        self.assertIsNone(retired["last_issue_at"])
+
+        later = now + 5
+        later_ok = {"status": "ok", "reason": "", "interval": 15, "last_run_ts": later, "last_ok_ts": later}
+        h.runtime.db.record_health(node_id, {
+            "ssh": later_ok,
+            "fim": later_ok,
+            "proc": later_ok,
+            "network": later_ok,
+            "docker": later_ok,
+            "firewall": later_ok,
+            "web": later_ok,
+            "frp": {"status": "unavailable", "reason": "not_configured", "enabled": False,
+                    "interval": 15, "last_run_ts": later, "last_ok_ts": now - 60,
+                    "last_issue_ts": later, "last_issue_reason": "not_configured"},
+        })
+        node = h.runtime.db.get_node(node_id)
+        self.assertEqual(node["coverage_state"], "ok")
+        self.assertFalse(node["collector_health"]["frp"]["degraded"])
+        self.assertIsNone(node["collector_health"]["frp"]["last_issue_at"])
+
+        # Service restarts while still carrying old retired not_configured issue -> no rebound;
+        # stops again -> degrades again
+        restarted = now + 10
+        h.runtime.db.record_health(node_id, {
+            "frp": {"status": "ok", "reason": "", "interval": 15,
+                    "last_run_ts": restarted, "last_ok_ts": restarted,
+                    "last_issue_ts": now, "last_issue_reason": "not_configured"},
+        })
+        restarted_frp = h.runtime.db.get_node(node_id)["collector_health"]["frp"]
+        self.assertTrue(restarted_frp["expected"])
+        self.assertIsNone(restarted_frp["last_issue_at"])
+        stopped_again = now + 15
+        h.runtime.db.record_health(node_id, {
+            "frp": {"status": "unavailable", "reason": "not_configured", "enabled": False,
+                    "interval": 15, "last_run_ts": stopped_again, "last_ok_ts": restarted,
+                    "last_issue_ts": stopped_again, "last_issue_reason": "not_configured"},
+        })
+        again = h.runtime.db.get_node(node_id)["collector_health"]["frp"]
+        self.assertTrue(again["expected"])
+        self.assertTrue(again["degraded"])
+        self.assertTrue(again["can_retire"])
 
 
 class AgentReliabilityFixTests(unittest.TestCase):

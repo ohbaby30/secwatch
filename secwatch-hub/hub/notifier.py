@@ -398,6 +398,8 @@ class Notifier:
             raw = {}
         if rule_id == "TRAF-701":
             key = (node_id, rule_id, str(raw.get("period_key") or ""), str(raw.get("threshold") or ""))
+        elif rule_id == "TRAF-702":
+            key = (node_id, rule_id, str(raw.get("day_key") or ""), str(raw.get("threshold_gb") or ""))
         elif rule_id == "HUB-900" and raw.get("via_recovery") is True:
             key = (node_id, rule_id, "recovery", event.get("id"))
         elif rule_id == "HUB-901":

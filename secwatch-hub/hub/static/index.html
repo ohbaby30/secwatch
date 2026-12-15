@@ -3496,13 +3496,16 @@
           const code = v.last_issue_reason || v.reason || "";
           const reason = v.stale ? "上报超时" : (reasonNames[code] || code || v.status || "异常");
           if (v.degraded) {
-            return `当前异常：${label} · ${reason}${v.last_issue_at ? " · 最近 " + fmtTime(v.last_issue_at) : ""}`;
+            const btnHtml = v.can_retire
+              ? ` <button class="btn btn-sm" type="button" data-retire-node="${esc(n.id)}" data-retire-name="${esc(n.name)}" data-retire-collector="${esc(k)}" data-retire-label="${esc(label)}" style="margin-left:8px;padding:1px 7px;font-size:11px">确认已停用</button>`
+              : "";
+            return `<div>${esc(`当前异常：${label} · ${reason}${v.last_issue_at ? " · 最近 " + fmtTime(v.last_issue_at) : ""}`)}${btnHtml}</div>`;
           }
           const span = fmtSpan(v.issue_started_at || v.last_issue_at, v.recovered_at);
-          return `近 24h 已恢复：${label} · ${reason}${span ? " · 持续 " + span : ""}${v.last_issue_at ? " · 发生 " + fmtTime(v.last_issue_at) : ""}${v.recovered_at ? " · 恢复 " + fmtTime(v.recovered_at) : ""}`;
+          return `<div>${esc(`近 24h 已恢复：${label} · ${reason}${span ? " · 持续 " + span : ""}${v.last_issue_at ? " · 发生 " + fmtTime(v.last_issue_at) : ""}${v.recovered_at ? " · 恢复 " + fmtTime(v.recovered_at) : ""}`)}</div>`;
         });
         const detailHtml = details.length
-          ? `<div class="muted" style="margin-top:6px;font-size:12px;line-height:1.5">${details.map((text) => `<div>${esc(text)}</div>`).join("")}</div>`
+          ? `<div class="muted" style="margin-top:6px;font-size:12px;line-height:1.5">${details.join("")}</div>`
           : "";
         return `<div class="cmd-card"><div class="cmd-top"><strong>#${esc(n.seq || "-")} ${esc(n.name)} (${esc(n.status)})</strong><span class="mono">Agent ${esc(n.agent_version || "-")} · 覆盖: ${esc(n.coverage_state || "unknown")}</span></div><div>${items || '<span class="muted">暂无采集器健康上报</span>'}</div>${detailHtml}</div>`;
       }).join("");
@@ -3516,6 +3519,24 @@
       box.innerHTML = `<div class="muted" style="color:var(--critical)">${esc(err.message)}</div>`;
     }
   }
+  $("diag-matrix").addEventListener("click", async (e) => {
+    const btn = e.target.closest("[data-retire-collector]");
+    if (!btn) return;
+    const nodeId = btn.getAttribute("data-retire-node");
+    const nodeName = btn.getAttribute("data-retire-name") || nodeId;
+    const collector = btn.getAttribute("data-retire-collector");
+    const label = btn.getAttribute("data-retire-label") || collector;
+    if (!window.confirm(`确认「${nodeName}」的 ${label} 服务已主动停用？\n\n确认后将不再提示该项降级；若日后重新启动，监控会自动恢复。`)) return;
+    btn.disabled = true;
+    try {
+      await api(`/api/nodes/${encodeURIComponent(nodeId)}/collectors/${encodeURIComponent(collector)}/retire`, { method: "POST" });
+      showToast(`已确认「${nodeName}」${label} 已停用`);
+      await Promise.all([loadDiagnostics(), refreshAll()]);
+    } catch (err) {
+      showToast(err.message);
+      btn.disabled = false;
+    }
+  });
   $("btn-diag-refresh").addEventListener("click", loadDiagnostics);
 
   // Init

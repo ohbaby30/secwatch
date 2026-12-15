@@ -42,6 +42,7 @@ RULE_CATALOG: Dict[str, RuleMeta] = {
     "FRP-602": RuleMeta("FRP-602", "FRP 登录或隧道上线", "info", "frp", "frps/frpc 客户端登录成功或新建隧道上线记录"),
     "FRP-603": RuleMeta("FRP-603", "frpc 登录或隧道异常", "high", "frp", "frpc 客户端连接服务端失败或隧道启动异常"),
     "TRAF-701": RuleMeta("TRAF-701", "月流量配额预警", "high", "network", "节点当前计费周期已用流量达到或超过设定配额阈值（85% / 95% / 100%）"),
+    "TRAF-702": RuleMeta("TRAF-702", "单日流量超限预警", "high", "network", "节点当日主网卡双向总流量超过设定单日阈值（默认 100 GB）"),
     "AGENT-801": RuleMeta("AGENT-801", "日志采集缺口", "medium", "system", "日志读取达到上限或日志游标恢复，部分记录可能缺失"),
     "HUB-900": RuleMeta("HUB-900", "看板管理员登录", "high", "hub", "监控看板管理员登录记录（陌生新 IP 登录将触发高危告警）"),
     "HUB-901": RuleMeta("HUB-901", "看板登录爆破锁定", "high", "hub", "监控来源 IP、账号或全局验证失败达到限制"),
@@ -52,7 +53,7 @@ VALID_SEVERITIES = {"critical", "high", "medium", "info"}
 VALID_STATUSES = {"open", "resolved", "ignored"}
 AUTO_RESOLVED_PERIMETER_RULES = frozenset({"SSH-101", "FW-401", "FW-402", "WEB-401", "WEB-403"})
 
-HUB_ONLY_RULES = frozenset({"HUB-900", "HUB-901", "NODE-902", "TRAF-701"})
+HUB_ONLY_RULES = frozenset({"HUB-900", "HUB-901", "NODE-902", "TRAF-701", "TRAF-702"})
 TARGET_GONE_HINT = "（最新扫描目标已消失，请复核）"
 
 
@@ -517,6 +518,9 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
     elif rule == "TRAF-701":
         summary = "本期流量已达到预警阈值。" + event.get("summary", "")
         steps = ["对照服务商用量，核实计费周期和剩余配额。", "检查主要流量来源，避免超额。"]
+    elif rule == "TRAF-702":
+        summary = "当日双向总流量已超过单日阈值。" + event.get("summary", "")
+        steps = ["在看板「今日流量」查看该节点 5 分钟波段曲线，确认异常冲高时段。", "检查该节点当前代理访客或活跃连接，必要时登录服务器核查实时流量。"]
     elif rule == "AGENT-801":
         source, path = gap_source(event, raw)
         summary = f"{source} 日志可能不完整（{path or '路径未知'}）。" + event.get("summary", "")
@@ -612,7 +616,7 @@ def build_remediation_commands(event: Dict[str, Any], *, include_mutations: bool
         if type(ts) is int and 1800 <= ts <= MAX_SAFE_INTEGER:
             window = f" --since @{shlex.quote(str(ts-1800))} --until @{shlex.quote(str(ts+1800))}"
         check("查看系统日志，核对启动来源", f"sudo journalctl{window} -n 200 --no-pager")
-    elif rule_id == "TRAF-701":
+    elif rule_id in ("TRAF-701", "TRAF-702"):
         check("核查网卡统计与实时活跃连接", "ip -s link && sudo ss -tunap | head -n 40")
     elif category == "network":
         check("核查实时监听端口与进程", "sudo ss -tunlp")

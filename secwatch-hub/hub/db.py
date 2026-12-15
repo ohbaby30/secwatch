@@ -533,6 +533,7 @@ class Database:
             ("traffic_last_iface", "TEXT NOT NULL DEFAULT ''"),
             ("traffic_last_boot_id", "TEXT NOT NULL DEFAULT ''"),
             ("traffic_alert_level", "INTEGER NOT NULL DEFAULT 0"),
+            ("traffic_daily_alert_day", "TEXT NOT NULL DEFAULT ''"),
         )
         for col_name, col_def in traffic_cols:
             if col_name not in node_cols:
@@ -1888,6 +1889,62 @@ class Database:
                 ))
             return events
 
+    def check_daily_traffic_alert(
+        self,
+        node_id: str,
+        threshold_gb: float,
+        now_ts: Optional[int] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """Trigger at most one TRAF-702 alert per node per local calendar day when total > threshold_gb."""
+        try:
+            thr_gb = float(threshold_gb)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        max_gb = MAX_SAFE_INTEGER / BYTES_PER_GB
+        if not math.isfinite(thr_gb) or thr_gb <= 0 or thr_gb > max_gb:
+            return None
+        now = int(now_ts) if now_ts is not None else int(time.time())
+        day = get_local_day_bounds(now)
+        prev_day = get_local_day_bounds(day["day_start_ts"] - 1)
+        threshold_bytes = int(thr_gb * BYTES_PER_GB)
+        with self.tx() as conn:
+            row = conn.execute(
+                """SELECT traffic_daily_alert_day, traffic_sample_iface, traffic_last_iface
+                   FROM nodes WHERE id = ?""",
+                (node_id,),
+            ).fetchone()
+            if not row or row["traffic_daily_alert_day"] == day["day_key"]:
+                return None
+            last_alert_day = str(row["traffic_daily_alert_day"] or "")
+            # Check yesterday first if a midnight-straddling heartbeat pushed it over threshold.
+            candidates = (day,) if last_alert_day >= prev_day["day_key"] else (prev_day, day)
+            for target_day in candidates:
+                agg = conn.execute(
+                    """SELECT
+                           COALESCE(SUM(rx_bytes + unallocated_rx_bytes + estimated_rx_bytes), 0) AS rx_sum,
+                           COALESCE(SUM(tx_bytes + unallocated_tx_bytes + estimated_tx_bytes), 0) AS tx_sum
+                       FROM node_traffic_5m
+                       WHERE node_id = ? AND bucket_ts >= ? AND bucket_ts < ?""",
+                    (node_id, target_day["day_start_ts"], target_day["next_day_start_ts"]),
+                ).fetchone()
+                rx_bytes = min(MAX_SAFE_INTEGER, int(agg["rx_sum"] or 0)) if agg else 0
+                tx_bytes = min(MAX_SAFE_INTEGER, int(agg["tx_sum"] or 0)) if agg else 0
+                total_bytes = min(MAX_SAFE_INTEGER, rx_bytes + tx_bytes)
+                if total_bytes > threshold_bytes:
+                    conn.execute(
+                        "UPDATE nodes SET traffic_daily_alert_day = ? WHERE id = ?",
+                        (target_day["day_key"], node_id),
+                    )
+                    return {
+                        "day_key": target_day["day_key"],
+                        "threshold_gb": thr_gb,
+                        "rx_bytes": rx_bytes,
+                        "tx_bytes": tx_bytes,
+                        "total_bytes": total_bytes,
+                        "iface": str(row["traffic_sample_iface"] or row["traffic_last_iface"] or ""),
+                    }
+            return None
+
     def healthy(self):
         if not self._lock.acquire(timeout=0.5):
             return False
@@ -1907,6 +1964,20 @@ class Database:
             records = collector_health.merge(_safe_json_loads(row[0], {}), reports, now)
             conn.execute("UPDATE nodes SET collector_health_json=? WHERE id=?", (json.dumps(records), node_id))
             return collector_health.describe(records, now, now, self.offline_seconds)["collector_health"]
+
+    def retire_node_collector(self, node_id: str, collector: str) -> Optional[Dict[str, Any]]:
+        now = int(time.time())
+        with self.tx() as conn:
+            row = conn.execute("SELECT collector_health_json, last_seen_at FROM nodes WHERE id=?", (node_id,)).fetchone()
+            if not row:
+                return None
+            last_seen = int(row[1] or 0)
+            records = collector_health.retire(
+                _safe_json_loads(row[0], {}), collector, now,
+                last_seen=last_seen, offline_seconds=self.offline_seconds,
+            )
+            conn.execute("UPDATE nodes SET collector_health_json=? WHERE id=?", (json.dumps(records), node_id))
+            return collector_health.describe(records, last_seen, now, self.offline_seconds)
 
     def _serialize_node(self, row: sqlite3.Row, mask_ip: bool = False, today=None) -> Dict[str, Any]:
         keys = set(row.keys())

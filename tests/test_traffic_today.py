@@ -269,3 +269,106 @@ class TrafficHTTP(unittest.TestCase):
             conn.execute("UPDATE sessions SET via_recovery=1")
         for path in paths:
             self.assertEqual(h.request("GET", path, cookie=cookie)[0], 403)
+
+    def test_daily_traffic_alert_threshold_once_per_day_and_rollback(self):
+        with tempfile.TemporaryDirectory() as folder:
+            database = db.Database(str(Path(folder) / "daily.db"))
+            self.addCleanup(database.close)
+            database.create_node(NODE, "tokyo", "hash-1")
+            bounds = db.get_local_day_bounds()
+            day1 = bounds["day_start_ts"] + 600
+            day2 = bounds["next_day_start_ts"] + 600
+            gib = 1024 ** 3
+            # Huge finite or negative threshold safely ignored/falls back
+            self.assertIsNone(database.check_daily_traffic_alert(NODE, 1e300, now_ts=day1))
+            self.assertIsNone(database.check_daily_traffic_alert(NODE, -1, now_ts=day1))
+            # Midnight-straddling heartbeat pushing yesterday over 100 GiB still alerts for yesterday
+            midnight_node = "node-00000099"
+            database.create_node(midnight_node, "midnight", "hash-99")
+            y_end = bounds["day_start_ts"] - 10
+            t_start = bounds["day_start_ts"] + 10
+            database.record_node_heartbeat(midnight_node, "", "", dict(net_iface="eth0", net_boot_id="m1", net_rx_bytes=0, net_tx_bytes=0), [], [], [], now_ts=y_end - 30)
+            database.record_node_heartbeat(midnight_node, "", "", dict(net_iface="eth0", net_boot_id="m1", net_rx_bytes=60 * gib, net_tx_bytes=40 * gib), [], [], [], now_ts=y_end)
+            self.assertIsNone(database.check_daily_traffic_alert(midnight_node, 100, now_ts=y_end))
+            database.record_node_heartbeat(midnight_node, "", "", dict(net_iface="eth0", net_boot_id="m1", net_rx_bytes=61 * gib, net_tx_bytes=41 * gib), [], [], [], now_ts=t_start)
+            y_alert = database.check_daily_traffic_alert(midnight_node, 100, now_ts=t_start)
+            self.assertIsNotNone(y_alert)
+            self.assertNotEqual(y_alert["day_key"], bounds["day_key"])
+            self.assertEqual(y_alert["total_bytes"], 101 * gib)
+            # Disabled when threshold is 0
+            database.record_node_heartbeat(NODE, "", "", dict(net_iface="eth0", net_boot_id="b1", net_rx_bytes=0, net_tx_bytes=0), [], [], [], now_ts=day1 - 30)
+            database.record_node_heartbeat(NODE, "", "", dict(net_iface="eth0", net_boot_id="b1", net_rx_bytes=60 * gib, net_tx_bytes=40 * gib), [], [], [], now_ts=day1)
+            self.assertIsNone(database.check_daily_traffic_alert(NODE, 0, now_ts=day1))
+            # Exactly 100 GiB does NOT trigger (strictly greater than)
+            self.assertIsNone(database.check_daily_traffic_alert(NODE, 100, now_ts=day1))
+            # +1 byte triggers once and rolls back cleanly with outer transaction
+            database.record_node_heartbeat(NODE, "", "", dict(net_iface="eth0", net_boot_id="b1", net_rx_bytes=60 * gib + 1, net_tx_bytes=40 * gib), [], [], [], now_ts=day1 + 15)
+            with self.assertRaises(RuntimeError), database.tx():
+                alert = database.check_daily_traffic_alert(NODE, 100, now_ts=day1 + 15)
+                self.assertIsNotNone(alert)
+                raise RuntimeError("rollback")
+            # After rollback, still triggers on commit
+            alert = database.check_daily_traffic_alert(NODE, 100, now_ts=day1 + 15)
+            self.assertIsNotNone(alert)
+            self.assertEqual(alert["day_key"], bounds["day_key"])
+            self.assertEqual(alert["total_bytes"], 100 * gib + 1)
+            self.assertEqual(alert["iface"], "eth0")
+            # Same day does NOT trigger again
+            self.assertIsNone(database.check_daily_traffic_alert(NODE, 100, now_ts=day1 + 30))
+            # Next day resets and triggers again when > 100 GiB
+            database.record_node_heartbeat(NODE, "", "", dict(net_iface="eth0", net_boot_id="b1", net_rx_bytes=60 * gib + 1, net_tx_bytes=40 * gib), [], [], [], now_ts=day2 - 30)
+            database.record_node_heartbeat(NODE, "", "", dict(net_iface="eth0", net_boot_id="b1", net_rx_bytes=120 * gib, net_tx_bytes=81 * gib), [], [], [], now_ts=day2)
+            next_alert = database.check_daily_traffic_alert(NODE, 100, now_ts=day2)
+            self.assertIsNotNone(next_alert)
+            self.assertNotEqual(next_alert["day_key"], alert["day_key"])
+
+    def test_daily_traffic_alert_end_to_end_and_spoof_rejected(self):
+        from hub.auth import sha256_hex
+        from hub.notifier import Notifier
+        from hub.rules import build_remediation_commands, event_presentation
+        h = _HubTestHarness()
+        self.addCleanup(h.close)
+        token = "agent-secret-token-traf702"
+        h.runtime.db.create_node(NODE, "seoul", sha256_hex(token))
+        auth = {"Authorization": f"Bearer {token}"}
+        # Agent cannot spoof HUB_ONLY rule TRAF-702
+        st, _, _ = h.request("POST", "/api/v2/ingest", {
+            "batch_id": "spoof-1",
+            "events": [{"event_uid": "e1", "rule_id": "TRAF-702", "severity": "high", "title": "fake", "summary": "fake"}],
+        }, headers=auth)
+        self.assertEqual(st, 400)
+        # Seed baseline + cross 100 GiB threshold inside ingest at midday
+        now = db.get_local_day_bounds()["day_start_ts"] + 3600
+        gib = 1024 ** 3
+        with patch("hub.db.time.time", return_value=now):
+            h.runtime.db.record_node_heartbeat(
+                NODE, "", "192.0.2.1",
+                dict(net_iface="eth0", net_boot_id="b1", net_rx_bytes=0, net_tx_bytes=0),
+                [], [], [], now_ts=now - 15,
+            )
+            st, _, _ = h.request("POST", "/api/v2/ingest", {
+                "batch_id": "traf-1",
+                "metrics": {"net_iface": "eth0", "net_boot_id": "b1", "net_rx_bytes": 60 * gib, "net_tx_bytes": 41 * gib},
+                "events": [],
+            }, headers=auth)
+            self.assertEqual(st, 200)
+            events, _ = h.runtime.db.query_events(rule_id="TRAF-702")
+            self.assertEqual(len(events), 1)
+            ev = events[0]
+            self.assertEqual(ev["severity"], "high")
+            self.assertIn("单日流量超限", ev["title"])
+            pres = event_presentation(ev)
+            self.assertIn("今日流量", " ".join(pres["action_steps"]))
+            self.assertTrue(build_remediation_commands(ev))
+            self.assertEqual(
+                Notifier.cooldown_key(ev),
+                (NODE, "TRAF-702", str(ev["raw"]["day_key"]), str(ev["raw"]["threshold_gb"])),
+            )
+            # Second ingest same day does not duplicate TRAF-702
+            st, _, _ = h.request("POST", "/api/v2/ingest", {
+                "batch_id": "traf-2",
+                "metrics": {"net_iface": "eth0", "net_boot_id": "b1", "net_rx_bytes": 65 * gib, "net_tx_bytes": 42 * gib},
+                "events": [],
+            }, headers=auth)
+            self.assertEqual(st, 200)
+            self.assertEqual(len(h.runtime.db.query_events(rule_id="TRAF-702")[0]), 1)

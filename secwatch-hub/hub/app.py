@@ -900,6 +900,11 @@ def make_handler(runtime: HubRuntime):
                 if self._require_user(check_csrf=True):
                     self._handle_rotate_token(node_match[1])
                 return
+            retire_match = re.fullmatch(rf"/api/nodes/{NODE_ID}/collectors/([a-z]{{2,16}})/retire", path)
+            if retire_match:
+                if self._require_user(check_csrf=True):
+                    self._handle_retire_collector(retire_match[1], retire_match[2])
+                return
             if path == "/api/whitelist":
                 if self._require_user(check_csrf=True):
                     self._handle_create_whitelist()
@@ -1741,6 +1746,35 @@ def make_handler(runtime: HubRuntime):
                     )
                     published.append((traf_ev, True))
 
+                daily_alert = runtime.db.check_daily_traffic_alert(
+                    node_id, runtime.config.daily_traffic_alert_gb,
+                )
+                if daily_alert:
+                    total_gb = daily_alert["total_bytes"] / (1024 ** 3)
+                    tx_gb = daily_alert["tx_bytes"] / (1024 ** 3)
+                    rx_gb = daily_alert["rx_bytes"] / (1024 ** 3)
+                    thr_gb = daily_alert["threshold_gb"]
+                    daily_ev = runtime.db.insert_event(
+                        node_id=node_id,
+                        node_name=node_name,
+                        rule_id="TRAF-702",
+                        ts=int(time.time()),
+                        severity="high",
+                        category="network",
+                        title=f"单日流量超限: {node_name} 今日已用 {total_gb:.2f} GB",
+                        summary=(
+                            f"{daily_alert['day_key']} 主网卡双向总流量已达 {total_gb:.2f} GB"
+                            f"（↑ {tx_gb:.2f} GB / ↓ {rx_gb:.2f} GB），超过单日阈值 {thr_gb:g} GB"
+                        ),
+                        src_ip="",
+                        target=daily_alert["iface"] or node_id,
+                        count=1,
+                        status="open",
+                        whitelisted=0,
+                        raw=daily_alert,
+                    )
+                    published.append((daily_ev, True))
+
                 if was_offline:
                     runtime.db.auto_resolve_offline_events(node_id)
                     rec_ev = runtime.db.insert_event(
@@ -2186,6 +2220,19 @@ def make_handler(runtime: HubRuntime):
                 return
             LOG.info("Admin action=rotate_token target=%s", node_id)
             self._send_json(200, {"ok": True, "node_id": node_id, "token": plain_token, **rotation})
+
+        def _handle_retire_collector(self, node_id: str, collector: str) -> None:
+            try:
+                health = self._admin_write(runtime.db.retire_node_collector, node_id, collector)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            if health is None:
+                self._send_json(404, {"error": "节点不存在"})
+                return
+            LOG.info("Admin action=retire_collector target=%s:%s", node_id, collector)
+            runtime.sse.publish("node_update", {"node_id": node_id, "collector_retired": collector})
+            self._send_json(200, {"ok": True, "health": health})
 
         def _handle_event_whitelist(self, event_id: int) -> None:
             outcome, ev, rule = self._admin_write(
