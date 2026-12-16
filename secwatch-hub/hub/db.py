@@ -2197,9 +2197,13 @@ class Database:
 
     def auto_resolve_offline_events(self, node_id: str) -> int:
         with self.tx() as conn:
-            return conn.execute("""UPDATE events SET presence_state='gone'
-                WHERE node_id=? AND rule_id='NODE-902' AND presence_state IN ('active','unknown')""",
-                                (node_id,)).rowcount
+            return conn.execute(
+                """UPDATE events
+                   SET presence_state = 'gone',
+                       status = CASE WHEN status = 'open' THEN 'resolved' ELSE status END
+                   WHERE node_id = ? AND rule_id = 'NODE-902' AND presence_state IN ('active', 'unknown')""",
+                (node_id,),
+            ).rowcount
 
     def insert_event(
         self,

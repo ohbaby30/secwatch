@@ -1086,3 +1086,59 @@ class AgentReliabilityFixTests(unittest.TestCase):
         }}, now)
         self.assertEqual(merged["ssh"]["reason"], "command_timeout")
         self.assertEqual(merged["ssh"]["last_issue_reason"], "command_timeout")
+
+
+class NodeOfflineRecoveryTests(unittest.TestCase):
+    def test_node_recovery_auto_resolves_open_offline_alert(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = db.Database(str(Path(tmp) / "secwatch.db"))
+            self.addCleanup(store.close)
+            store.create_node("node-1", "Oracle - Seoul", "tok-1")
+            now = int(time.time())
+            store.record_node_heartbeat(
+                "node-1", os_info="Debian 12", ip="198.51.100.10",
+                metrics={}, collectors=[], listening_ports=[], service_clients=[],
+                now_ts=now - 120,
+            )
+
+            offline_events = store.record_offline_alerts(90)
+            self.assertEqual(len(offline_events), 1)
+            ev_id = offline_events[0]["id"]
+            self.assertEqual((offline_events[0]["status"], offline_events[0]["presence_state"]), ("open", "active"))
+            self.assertEqual(store.get_dashboard_summary()["kpi"]["open_high_alerts"], 1)
+
+            self.assertEqual(store.auto_resolve_offline_events("node-1"), 1)
+            resolved_ev = store.get_event(ev_id)
+            assert resolved_ev is not None
+            self.assertEqual(resolved_ev["status"], "resolved")
+            self.assertEqual(resolved_ev["presence_state"], "gone")
+            self.assertIsNone(resolved_ev["reviewed_at"])
+            self.assertEqual(resolved_ev["status_badge"], "自动归档")
+            self.assertEqual(resolved_ev["status_reason"], "节点已恢复上报心跳，失联告警由系统自动归档")
+            self.assertEqual(store.get_dashboard_summary()["kpi"]["open_high_alerts"], 0)
+
+            # Reopened historical NODE-902 (already presence_state='gone') must not be auto-closed on later recovery.
+            self.assertTrue(store.update_event_status(ev_id, "open"))
+            self.assertEqual(store.auto_resolve_offline_events("node-1"), 0)
+            reopened_ev = store.get_event(ev_id)
+            assert reopened_ev is not None
+            self.assertEqual(reopened_ev["status"], "open")
+
+            # Manually ignored NODE-902 during outage stays ignored with reviewed_at intact after recovery.
+            store.record_node_heartbeat(
+                "node-1", os_info="Debian 12", ip="198.51.100.10",
+                metrics={}, collectors=[], listening_ports=[], service_clients=[],
+                now_ts=now - 10,
+            )
+            with store.tx() as conn:
+                conn.execute("UPDATE nodes SET last_seen_at = ? WHERE id = ?", (now - 200, "node-1"))
+            second_events = store.record_offline_alerts(90)
+            self.assertEqual(len(second_events), 1)
+            ev2_id = second_events[0]["id"]
+            self.assertTrue(store.update_event_status(ev2_id, "ignored"))
+            self.assertEqual(store.auto_resolve_offline_events("node-1"), 1)
+            ignored_ev = store.get_event(ev2_id)
+            assert ignored_ev is not None
+            self.assertEqual(ignored_ev["status"], "ignored")
+            self.assertEqual(ignored_ev["presence_state"], "gone")
+            self.assertIsNotNone(ignored_ev["reviewed_at"])

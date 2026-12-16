@@ -732,6 +732,8 @@ def describe_event_resolution(event: Dict[str, Any]) -> Tuple[str, str]:
             if rule_id == "WEB-401":
                 return "自动归档", "未记录 2xx 或 3xx 响应，按外围扫描规则自动归档"
             return "自动归档", "按外围扫描规则自动归档，未更改服务器"
+        if rule_id == "NODE-902" and presence == "gone":
+            return "自动归档", "节点已恢复上报心跳，失联告警由系统自动归档"
         if presence == "gone":
             return "自动归档", "后续扫描确认目标已消失或恢复，由系统自动归档"
         if rule_id == "NET-303":
