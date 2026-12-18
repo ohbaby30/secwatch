@@ -268,7 +268,7 @@ class RenderTests(unittest.TestCase):
     def test_caddy_compose_pins_version_and_keeps_security(self):
         spec = make_spec("caddy", "/opt/secwatch-hub", email="ops@example.com")
         compose = ih.render_compose(spec)
-        self.assertIn("ghcr.io/ohbaby30/secwatch-hub:v3.1.0", compose)
+        self.assertIn("ghcr.io/ohbaby30/secwatch-hub:v3.1.1", compose)
         self.assertIn("caddy:2.11.9-alpine", compose)
         self.assertIn("read_only: true", compose)
         self.assertIn("cap_drop:\n      - ALL", compose)
@@ -314,7 +314,7 @@ class RenderTests(unittest.TestCase):
             self.assertNotIn("sudo", readme)
             metadata = json.loads((Path(directory) / "install-hub.json").read_text(encoding="utf-8"))
             self.assertEqual(metadata["mode"], "nginx")
-            self.assertEqual(metadata["hub_version"], "3.1.0")
+            self.assertEqual(metadata["hub_version"], "3.1.1")
             self.assertEqual(metadata["ingress_network"], "secwatch-secwatch-hub-ingress")
 
             directory2 = str(Path(root) / "host-caddy")
