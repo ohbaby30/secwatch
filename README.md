@@ -49,6 +49,9 @@ SecWatch 是一款自托管的安全看板，面向 Debian 和 Ubuntu 服务器�
 - 一个域名，其 A 记录（IPv4）指向这台服务器的公网 IP。使用 Cloudflare 时选择「仅 DNS」。
 - 本机 TCP 80、443 端口未被占用，且云安全组或防火墙已对公网放行。安装器不会修改防火墙。
 
+> [!NOTE]
+> **IP 归属地查询默认开启。** Hub 会按需把登录、访客和安全事件来源的公网 IP 发给 `ipwho.is`。如需在首次启动前关闭，请把下方命令末尾的 `./install-hub` 改成 `./install-hub --no-geoip`。
+
 在**主控服务器**的 root 会话中进入一个空目录，运行：
 
 ```bash
@@ -156,7 +159,9 @@ sudo install -d -m 700 -o 10001 -g 10001 ./data
 vi .env
 ```
 
-**第二步：在 `.env` 中确认监听范围。** [配置模板](secwatch-hub/.env.example)默认绑定 `0.0.0.0:8780`，并启用安全 Cookie。建议浏览器和 Agent 统一通过 HTTPS 访问。
+**第二步：在 `.env` 中确认隐私和监听设置。** 如不希望外部查询公网 IP，请在首次启动前设置 `SECWATCH_GEOIP_ENABLED=false`。
+
+[配置模板](secwatch-hub/.env.example)默认绑定 `0.0.0.0:8780`，并启用安全 Cookie。建议浏览器和 Agent 统一通过 HTTPS 访问。
 
 | 部署方式 | 建议配置 |
 | :--- | :--- |
@@ -212,7 +217,7 @@ sudo cat ./data/secwatch.db.initial-password
 - **Telegram**：使用出站长轮询，可用 `/status`、`/pending` 查询状态与待处理事件。群聊默认只允许查询，开放处理权限前请配置允许的用户 ID。
 - **Webhook**：与 Telegram 独立重试。私网地址默认关闭，需要时设置 `SECWATCH_ALLOW_PRIVATE_WEBHOOK=1`；回环、链路本地和云元数据等受限目标始终被拒绝。
 - **数据保留**：默认高危及严重事件 30 天、中危 14 天、信息记录 7 天。
-- **IP 归属地**：查询公网 IP 归属地会访问外部服务，可用 `SECWATCH_GEOIP_ENABLED=false` 关闭。
+- **IP 归属地**默认通过 `ipwho.is` 查询公网 IP，结果在本机缓存 30 天。已有实例可按[GeoIP 隐私与关闭方法](docs/安装主控端.md#geoip-隐私与关闭方法)调整。
 
 ## 账号救援
 
@@ -265,6 +270,14 @@ Debian / Ubuntu                         Docker Compose
 - **断网补报**：Agent 使用 5 MiB 本地持久化队列，容量紧张时优先保留高危和严重事件。Hub 按事件标识去重，支持 30 天内重投。
 - **存储与查询**：Hub 使用 Python 3.11 标准库和 SQLite WAL。跨节点分析通过独立只读连接查询，并设有并发和时间上限。前端不依赖外部 CDN，支持浅色、深色和跟随系统。
 - **更新信任**：执行更新命令时，Agent 从 Hub 的受鉴权端点拉取文件，校验 SHA-256 和语法后原子替换；启动就绪检查失败时，更新器会尝试回退。校验值和文件来自同一 Hub，未提供独立的离线签名。
+
+## 安全漏洞
+
+发现疑似漏洞时，请[私密报告](https://github.com/ohbaby30/secwatch/security/advisories/new)，不要在公开 Issue 或 PR 披露细节。参见[安全报告指南](SECURITY.md)。报告漏洞无需签署 CLA。
+
+## 参与贡献
+
+欢迎报告问题或提出建议，无需签署协议。希望提交代码、文档或其他作品的外部贡献者，请先阅读[贡献指南](CONTRIBUTING.md)和[个人贡献者许可协议](CLA.md)。你保留版权，同时允许项目方再许可，并将贡献用于闭源或收费版本。
 
 ## 许可证
 

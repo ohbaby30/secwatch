@@ -231,6 +231,27 @@ class ValidationTests(unittest.TestCase):
 
 
 class RenderTests(unittest.TestCase):
+    def test_geoip_plan_matches_first_start_configuration(self):
+        for flags, value, hint in [([], "true", "ipwho.is"), (["--no-geoip"], "false", "GeoIP 已关闭")]:
+            with self.subTest(flags=flags):
+                args = parse_args(["--domain", "sec.example.com", "--mode", "caddy",
+                                   "--dir", "/opt/secwatch-hub", "--yes"] + flags)
+                spec = ih.build_spec(args, args.mode, make_probe())
+                lines = ih.render_env(spec).splitlines()
+                self.assertEqual([s for s in lines if s.startswith("SECWATCH_GEOIP_ENABLED=")],
+                                 ["SECWATCH_GEOIP_ENABLED=" + value])
+                plan = ih.build_actions(args, make_probe(), spec)
+                self.assertIn(hint, plan[0])
+                if not flags:
+                    self.assertIn("--no-geoip", plan[0])
+
+    def test_geoip_opt_out_cannot_change_a_read_only_check(self):
+        with mock.patch.object(sys, "stderr", io.StringIO()), mock.patch.object(ih, "do_check") as check:
+            with self.assertRaises(SystemExit) as error:
+                ih.main(["--check", "--no-geoip"])
+            self.assertEqual(error.exception.code, 2)
+            check.assert_not_called()
+
     def test_env_keeps_initial_password_automatic(self):
         spec = make_spec("caddy", "/opt/secwatch-hub")
         env_text = ih.render_env(spec)
@@ -687,6 +708,7 @@ class SystemAndPlanTests(unittest.TestCase):
                 runner.assert_not_called()
                 writer.assert_not_called()
                 self.assertIn("--dry-run", out.getvalue())
+                self.assertIn("ipwho.is", out.getvalue())
 
             Path(directory).mkdir()
             marker = Path(directory) / "keep"

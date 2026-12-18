@@ -350,7 +350,8 @@ SECWATCH_DAILY_TRAFFIC_ALERT_GB=100
 SECWATCH_RETENTION_HIGH_DAYS=30
 SECWATCH_RETENTION_MEDIUM_DAYS=14
 SECWATCH_RETENTION_INFO_DAYS=7
-SECWATCH_GEOIP_ENABLED=true
+# GeoIP 默认将待查询的公网 IP 发往 ipwho.is，结果在本机缓存 30 天。false 仅关闭 GeoIP 外部查询。
+SECWATCH_GEOIP_ENABLED={geoip_enabled}
 SECWATCH_TELEGRAM_BOT_TOKEN=
 SECWATCH_TELEGRAM_CHAT_ID=
 SECWATCH_TELEGRAM_INTERACTIVE=true
@@ -367,6 +368,7 @@ def render_env(spec: "DeploymentSpec") -> str:
         admin_user="admin",
         bind_addr=spec.hub_bind_ip,
         bind_port=str(HUB_PORT),
+        geoip_enabled="true" if spec.geoip_enabled else "false",
         trusted_proxies=spec.trusted_proxies,
     )
     if spec.mode == "caddy":
@@ -658,6 +660,7 @@ class DeploymentSpec:
     ingress_network: Optional[str] = None
     npm_ip: Optional[str] = None
     npm_container: Optional[str] = None
+    geoip_enabled: bool = True
 
 
 def read_os_release(path: str = "/etc/os-release") -> Dict[str, str]:
@@ -1122,6 +1125,7 @@ def build_spec(args: argparse.Namespace, mode: str, probe: Dict[str, Any]) -> De
         ingress_network=ingress_network,
         npm_ip=npm_ip,
         npm_container=npm_container,
+        geoip_enabled=not args.no_geoip,
     )
 
 
@@ -1296,6 +1300,13 @@ def build_checks(args: argparse.Namespace, probe: Dict[str, Any], spec: Deployme
 
 def build_actions(args: argparse.Namespace, probe: Dict[str, Any], spec: DeploymentSpec) -> List[str]:
     actions: List[str] = []
+    if spec.geoip_enabled:
+        actions.append(
+            "GeoIP 已开启。Hub 会按需将登录、访客和事件来源的公网 IP 发往 ipwho.is，结果在本机缓存 30 天。"
+            "不希望外发这些查询时，请取消并加 --no-geoip 重新运行。"
+        )
+    else:
+        actions.append("GeoIP 已关闭。Hub 不会向外部服务查询 IP 归属地。")
     docker = probe["docker"]
     if not docker["binary"]:
         actions.append(
@@ -2245,6 +2256,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--npm-network", help="npm-same 模式共享 Docker 网络名，默认 %s" % DEFAULT_NPM_NETWORK)
     parser.add_argument("--npm-container", help="npm-same 模式现有 NPM 容器名（网络中唯一容器时可省略）")
     parser.add_argument("--npm-ip", help="npm-same 模式 NPM 容器在该网络上的单个私网 IPv4（禁止网段）")
+    parser.add_argument("--no-geoip", action="store_true", help="新装时关闭外部 IP 归属地查询（默认开启）")
     parser.add_argument("--yes", action="store_true", help="明确同意执行安装（非交互环境必需）")
     parser.add_argument("--dry-run", action="store_true", help="只读预检并展示计划，不做任何更改")
     parser.add_argument("--check", "--recheck", dest="check", action="store_true",
@@ -2255,6 +2267,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.check and args.no_geoip:
+        parser.error("--check 只读，--no-geoip 仅用于新装或预检")
     if args.check and args.dry_run:
         parser.error("--check 与 --dry-run 不能同时使用")
     try:
