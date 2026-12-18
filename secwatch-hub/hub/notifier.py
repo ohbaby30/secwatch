@@ -525,6 +525,10 @@ class Notifier:
                 LOG.error("Outbox %s task %d expired", channel, task["id"])
                 return True
             event = json.loads(task["payload"])
+            if self._source_event_recovered(task, event):
+                self.db.finish_delivery(task, "cancelled", now, False)
+                LOG.warning("Outbox %s task %d cancelled after source event recovered", channel, task["id"])
+                return True
             if not self._take_send_slot(channel + ":" + event["node_id"]):
                 self.db.finish_delivery(task, "pending", now + 15, False)
                 return True
@@ -549,6 +553,15 @@ class Notifier:
                 self.db.finish_delivery(task, "pending", now + delay, True)
                 LOG.warning("Outbox %s task %d retry in %ds", channel, task["id"], delay)
         return True
+
+    def _source_event_recovered(self, task: dict, event: dict) -> bool:
+        # Only NODE-902 offline snapshots are cancelled after recovery; other rules keep their semantics.
+        if event.get("rule_id") != "NODE-902":
+            return False
+        current = self.db.get_event(int(task["event_id"]))
+        if current is None:
+            return False
+        return current.get("rule_id") == "NODE-902" and current.get("presence_state") == "gone"
 
     def _run(self) -> None:
         while not self._stop.is_set():

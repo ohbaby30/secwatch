@@ -1841,7 +1841,7 @@ def make_handler(runtime: HubRuntime):
                         ts=int(time.time()),
                         severity="high",
                         category="network",
-                        title=f"单日流量超限: {node_name} 今日已用 {total_gb:.2f} GB",
+                        title=f"单日流量超限: {node_name} {daily_alert['day_key']} 已用 {total_gb:.2f} GB",
                         summary=(
                             f"{daily_alert['day_key']} 主网卡双向总流量已达 {total_gb:.2f} GB"
                             f"（↑ {tx_gb:.2f} GB / ↓ {rx_gb:.2f} GB），超过单日阈值 {thr_gb:g} GB"

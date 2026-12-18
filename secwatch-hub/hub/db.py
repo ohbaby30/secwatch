@@ -497,6 +497,7 @@ class Database:
                 ("presence_state", "TEXT NOT NULL DEFAULT 'na'"),
                 ("first_seen_at", "INTEGER"), ("first_raw_json", "TEXT"),
                 ("finding_key", "TEXT"), ("reviewed_at", "INTEGER"),
+                ("reopened", "INTEGER NOT NULL DEFAULT 0"),
                 ("instance_ids", "BLOB NOT NULL DEFAULT X''"),
                 ("instance_samples_json", "TEXT NOT NULL DEFAULT '[]'"),
             ):
@@ -2069,8 +2070,16 @@ class Database:
         now = int(time.time())
         with self.tx() as conn:
             if cooldown and conn.execute(
-                """SELECT 1 FROM notification_outbox WHERE channel=? AND cooldown_key=?
-                   AND ((state='pending' AND created_at>?) OR (state='sent' AND finished_at>?))
+                """SELECT 1 FROM notification_outbox o
+                   WHERE o.channel=? AND o.cooldown_key=?
+                     AND (
+                       (o.state='pending' AND o.created_at>?
+                        AND NOT EXISTS (
+                          SELECT 1 FROM events e WHERE e.id=o.event_id
+                            AND e.rule_id='NODE-902' AND e.presence_state='gone'
+                        ))
+                       OR (o.state='sent' AND o.finished_at>?)
+                     )
                    LIMIT 1""",
                 (channel, cooldown_key, now - cooldown, now - cooldown),
             ).fetchone():
@@ -2200,7 +2209,7 @@ class Database:
             return conn.execute(
                 """UPDATE events
                    SET presence_state = 'gone',
-                       status = CASE WHEN status = 'open' THEN 'resolved' ELSE status END
+                       status = CASE WHEN status = 'open' AND reopened = 0 THEN 'resolved' ELSE status END
                    WHERE node_id = ? AND rule_id = 'NODE-902' AND presence_state IN ('active', 'unknown')""",
                 (node_id,),
             ).rowcount
@@ -2397,14 +2406,24 @@ class Database:
 
     def update_event_status(self, event_id: int, status: str) -> bool:
         with self.tx() as conn:
-            cur = conn.execute("UPDATE events SET status=?, reviewed_at=? WHERE id=?",
-                               (status, None if status == "open" else int(time.time()), event_id))
+            cur = conn.execute(
+                """UPDATE events SET
+                       reopened = CASE WHEN status != 'open' AND ? = 'open' THEN 1 ELSE reopened END,
+                       status = ?, reviewed_at = ?
+                   WHERE id = ?""",
+                (status, status, None if status == "open" else int(time.time()), event_id),
+            )
             return cur.rowcount > 0
 
     def update_event_status_if_open(self, event_id: int, status: str) -> bool:
         with self.tx() as conn:
-            cur = conn.execute("UPDATE events SET status=?, reviewed_at=? WHERE id=? AND status = 'open'",
-                               (status, None if status == "open" else int(time.time()), event_id))
+            cur = conn.execute(
+                """UPDATE events SET
+                       reopened = CASE WHEN status != 'open' AND ? = 'open' THEN 1 ELSE reopened END,
+                       status = ?, reviewed_at = ?
+                   WHERE id = ? AND status = 'open'""",
+                (status, status, None if status == "open" else int(time.time()), event_id),
+            )
             return cur.rowcount > 0
 
     def whitelist_event_source(
@@ -2454,8 +2473,11 @@ class Database:
         if not event_ids:
             return 0
         placeholders = ",".join("?" for _ in event_ids)
-        sql = f"UPDATE events SET status=?, reviewed_at=? WHERE id IN ({placeholders})"
-        params: List[Any] = [status, None if status == "open" else int(time.time()), *event_ids]
+        sql = f"""UPDATE events SET
+                      reopened = CASE WHEN status != 'open' AND ? = 'open' THEN 1 ELSE reopened END,
+                      status = ?, reviewed_at = ?
+                  WHERE id IN ({placeholders})"""
+        params: List[Any] = [status, status, None if status == "open" else int(time.time()), *event_ids]
         if expected_status is not None:
             sql += " AND status = ?"
             params.append(expected_status)
@@ -2533,6 +2555,7 @@ class Database:
             "status": row["status"],
             "review_status": row["status"],
             "reviewed_at": row["reviewed_at"],
+            "reopened": bool(row["reopened"]),
             "presence_state": row["presence_state"],
             "finding_key": row["finding_key"],
             "first_seen_at": row["first_seen_at"],

@@ -1,6 +1,7 @@
 """Regression tests for Agent evidence and read-only event explanations."""
 from pathlib import Path
 import json
+import sqlite3
 import sys
 import shutil
 import tempfile
@@ -12,7 +13,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "secwatch-agent"), str(ROOT / "secwatch-hub")]
 import secwatch_agent as agent
-from hub import collector_health, db, rules
+from hub import collector_health, db, notifier, rules
 
 
 class EvidenceTests(unittest.TestCase):
@@ -1142,3 +1143,220 @@ class NodeOfflineRecoveryTests(unittest.TestCase):
             self.assertEqual(ignored_ev["status"], "ignored")
             self.assertEqual(ignored_ev["presence_state"], "gone")
             self.assertIsNotNone(ignored_ev["reviewed_at"])
+
+
+class OfflineNotificationAndReopenRegressionTests(unittest.TestCase):
+    def _offline_fixture(self, store):
+        store.create_node("node-1", "Oracle - Seoul", "tok-1")
+        now = int(time.time())
+        store.record_node_heartbeat(
+            "node-1", os_info="Debian 12", ip="198.51.100.10",
+            metrics={}, collectors=[], listening_ports=[], service_clients=[],
+            now_ts=now - 200,
+        )
+        events = store.record_offline_alerts(90)
+        self.assertEqual(len(events), 1)
+        return now, events[0]
+
+    def test_pending_notifications_cancelled_after_recovery_without_blocking_new_outage(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = db.Database(str(Path(tmp) / "secwatch.db"))
+            self.addCleanup(store.close)
+            now, offline = self._offline_fixture(store)
+            cfg = SimpleNamespace(
+                telegram_bot_token="123456:abcdefghijklmnopqrstuvwxyz",
+                telegram_chat_id="100",
+                telegram_interactive=False,
+                telegram_group_actions=False,
+                telegram_allowed_user_ids=(),
+                webhook_url="https://hooks.example.com/alert",
+                notify_cooldown_seconds=300,
+                allow_private_webhook=False,
+            )
+            calls = []
+            fail = True
+
+            def poster(url, payload):
+                calls.append((url, payload))
+                return (False, "timeout") if fail else (True, "HTTP 200")
+
+            nt = notifier.Notifier(store, cfg, poster=poster)
+            with store.tx():
+                nt.stage(offline)
+            with store.tx() as conn:
+                self.assertEqual(conn.execute(
+                    "SELECT COUNT(*) FROM notification_outbox WHERE event_id=? AND state='pending'",
+                    (offline["id"],),
+                ).fetchone()[0], 2)
+                conn.execute("UPDATE notification_outbox SET due_at=0 WHERE state='pending'")
+
+            # First delivery attempt fails, leaving both channel tasks as pending retries.
+            self.assertTrue(nt.dispatch_one("webhook"))
+            self.assertTrue(nt.dispatch_one("telegram"))
+            self.assertEqual(len(calls), 2)
+            with store.tx() as conn:
+                rows = conn.execute(
+                    "SELECT channel,state,attempts FROM notification_outbox WHERE event_id=? ORDER BY channel",
+                    (offline["id"],),
+                ).fetchall()
+                self.assertEqual([(r["channel"], r["state"], r["attempts"]) for r in rows],
+                                 [("telegram", "pending", 1), ("webhook", "pending", 1)])
+
+            # Recovery archives the offline event; a fresh outage arrives before the old retry is due.
+            self.assertEqual(store.auto_resolve_offline_events("node-1"), 1)
+            store.record_node_heartbeat(
+                "node-1", os_info="Debian 12", ip="198.51.100.10",
+                metrics={}, collectors=[], listening_ports=[], service_clients=[],
+                now_ts=now,
+            )
+            with store.tx() as conn:
+                conn.execute("UPDATE nodes SET last_seen_at = ? WHERE id = ?", (now - 200, "node-1"))
+            new_offline = store.record_offline_alerts(90)[0]
+            with store.tx():
+                nt.stage(new_offline)
+            with store.tx() as conn:
+                rows = conn.execute(
+                    "SELECT event_id,channel,state FROM notification_outbox ORDER BY id"
+                ).fetchall()
+                self.assertEqual([(r["event_id"], r["channel"], r["state"]) for r in rows], [
+                    (offline["id"], "telegram", "pending"),
+                    (offline["id"], "webhook", "pending"),
+                    (new_offline["id"], "telegram", "pending"),
+                    (new_offline["id"], "webhook", "pending"),
+                ])
+                conn.execute("UPDATE notification_outbox SET due_at=0 WHERE state='pending'")
+
+            # Old retries are cancelled before network I/O; the new outage still delivers normally.
+            fail = False
+            calls.clear()
+            self.assertTrue(nt.dispatch_one("webhook"))
+            self.assertTrue(nt.dispatch_one("webhook"))
+            self.assertTrue(nt.dispatch_one("telegram"))
+            self.assertTrue(nt.dispatch_one("telegram"))
+            self.assertEqual(len(calls), 2)
+            sent_ids = {payload["event"]["id"] for _url, payload in calls if "event" in payload}
+            self.assertEqual(sent_ids, {new_offline["id"]})
+            with store.tx() as conn:
+                rows = conn.execute(
+                    "SELECT event_id,channel,state,attempts,payload FROM notification_outbox ORDER BY id"
+                ).fetchall()
+                by_event = {(r["event_id"], r["channel"]): r for r in rows}
+                for channel in ("telegram", "webhook"):
+                    old = by_event[(offline["id"], channel)]
+                    self.assertEqual((old["state"], old["attempts"], old["payload"]), ("cancelled", 1, ""))
+                    new = by_event[(new_offline["id"], channel)]
+                    self.assertEqual((new["state"], new["attempts"]), ("sent", 1))
+
+    def test_other_rule_pending_retry_keeps_existing_semantics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = db.Database(str(Path(tmp) / "secwatch.db"))
+            self.addCleanup(store.close)
+            store.create_node("node-1", "Oracle - Seoul", "tok-1")
+            cfg = SimpleNamespace(
+                telegram_bot_token="123456:abcdefghijklmnopqrstuvwxyz",
+                telegram_chat_id="100",
+                telegram_interactive=False,
+                telegram_group_actions=False,
+                telegram_allowed_user_ids=(),
+                webhook_url="https://hooks.example.com/alert",
+                notify_cooldown_seconds=300,
+                allow_private_webhook=False,
+            )
+            ev = store.insert_event(
+                node_id="node-1", node_name="Oracle - Seoul", rule_id="SSH-102", ts=int(time.time()),
+                severity="high", category="ssh", title="SSH 登录成功", summary="demo",
+                src_ip="198.51.100.20", target="root", count=1, status="open", whitelisted=0, raw={},
+            )
+            calls = []
+            nt = notifier.Notifier(store, cfg, poster=lambda url, payload: (calls.append(payload) or (True, "HTTP 200")))
+            with store.tx():
+                nt.stage(ev)
+            self.assertTrue(store.update_event_status(ev["id"], "resolved"))
+            with store.tx() as conn:
+                conn.execute("UPDATE notification_outbox SET due_at=0 WHERE state='pending'")
+            self.assertTrue(nt.dispatch_one("webhook"))
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0]["event"]["id"], ev["id"])
+
+    def test_reopened_offline_alert_stays_open_after_recovery_single_and_batch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = db.Database(str(Path(tmp) / "secwatch.db"))
+            self.addCleanup(store.close)
+            now = int(time.time())
+            for node_id in ("node-1", "node-2", "node-3"):
+                store.create_node(node_id, node_id, "tok-" + node_id)
+                store.record_node_heartbeat(
+                    node_id, os_info="Debian 12", ip="198.51.100.10",
+                    metrics={}, collectors=[], listening_ports=[], service_clients=[],
+                    now_ts=now - 200,
+                )
+            events = {ev["node_id"]: ev for ev in store.record_offline_alerts(90)}
+            self.assertEqual(set(events), {"node-1", "node-2", "node-3"})
+
+            # Single reopen after ignore.
+            ev1_id = events["node-1"]["id"]
+            self.assertTrue(store.update_event_status(ev1_id, "ignored"))
+            self.assertFalse(store.get_event(ev1_id)["reopened"])
+            self.assertTrue(store.update_event_status(ev1_id, "open"))
+            self.assertTrue(store.get_event(ev1_id)["reopened"])
+
+            # Batch reopen after batch resolve/ignore; node-3 stays an untouched open alert.
+            ev2_id, ev3_id = events["node-2"]["id"], events["node-3"]["id"]
+            self.assertEqual(store.batch_update_event_status([ev2_id], "resolved"), 1)
+            self.assertEqual(store.batch_update_event_status([ev2_id], "open", expected_status="resolved"), 1)
+            self.assertTrue(store.get_event(ev2_id)["reopened"])
+            self.assertFalse(store.get_event(ev3_id)["reopened"])
+
+            for node_id in ("node-1", "node-2", "node-3"):
+                self.assertEqual(store.auto_resolve_offline_events(node_id), 1)
+            for node_id in ("node-1", "node-2"):
+                ev = store.get_event(events[node_id]["id"])
+                assert ev is not None
+                self.assertEqual((ev["status"], ev["presence_state"], ev["reopened"], ev["reviewed_at"]),
+                                 ("open", "gone", True, None))
+                self.assertEqual(ev["status_badge"], "待审核")
+                self.assertIn("最新扫描目标已消失", ev["status_reason"])
+            untouched = store.get_event(ev3_id)
+            assert untouched is not None
+            self.assertEqual((untouched["status"], untouched["presence_state"], untouched["reopened"]),
+                             ("resolved", "gone", False))
+            self.assertEqual(store.get_dashboard_summary()["kpi"]["open_high_alerts"], 2)
+
+    def test_legacy_db_migration_adds_reopen_marker_without_changing_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "legacy.db")
+            cx = sqlite3.connect(path)
+            cx.execute("""CREATE TABLE events(
+                id INTEGER PRIMARY KEY AUTOINCREMENT, node_id TEXT, node_name TEXT, rule_id TEXT,
+                ts INTEGER, severity TEXT, category TEXT, title TEXT, summary TEXT, src_ip TEXT,
+                target TEXT, count INTEGER, status TEXT, whitelisted INTEGER, raw_json TEXT, created_at INTEGER)""")
+            cx.executemany("""INSERT INTO events VALUES
+                (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", [
+                (1, 'n1', 'n1', 'NODE-902', 100, 'high', 'hub', '节点失联: n1', 'offline', '', 'n1',
+                 1, 'open', 0, '{"last_seen_at": 1}', 100),
+                (2, 'n1', 'n1', 'NODE-902', 90, 'high', 'hub', '节点失联: n1', 'offline', '', 'n1',
+                 1, 'resolved', 0, '{}', 90),
+                (3, 'n1', 'n1', 'SSH-101', 80, 'medium', 'ssh', 'history', 'kept', '198.51.100.7', 'ssh',
+                 1, 'ignored', 0, '{}', 80),
+            ])
+            cx.commit()
+            cx.close()
+            for _ in range(2):
+                store = db.Database(path)
+                try:
+                    rows = [store.get_event(i) for i in (1, 2, 3)]
+                    self.assertEqual([r["status"] for r in rows], ["open", "resolved", "ignored"])
+                    self.assertEqual([r["reopened"] for r in rows], [False, False, False])
+                finally:
+                    store.close()
+            store = db.Database(path)
+            self.addCleanup(store.close)
+            self.assertTrue(store.update_event_status(2, "open"))
+            reopened = store.get_event(2)
+            assert reopened is not None
+            self.assertEqual((reopened["status"], reopened["reopened"]), ("open", True))
+            self.assertEqual(store.auto_resolve_offline_events("n1"), 2)
+            self.assertEqual(store.get_event(1)["status"], "resolved")
+            self.assertEqual(store.get_event(2)["status"], "open")
+            self.assertEqual(store.get_event(2)["presence_state"], "gone")
+            self.assertEqual(store.get_event(3)["status"], "ignored")

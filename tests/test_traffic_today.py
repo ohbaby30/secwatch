@@ -373,3 +373,52 @@ class TrafficHTTP(unittest.TestCase):
             }, headers=auth)
             self.assertEqual(st, 200)
             self.assertEqual(len(h.runtime.db.query_events(rule_id="TRAF-702")[0]), 1)
+
+    def test_cross_midnight_daily_alert_title_and_guidance_use_actual_day_key(self):
+        from hub.auth import sha256_hex
+        from hub.rules import event_presentation
+        h = _HubTestHarness()
+        self.addCleanup(h.close)
+        token = secrets.token_urlsafe(32)
+        h.runtime.db.create_node(NODE, "midnight", sha256_hex(token))
+        auth = {"Authorization": f"Bearer {token}"}
+        bounds = db.get_local_day_bounds()
+        yesterday_key = db.get_local_day_bounds(bounds["day_start_ts"] - 1)["day_key"]
+        y_end = bounds["day_start_ts"] - 10
+        t_start = bounds["day_start_ts"] + 10
+        gib = 1024 ** 3
+        h.runtime.db.record_node_heartbeat(
+            NODE, "", "192.0.2.1",
+            dict(net_iface="eth0", net_boot_id="m1", net_rx_bytes=0, net_tx_bytes=0),
+            [], [], [], now_ts=y_end - 30,
+        )
+        h.runtime.db.record_node_heartbeat(
+            NODE, "", "192.0.2.1",
+            dict(net_iface="eth0", net_boot_id="m1", net_rx_bytes=60 * gib, net_tx_bytes=40 * gib),
+            [], [], [], now_ts=y_end,
+        )
+        with patch("hub.db.time.time", return_value=t_start):
+            st, _, _ = h.request("POST", "/api/v2/ingest", {
+                "batch_id": "traf-midnight",
+                "metrics": {"net_iface": "eth0", "net_boot_id": "m1",
+                            "net_rx_bytes": 61 * gib, "net_tx_bytes": 41 * gib},
+                "events": [],
+            }, headers=auth)
+            self.assertEqual(st, 200)
+            events, _ = h.runtime.db.query_events(rule_id="TRAF-702")
+            self.assertEqual(len(events), 1)
+            ev = events[0]
+            self.assertEqual(ev["raw"]["day_key"], yesterday_key)
+            self.assertIn(yesterday_key, ev["title"])
+            self.assertNotIn("今日", ev["title"])
+            pres = event_presentation(ev)
+            self.assertIn(yesterday_key, pres["display_title"])
+            self.assertNotIn("今日已用", pres["display_title"])
+            steps = " ".join(pres["action_steps"])
+            self.assertIn(yesterday_key, steps)
+            self.assertNotIn("今日流量", steps)
+            # Historical rows stored with the old hard-coded title are normalized on display.
+            legacy = dict(ev, title=f"单日流量超限: midnight 今日已用 {ev['raw']['total_bytes'] / gib:.2f} GB")
+            legacy_pres = event_presentation(legacy)
+            self.assertIn(yesterday_key, legacy_pres["display_title"])
+            self.assertNotIn("今日已用", legacy_pres["display_title"])

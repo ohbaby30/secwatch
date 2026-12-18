@@ -7,6 +7,7 @@ import ipaddress
 import json
 import re
 import shlex
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 
@@ -519,8 +520,22 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
         summary = "本期流量已达到预警阈值。" + event.get("summary", "")
         steps = ["对照服务商用量，核实计费周期和剩余配额。", "检查主要流量来源，避免超额。"]
     elif rule == "TRAF-702":
+        day_key = _text(raw.get("day_key"))
+        if day_key and "今日已用" in title:
+            title = title.replace("今日已用", f"{day_key} 已用")
+        elif day_key and day_key not in title:
+            total_bytes = raw.get("total_bytes")
+            node = event.get("node_name") or event.get("node_id") or ""
+            if type(total_bytes) in (int, float) and 0 <= total_bytes <= MAX_SAFE_INTEGER:
+                title = f"单日流量超限: {node} {day_key} 已用 {total_bytes / (1024 ** 3):.2f} GB"
         summary = "当日双向总流量已超过单日阈值。" + event.get("summary", "")
-        steps = ["在看板「今日流量」查看该节点 5 分钟波段曲线，确认异常冲高时段。", "检查该节点当前代理访客或活跃连接，必要时登录服务器核查实时流量。"]
+        if day_key and day_key != time.strftime("%Y-%m-%d", time.localtime()):
+            steps = [
+                f"该告警统计日期为 {day_key}（非当天），看板流量明细仅覆盖当前自然日；请核对服务器或服务商对应日期的流量记录，确认异常冲高时段。",
+                "检查该节点当前代理访客或活跃连接，必要时登录服务器核查实时流量。",
+            ]
+        else:
+            steps = ["在看板「今日流量」查看该节点 5 分钟波段曲线，确认异常冲高时段。", "检查该节点当前代理访客或活跃连接，必要时登录服务器核查实时流量。"]
     elif rule == "AGENT-801":
         source, path = gap_source(event, raw)
         summary = f"{source} 日志可能不完整（{path or '路径未知'}）。" + event.get("summary", "")
