@@ -7,6 +7,7 @@ on:
     tags:
       - "v*"
     paths:
+      - "LICENSE"
       - "secwatch-hub/**"
       - "secwatch-agent/**"
       - "tests/**"
@@ -111,6 +112,41 @@ jobs:
             exit 1
           fi
 
+      - name: Verify bundled LICENSE matches repository LICENSE
+        run: cmp LICENSE secwatch-hub/LICENSE
+
+      - name: Pin legal links to the build commit
+        run: |
+          python3 - <<'PIN_LEGAL_LINKS'
+          import os
+          import pathlib
+          import re
+
+          path = pathlib.Path("secwatch-hub/hub/static/index.html")
+          text = path.read_text(encoding="utf-8")
+          base = os.environ["GITHUB_SERVER_URL"].rstrip("/") + "/" + os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          links = {
+              'href="https://github.com/ohbaby30/secwatch/blob/main/LICENSE"': f'href="{base}/blob/{sha}/LICENSE"',
+              'href="https://github.com/ohbaby30/secwatch"': f'href="{base}/tree/{sha}"',
+          }
+
+          def pin_links(match):
+              block = match.group(0)
+              for old, new in links.items():
+                  if block.count(old) != 1:
+                      raise SystemExit(f"Expected one {old} per legal footer")
+                  block = block.replace(old, new)
+              return block
+
+          for tag in ("div", "footer"):
+              pattern = rf'<{tag} class="legal-foot">.*?</{tag}>'
+              text, count = re.subn(pattern, pin_links, text, flags=re.S)
+              if count != 1:
+                  raise SystemExit(f"Expected one legal {tag}, found {count}")
+          path.write_text(text, encoding="utf-8")
+          PIN_LEGAL_LINKS
+
       - name: Build and push multi-arch image
         if: steps.release_check.outputs.exists != 'true'
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
@@ -127,8 +163,36 @@ jobs:
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.title=SecWatch Hub
             org.opencontainers.image.version=${{ steps.meta.outputs.hub_version }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Smoke test the published Hub on the ephemeral Ubuntu runner
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          RELEASE: ${{ steps.meta.outputs.release }}
+        run: |
+          ref="$IMAGE:sha-${GITHUB_SHA:0:7}"
+          if [[ "$RELEASE" == true ]]; then
+            ref="${{ steps.meta.outputs.release_image }}"
+          fi
+          # Exercise real Compose and health checks without public DNS or certificates.
+          sudo python3 -B - "$ref" <<'INSTALL_CHECK'
+          import runpy
+          import sys
+          main = runpy.run_path("install-hub")["main"]
+          config = main.__globals__
+          config["HUB_IMAGE"] = sys.argv[1]
+          config["check_dns"] = lambda *a, **kw: dict(checks=[], blockers=[], warnings=[], addresses=[])
+          config["check_https_health"] = lambda domain: (False, "No TLS endpoint in CI")
+          for args in (["--yes", "--domain", "sec.example.com", "--mode", "nginx"], ["--check"]):
+              if main(args) != 3:
+                  raise SystemExit("Expected healthy Hub pending reverse proxy setup")
+          INSTALL_CHECK
+          docker exec secwatch-hub cat /app/LICENSE | cmp LICENSE -
+          curl -fsS http://127.0.0.1:8780/healthz
+          curl -fsS http://127.0.0.1:8780/ > "$RUNNER_TEMP/secwatch-index.html"
+          cmp secwatch-hub/hub/static/index.html "$RUNNER_TEMP/secwatch-index.html"
 
       - name: Publish latest from the fixed version tag
         if: steps.meta.outputs.release == 'true'

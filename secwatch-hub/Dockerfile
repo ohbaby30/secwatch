@@ -11,6 +11,7 @@ RUN useradd --system --uid 10001 --user-group --no-create-home secwatch \
 
 WORKDIR /app
 COPY --chown=root:root hub/ /app/hub/
+COPY --chown=root:root LICENSE /app/LICENSE
 RUN chmod -R a-w /app
 
 USER secwatch
