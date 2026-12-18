@@ -277,7 +277,7 @@ Debian / Ubuntu                         Docker Compose
 
 ## 参与贡献
 
-欢迎报告问题或提出建议，无需签署协议。希望提交代码、文档或其他作品的外部贡献者，请先阅读[贡献指南](CONTRIBUTING.md)和[个人贡献者许可协议](CLA.md)。你保留版权，同时允许项目方再许可，并将贡献用于闭源或收费版本。
+欢迎报告问题或提出建议，无需签署协议。希望提交代码、文档或其他作品的外部贡献者，请先阅读[贡献指南](CONTRIBUTING.md)和[个人贡献者许可协议（CLA 1.1）](CLA.md)。你保留自己依法享有的著作权。确认 CLA 后，项目方可在授权范围内再许可，并将贡献用于闭源或收费版本。
 
 ## 许可证
 
@@ -285,6 +285,6 @@ Copyright (c) 2026 ohbaby30
 
 本项目采用 **GNU Affero General Public License v3.0 only**（SPDX：`AGPL-3.0-only`）开源，完整协议见 [LICENSE](LICENSE)。已发布的 `v3.0.7` 至 `v3.0.14` 版本继续适用其发布时的 MIT 许可证；更早版本的许可不予推定。
 
-如需闭源商业集成、免除 AGPL 开源义务或获取商业双许可授权，请通过 [GitHub Issues](https://github.com/ohbaby30/secwatch/issues/new) 联系作者；提交前请勿附带密钥、令牌、密码等敏感信息。
+SecWatch 目前以开源项目形式免费提供，个人及企业均可在遵守 AGPL-3.0-only 许可证的前提下使用。项目暂未开放独立的商业授权、闭源集成授权及付费服务；未来如有相关计划，将通过官方仓库另行公布。当前安排不构成永久免费的承诺，也不限制 AGPL-3.0-only 已赋予用户的权利。
 
 [Hub 源码](secwatch-hub/) · [Agent 源码](secwatch-agent/) · [回归测试](tests/) · [构建流程](.github/workflows/docker-publish.yml) · [AGPL-3.0-only 许可证](LICENSE)
