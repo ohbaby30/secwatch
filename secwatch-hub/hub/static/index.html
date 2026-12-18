@@ -585,6 +585,24 @@
     .day-node td:nth-child(3)::before {content:"↑ "}
     .day-node td:nth-child(4)::before {content:"↓ "}
   }
+  .legal-foot {
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 11px;
+    padding: 12px 16px 20px;
+    border-top: 1px solid var(--border);
+  }
+  .login-card .legal-foot {
+    margin-top: 16px;
+    padding: 12px 0 0;
+  }
+  .legal-foot a {
+    color: var(--text-muted);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+    white-space: nowrap;
+  }
+  .legal-foot a:hover { color: var(--accent); }
 </style>
 </head>
 <body>
@@ -621,6 +639,7 @@
       <input id="login-recovery" class="input mono" type="text" autocomplete="off" placeholder="如 XXXX-XXXX-XXXX-...">
     </div>
     <button class="btn btn-primary" style="width:100%;margin-top:4px" type="submit">登录看板</button>
+    <div class="legal-foot">SecWatch · Copyright (c) 2026 ohbaby30 · <a href="https://github.com/ohbaby30/secwatch/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">AGPL-3.0-only</a> · <a href="https://github.com/ohbaby30/secwatch" target="_blank" rel="noopener noreferrer">获取源码</a></div>
   </form>
 </div>
 
@@ -839,6 +858,7 @@
       </aside>
     </section>
   </main>
+  <footer class="legal-foot">SecWatch · Copyright (c) 2026 ohbaby30 · <a href="https://github.com/ohbaby30/secwatch/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">AGPL-3.0-only</a> · <a href="https://github.com/ohbaby30/secwatch" target="_blank" rel="noopener noreferrer">获取源码</a></footer>
 </div>
 
 <!-- Event Detail Drawer -->

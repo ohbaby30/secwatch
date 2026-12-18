@@ -6,7 +6,7 @@
   <a href="https://github.com/ohbaby30/secwatch/releases/latest"><img alt="最新正式版" src="https://img.shields.io/github/v/release/ohbaby30/secwatch?label=Release&amp;color=087f8c&amp;style=flat-square"></a>
   <a href="https://github.com/ohbaby30/secwatch/actions/workflows/docker-publish.yml"><img alt="镜像构建状态" src="https://img.shields.io/github/actions/workflow/status/ohbaby30/secwatch/docker-publish.yml?branch=main&amp;label=Build&amp;style=flat-square"></a>
   <a href="https://github.com/ohbaby30/secwatch/pkgs/container/secwatch-hub"><img alt="Linux AMD64 和 ARM64" src="https://img.shields.io/badge/Linux-AMD64%20%2F%20ARM64-2563eb?style=flat-square"></a>
-  <a href="LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/badge/License-MIT-475569?style=flat-square"></a>
+  <a href="LICENSE"><img alt="AGPL-3.0-only 许可证" src="https://img.shields.io/badge/License-AGPL--3.0--only-475569?style=flat-square"></a>
 </p>
 
 <h1 align="center">SecWatch · 多机安全看板</h1>
@@ -48,11 +48,28 @@ SecWatch 是一款为 Debian 和 Ubuntu 服务器设计的自托管安全看板�
 
 ## 快速部署
 
-准备一台安装了 Docker 和 Compose 插件的 Linux 主机运行 Hub，以及一个可供浏览器和节点访问的 HTTPS 域名。Hub 镜像支持 **AMD64 / ARM64**。被控端需要 Python 3.8+ 和 systemd。
+首次安装 Hub 时，选择下面一种方式即可。两种方式都支持 **AMD64 / ARM64**。已有 Hub 请直接看[日常运维](#日常运维)，保留原来的 `.env` 和 `data/`。
 
-### 1. 准备主控端 Hub
+### 方式一：一键安装 Hub（测试版）
 
-首次部署时，用有权限管理 Docker 和数据目录的账号在新目录执行。已有实例请直接看[日常运维](#日常运维)，保留原来的 `.env` 和 `data/`。
+适合全新的 Debian / Ubuntu 服务器。准备好 Python 3.8+ 和 curl，将域名的 A 记录指向服务器公网 IP。使用 Cloudflare 时选择「仅 DNS」。独立 Caddy 模式需要本机 TCP 80、443 端口空闲且公网可达。
+
+在服务器的空目录中，以 root 身份执行以下命令启动向导。
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/install-hub -o install-hub && chmod +x install-hub && ./install-hub
+```
+
+输入域名，选择 **独立 Caddy**，核对计划后输入 `yes`。向导会在缺少 Docker 时安装 Docker 和 Compose，启动 Hub 并由 Caddy 自动申请和续期 HTTPS 证书。已有 Docker 但缺少 Compose 插件时，请先补齐插件。
+
+- **已就绪**　按终端提示读取初始密码，使用 HTTPS 域名登录，修改密码后[接入第一台 Agent](#接入第一台被控端-agent)。
+- **待配置**　检查域名、证书和反代，回到脚本目录运行 `./install-hub --check`。自定义安装目录时加上原来的 `--dir` 参数。
+
+已有 Nginx、Caddy 或 Nginx Proxy Manager（NPM）时，向导会生成接入说明，保留现有站点配置。详见[六种部署模式、只读预检与故障恢复](docs/安装主控端.md)。
+
+### 方式二：手动安装 Hub（Docker Compose）
+
+准备一台已安装 Docker 和 Compose 插件的 Linux 主机，以及可供浏览器和节点访问的 HTTPS 域名。用有权限管理 Docker 和数据目录的账号在新目录执行。
 
 ```bash
 umask 077
@@ -75,7 +92,7 @@ vi .env
 
 有反代时，保持 `SECWATCH_TRUST_PROXY=true`，将 `SECWATCH_TRUSTED_PROXIES` 明确设为 **Hub 实际看到的反代来源 IP 或网段**。容器网络下该地址可能与宿主机监听地址不同。
 
-### 2. 启动并登录
+#### 启动并登录
 
 ```bash
 docker compose config --quiet
@@ -92,7 +109,9 @@ sudo cat ./data/secwatch.db.initial-password
 
 登录后修改密码，清理初始密码文件。建议启用两步验证，并将仅展示一次的恢复码离线保存。
 
-### 3. 接入第一台被控端 Agent
+### 接入第一台被控端 Agent
+
+被控端需要 Python 3.8+ 和 systemd。
 
 进入 **节点与系统设置 → 服务器节点**，创建节点。在目标主机执行页面生成的安装命令。节点密钥仅展示一次，请勿把安装命令贴到公开工单或聊天记录中。
 
@@ -130,7 +149,7 @@ sudo bash ./install-agent.sh --hub https://sec.example.com --token-stdin --name 
 | 暂停 | `docker compose stop` | `sudo systemctl stop secwatch-agent` |
 | 恢复 | `docker compose start` | `sudo systemctl start secwatch-agent` |
 
-Compose 默认使用 `ghcr.io/ohbaby30/secwatch-hub:latest`。需要固定版本时，将 [Compose 文件](secwatch-hub/docker-compose.yml) 中的镜像标签换成 [正式发布页](https://github.com/ohbaby30/secwatch/releases) 对应的标签。
+手动安装的 [Compose 模板](secwatch-hub/docker-compose.yml) 默认使用 `ghcr.io/ohbaby30/secwatch-hub:latest`。一键安装默认在 `/opt/secwatch-hub` 使用固定版本的镜像。使用固定版本时，先在安装目录的 `docker-compose.yml` 中选择[正式发布页](https://github.com/ohbaby30/secwatch/releases)对应的镜像标签，再执行上表的更新命令。
 
 **卸载 Agent 会删除本机配置、离线队列和备份。** 确认不再需要这些数据后，才在安装器所在目录执行 `sudo bash ./install-agent.sh --uninstall`。
 
@@ -192,4 +211,12 @@ Debian / Ubuntu                         Docker Compose
 - **存储与查询** · Hub 使用 Python 3.11 标准库和 SQLite WAL。跨节点分析通过独立只读连接查询，设置并发和时间上限。前端无需外部 CDN，支持浅色、深色和跟随系统。
 - **更新信任** · 执行更新命令时，Agent 从 Hub 的受鉴权端点拉取文件，校验 SHA-256 和语法后原子替换。若启动就绪检查失败，更新器会尝试回退。校验值和文件来自同一 Hub，未提供独立离线签名。
 
-[Hub 源码](secwatch-hub/) · [Agent 源码](secwatch-agent/) · [回归测试](tests/) · [构建流程](.github/workflows/docker-publish.yml) · [MIT 许可证](LICENSE)
+## 许可证
+
+Copyright (c) 2026 ohbaby30
+
+本项目采用 **GNU Affero General Public License v3.0 only**（SPDX：`AGPL-3.0-only`）开源，完整协议见 [LICENSE](LICENSE)。已发布的 `v3.0.7` 至 `v3.0.14` 版本继续适用其发布时的 MIT 许可证；更早版本的许可不予推定。
+
+如需闭源商业集成、免除 AGPL 开源义务或获取商业双许可授权，请通过 [GitHub Issues](https://github.com/ohbaby30/secwatch/issues/new) 联系作者；提交前请勿附带密钥、令牌、密码等敏感信息。
+
+[Hub 源码](secwatch-hub/) · [Agent 源码](secwatch-agent/) · [回归测试](tests/) · [构建流程](.github/workflows/docker-publish.yml) · [AGPL-3.0-only 许可证](LICENSE)
