@@ -204,21 +204,27 @@
   .kpi-label { color: var(--text-muted); font-size: 12px; margin-bottom: 4px; }
   .kpi-val { font-size: 24px; font-weight: 700; font-family: var(--mono); }
   .kpi-sub { font-size: 11px; color: var(--text-muted); margin-top: 3px; }
-  .jitter-note {
-    display: inline-block;
-    margin-top: 4px;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    color: var(--text-muted);
-    font-size: 11px;
-    line-height: 1.4;
+  .gap-entry {
+    display: block;
+    width: 100%;
+    margin: 0 0 10px;
+    padding: 9px 14px;
+    border-radius: 10px;
+    border: 1px solid rgba(249, 115, 22, 0.4);
+    background: var(--high-soft);
+    color: var(--high);
+    font-size: 12px;
+    line-height: 1.45;
     text-align: left;
     cursor: pointer;
-    text-decoration: underline dotted;
-    text-underline-offset: 2px;
   }
-  .jitter-note:hover { color: var(--text); }
+  .gap-entry:hover { filter: brightness(1.08); }
+  .diag-issue-row { padding: 3px 6px; margin: 2px -6px; border-radius: 6px; }
+  .diag-issue-highlight {
+    background: var(--accent-soft);
+    box-shadow: 0 0 0 1px var(--accent);
+    animation: flashRow 1.6s ease-out;
+  }
 
   /* Nodes Matrix */
   .section-title {
@@ -678,12 +684,12 @@
   <main id="dashboard" class="container">
     <!-- KPI Row -->
     <div id="coverage-banner" role="status" style="margin-bottom:10px;color:var(--high)">正在读取监控状态…</div>
+    <button id="btn-gap-entry" class="gap-entry hidden" type="button"></button>
     <section class="kpi-grid">
       <div class="kpi-card">
         <div class="kpi-label">受控服务器</div>
         <div id="kpi-nodes" class="kpi-val">—</div>
         <div id="kpi-nodes-sub" class="kpi-sub">在线 / 总计</div>
-        <button id="btn-jitter-note" class="jitter-note hidden" type="button"></button>
       </div>
       <div class="kpi-card">
         <div class="kpi-label">待审核高危告警</div>
@@ -1176,6 +1182,7 @@
     editingTrafficNodeId: null,
     trafficEditorVersion: 0,
     totpSetupToken: "",
+    unviewedGapKeys: [],
   };
 
   const $ = (id) => document.getElementById(id);
@@ -1647,39 +1654,37 @@
       messages.push("部分节点状态待确认");
     const nowSec = Date.now() / 1000;
     const daySec = 86400;
-    const briefMaxSec = 120;
-    let hasSevereGap = false;
-    let briefJitterCount = 0;
+    let hasUnconfirmedGap = false;
+    const unviewedRecovered = [];
     for (const n of nodes) {
-      if (!(n.last_issue_at && nowSec - n.last_issue_at < daySec)) continue;
-      const recent = Object.entries(n.collector_health || {}).filter(([, v]) =>
-        v && v.last_issue_at && nowSec - v.last_issue_at < daySec
-      );
-      if (!recent.length) {
-        hasSevereGap = true;
-        continue;
+      const ch = n.collector_health || {};
+      let hasRecentIssue = false;
+      for (const v of Object.values(ch)) {
+        if (!v || !(v.last_issue_at && nowSec - v.last_issue_at < daySec)) continue;
+        hasRecentIssue = true;
+        if (v.degraded || v.stale || v.status !== "ok") continue;
+        if (!(v.recovered_at && v.recovered_at >= v.last_issue_at)) {
+          hasUnconfirmedGap = true;
+          continue;
+        }
+        if (!v.issue_viewed && v.issue_key) unviewedRecovered.push(v.issue_key);
       }
-      const allBrief = recent.every(([, v]) => {
-        if (v.status !== "ok" || v.degraded || v.stale) return false;
-        const reason = v.last_issue_reason;
-        if (!reason || reason === "truncated" || reason === "cursor_reset") return false;
-        if (!v.recovered_at || v.recovered_at < v.last_issue_at) return false;
-        const start = v.issue_started_at || v.last_issue_at;
-        const span = v.recovered_at - start;
-        return span >= 0 && span < briefMaxSec;
-      });
-      if (allBrief) briefJitterCount += recent.length;
-      else hasSevereGap = true;
+      if (!hasRecentIssue && n.last_issue_at && nowSec - n.last_issue_at < daySec) hasUnconfirmedGap = true;
     }
-    if (hasSevereGap)
-      messages.push("近一天存在监控缺口，请查看节点记录");
+    if (hasUnconfirmedGap)
+      messages.push("近一天存在未确认恢复的监控缺口，请查看节点记录");
     const warning = messages.join(" · ");
-    $("coverage-banner").textContent = warning;
-    $("coverage-banner").classList.toggle("hidden", !warning);
-    $("kpi-nodes-sub").textContent = warning || "全部受控主机正常";
-    const showJitter = !warning && briefJitterCount > 0;
-    $("btn-jitter-note").textContent = showJitter ? `近 24h 有 ${briefJitterCount} 次短暂抖动已恢复 ›` : "";
-    $("btn-jitter-note").classList.toggle("hidden", !showJitter);
+    const actionable = hasUnconfirmedGap || nodes.some(n => n.status !== "online" || n.coverage_state !== "ok");
+    const statusText = actionable ? "" : warning;
+    $("coverage-banner").textContent = statusText;
+    $("coverage-banner").classList.toggle("hidden", !statusText);
+    $("kpi-nodes-sub").textContent = warning ? "在线 / 总计" : "全部受控主机正常";
+    state.unviewedGapKeys = unviewedRecovered;
+    const entry = $("btn-gap-entry");
+    const notices = actionable ? [warning] : [];
+    if (unviewedRecovered.length) notices.push(`近 24 小时有 ${unviewedRecovered.length} 项采集异常已恢复`);
+    entry.textContent = notices.length ? notices.join(" · ") + "，点击查看 ›" : "";
+    entry.classList.toggle("hidden", !notices.length);
     const available = k && feeds.summary === "ok";
     $("kpi-nodes").textContent = available ? k.online_nodes + " / " + k.total_nodes : "—";
     for (const [id, key] of [["high","open_high_alerts"],["attacks","attacks_24h"],["ips","unique_attack_ips_24h"]]) {
@@ -2702,7 +2707,8 @@
     }
   }
 
-  function switchModalTab(tab) {
+  function switchModalTab(tab, gapKeys) {
+    if (tab !== "diag") $("diag-matrix").requestId = null;
     $("modal-backdrop").querySelectorAll(".tab-btn").forEach((b) => {
       b.classList.toggle("active", b.getAttribute("data-tab") === tab);
     });
@@ -2710,14 +2716,18 @@
       $(`tab-${t}`).classList.toggle("hidden", t !== tab);
     });
     if (tab === "account") loadAccountSecurity();
-    if (tab === "diag") loadDiagnostics();
+    if (tab === "diag") return loadDiagnostics(gapKeys);
   }
 
-  async function openManageModal(initialTab) {
+  async function openManageModal(initialTab, gapKeys) {
     parkTrafficBox(true);
     $("modal-backdrop").classList.remove("hidden");
-    if (typeof initialTab === "string") switchModalTab(initialTab);
-    await Promise.all([loadNodesManage(), loadWhitelistManage(), loadNotifySettings(), loadAccountSecurity()]);
+    let diagLoad = null;
+    if (typeof initialTab === "string") diagLoad = switchModalTab(initialTab, gapKeys);
+    await Promise.all([
+      loadNodesManage(), loadWhitelistManage(), loadNotifySettings(), loadAccountSecurity(),
+      ...(diagLoad ? [diagLoad] : []),
+    ]);
   }
 
   const loadNodesManage = createRefresher(() => "/api/nodes", (data) => {
@@ -3235,8 +3245,11 @@
   });
 
   $("btn-manage").addEventListener("click", () => openManageModal());
-  $("btn-jitter-note").addEventListener("click", () => openManageModal("diag"));
+  $("btn-gap-entry").addEventListener("click", () => {
+    openManageModal("diag", state.unviewedGapKeys.slice()).catch((err) => showToast(err.message));
+  });
   $("btn-close-modal").addEventListener("click", () => {
+    $("diag-matrix").requestId = null;
     $("modal-backdrop").classList.add("hidden");
   });
   $("modal-backdrop").querySelectorAll(".tab-btn").forEach((btn) => {
@@ -3603,8 +3616,11 @@
   }
   $("btn-cn-load").addEventListener("click", loadCrossNodeIps);
 
-  async function loadDiagnostics() {
+  async function loadDiagnostics(gapKeys = null) {
     const box = $("diag-matrix");
+    const requestId = box.requestId = Symbol();
+    const current = () => box.requestId === requestId;
+    const visible = () => current() && box.getClientRects().length && !document.hidden;
     const sum = $("diag-summary");
     box.innerHTML = '<div class="muted">读取中…</div>';
     try {
@@ -3612,6 +3628,7 @@
         api("/api/nodes"),
         api("/api/events?rule_id=AGENT-801&since_hours=24&limit=20"),
       ]);
+      if (!current()) return;
       const nodes = nodesData.nodes || [];
       const online = nodes.filter((n) => n.status === "online").length;
       const collectorNames = { ssh:"SSH", fim:"文件完整性", proc:"进程", network:"网络", docker:"Docker", web:"Web", firewall:"防火墙", frp:"FRP" };
@@ -3632,6 +3649,8 @@
       };
       const nowSec = Date.now() / 1000;
       const daySec = 86400;
+      const isRecovered = (v) => !v.degraded && !v.stale && v.status === "ok"
+        && v.recovered_at && v.recovered_at >= v.last_issue_at;
       let recentIssuesTotal = 0;
       const cards = nodes.map((n) => {
         const ch = n.collector_health || {};
@@ -3639,22 +3658,30 @@
           const cls = v.degraded ? "sev-high" : (v.status === "ok" ? "st-resolved" : "st-ignored");
           return `<span class="badge ${cls}" style="margin:2px">${esc(k)}: ${esc(v.status)}${v.reason ? " (" + esc(v.reason) + ")" : ""}</span>`;
         }).join("");
+        let hasRecentDetail = false;
         const details = Object.entries(ch).filter(([, v]) =>
           v && (v.degraded || (v.last_issue_at && nowSec - v.last_issue_at < daySec))
         ).map(([k, v]) => {
           recentIssuesTotal++;
+          hasRecentDetail = true;
           const label = collectorNames[k] || k;
           const code = v.last_issue_reason || v.reason || "";
           const reason = v.stale ? "上报超时" : (reasonNames[code] || code || v.status || "异常");
-          if (v.degraded) {
-            const btnHtml = v.can_retire
+          if (!isRecovered(v)) {
+            const prefix = v.degraded ? "当前异常" : "待确认恢复";
+            const btnHtml = v.degraded && v.can_retire
               ? ` <button class="btn btn-sm" type="button" data-retire-node="${esc(n.id)}" data-retire-name="${esc(n.name)}" data-retire-collector="${esc(k)}" data-retire-label="${esc(label)}" style="margin-left:8px;padding:1px 7px;font-size:11px">确认已停用</button>`
               : "";
-            return `<div>${esc(`当前异常：${label} · ${reason}${v.last_issue_at ? " · 最近 " + fmtTime(v.last_issue_at) : ""}`)}${btnHtml}</div>`;
+            return `<div class="diag-issue-row" data-diag-active>${esc(`${prefix}：${label} · ${reason}${v.last_issue_at ? " · 最近 " + fmtTime(v.last_issue_at) : ""}`)}${btnHtml}</div>`;
           }
           const span = fmtSpan(v.issue_started_at || v.last_issue_at, v.recovered_at);
-          return `<div>${esc(`近 24h 已恢复：${label} · ${reason}${span ? " · 持续 " + span : ""}${v.last_issue_at ? " · 发生 " + fmtTime(v.last_issue_at) : ""}${v.recovered_at ? " · 恢复 " + fmtTime(v.recovered_at) : ""}`)}</div>`;
+          const issueKey = v.issue_key || "";
+          return `<div class="diag-issue-row" data-diag-issue-key="${esc(issueKey)}">${esc(`近 24h 已恢复：${label} · ${reason}${span ? " · 持续 " + span : ""}${v.last_issue_at ? " · 发生 " + fmtTime(v.last_issue_at) : ""}${v.recovered_at ? " · 恢复 " + fmtTime(v.recovered_at) : ""}`)}${v.issue_viewed ? " · 已查看" : ""}</div>`;
         });
+        if (!hasRecentDetail && n.last_issue_at && nowSec - n.last_issue_at < daySec) {
+          recentIssuesTotal++;
+          details.push(`<div class="diag-issue-row" data-diag-active>${esc(`待确认恢复：节点存在近期采集异常记录 · 最近 ${fmtTime(n.last_issue_at)}`)}</div>`);
+        }
         const detailHtml = details.length
           ? `<div class="muted" style="margin-top:6px;font-size:12px;line-height:1.5">${details.join("")}</div>`
           : "";
@@ -3666,7 +3693,44 @@
         return;
       }
       box.innerHTML = cards;
+      if (!gapKeys || !visible()) return;
+      const rows = new Map();
+      for (const row of box.querySelectorAll("[data-diag-issue-key]")) {
+        rows.set(row.getAttribute("data-diag-issue-key"), row);
+      }
+      const found = gapKeys.filter(key => rows.has(key));
+      const targets = found.map(key => rows.get(key));
+      if (!targets.length) targets.push(...box.querySelectorAll("[data-diag-active]"));
+      for (const row of targets) row.classList.add("diag-issue-highlight");
+      targets[0]?.scrollIntoView({ block: "center", behavior: "instant" });
+      if (!found.length) return;
+      // Let the browser paint the selected records before acknowledging this click.
+      await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+      for (let i = 0; i < found.length && visible(); i += 256) {
+        try {
+          const result = await api("/api/collector-issues/view", {
+            method: "POST", body: JSON.stringify({ keys: found.slice(i, i + 256) }),
+          });
+          const marked = new Set(result.viewed);
+          for (const node of state.nodes) {
+            for (const v of Object.values(node.collector_health || {})) {
+              if (v && marked.has(v.issue_key)) v.issue_viewed = true;
+            }
+          }
+          updateFeed("summary", state.feeds.summary);
+          if (!visible()) return;
+          for (const key of marked) {
+            const row = rows.get(key);
+            if (row && !row.textContent.endsWith(" · 已查看")) row.textContent += " · 已查看";
+          }
+          if (marked.size) showToast(`已查看 ${marked.size} 项已恢复采集异常`);
+        } catch (err) {
+          if (visible()) showToast("标记已查看失败：" + err.message);
+          break;
+        }
+      }
     } catch (err) {
+      if (!current()) return;
       box.innerHTML = `<div class="muted" style="color:var(--critical)">${esc(err.message)}</div>`;
     }
   }
@@ -3688,7 +3752,7 @@
       btn.disabled = false;
     }
   });
-  $("btn-diag-refresh").addEventListener("click", loadDiagnostics);
+  $("btn-diag-refresh").addEventListener("click", () => loadDiagnostics());
 
   // Init
   setLayout(localStorage.getItem(focusKey) === "focus");

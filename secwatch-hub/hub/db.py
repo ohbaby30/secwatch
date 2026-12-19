@@ -31,6 +31,7 @@ OUTBOX_HISTORY_DAYS = 7
 # Retained from Hub commit, regardless of the Agent's clock or event retention.
 REPLAY_WINDOW_DAYS = 30
 RECEIPT_DAYS = REPLAY_WINDOW_DAYS + 1
+COLLECTOR_ISSUE_VIEWS_KEY = "collector_issue_views"
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -1524,8 +1525,11 @@ class Database:
             if not row:
                 return None
             now = int(time.time())
+            views, _ = self._load_collector_issue_views(self._conn, now)
             totals = self._today_totals(get_local_day_bounds(now), now, node_id)
-            return self._serialize_node(row, mask_ip=mask_ip, today=totals.get(node_id))
+            return self._serialize_node(
+                row, mask_ip=mask_ip, today=totals.get(node_id), issue_views=views, now=now,
+            )
 
     def get_node_by_token_hash(self, token_hash: str) -> Optional[Dict[str, Any]]:
         with self._lock:
@@ -1543,9 +1547,12 @@ class Database:
             }
             result = []
             now = int(time.time())
+            views, _ = self._load_collector_issue_views(self._conn, now)
             totals = self._today_totals(get_local_day_bounds(now), now)
             for idx, row in enumerate(rows, start=1):
-                item = self._serialize_node(row, mask_ip=mask_ip, today=totals.get(row["id"]))
+                item = self._serialize_node(
+                    row, mask_ip=mask_ip, today=totals.get(row["id"]), issue_views=views, now=now,
+                )
                 item["seq"] = idx
                 item["open_high_count"] = open_counts.get(item["id"], 0)
                 result.append(item)
@@ -1966,6 +1973,70 @@ class Database:
             conn.execute("UPDATE nodes SET collector_health_json=? WHERE id=?", (json.dumps(records), node_id))
             return collector_health.describe(records, now, now, self.offline_seconds)["collector_health"]
 
+    @staticmethod
+    def _load_collector_issue_views(conn: sqlite3.Connection, now: int):
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = ?", (COLLECTOR_ISSUE_VIEWS_KEY,),
+        ).fetchone()
+        raw = _safe_json_loads(row["value"], {}) if row else {}
+        if not isinstance(raw, dict):
+            return {}, True
+        views = {key: expiry for key, expiry in raw.items()
+                 if type(expiry) is int and expiry > now}
+        return views, len(views) != len(raw)
+
+    @staticmethod
+    def _save_collector_issue_views(conn: sqlite3.Connection, views, now: int):
+        conn.execute(
+            """INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at""",
+            (COLLECTOR_ISSUE_VIEWS_KEY, json.dumps(views, sort_keys=True), now),
+        )
+
+    def mark_collector_issues_viewed(self, keys: List[str]) -> Dict[str, Any]:
+        """Persist viewed flags for currently recovered issues only.
+
+        Keys are matched against the latest Hub-side collector state inside the
+        write transaction, so a newly arrived anomaly can never be cleared by an
+        older page snapshot. Expired acknowledgements are pruned automatically.
+        """
+        wanted = {
+            key for key in (keys or [])[:256]
+            if isinstance(key, str) and 0 < len(key) <= 512
+        }
+        now = int(time.time())
+        with self.tx(immediate=True) as conn:
+            views, dirty = self._load_collector_issue_views(conn, now)
+            if not wanted:
+                if dirty:
+                    self._save_collector_issue_views(conn, views, now)
+                return {"viewed": [], "viewed_count": 0}
+            rows = conn.execute(
+                "SELECT id, collector_health_json, last_seen_at FROM nodes WHERE enabled = 1"
+            ).fetchall()
+            current: Dict[str, Dict[str, Any]] = {}
+            for row in rows:
+                desc = collector_health.describe(
+                    _safe_json_loads(row["collector_health_json"], {}),
+                    row["last_seen_at"], now, self.offline_seconds,
+                )
+                for name, record in desc["collector_health"].items():
+                    issue = collector_health.recovered_issue(row["id"], name, record, now)
+                    if issue:
+                        current[issue["key"]] = issue
+            viewed = []
+            for key in sorted(wanted):
+                issue = current.get(key)
+                if not issue:
+                    continue
+                if key not in views:
+                    views[key] = issue["last_issue_at"] + collector_health.ISSUE_WINDOW_SECONDS
+                    dirty = True
+                viewed.append(key)
+            if dirty:
+                self._save_collector_issue_views(conn, views, now)
+            return {"viewed": viewed, "viewed_count": len(viewed)}
+
     def retire_node_collector(self, node_id: str, collector: str) -> Optional[Dict[str, Any]]:
         now = int(time.time())
         with self.tx() as conn:
@@ -1980,7 +2051,10 @@ class Database:
             conn.execute("UPDATE nodes SET collector_health_json=? WHERE id=?", (json.dumps(records), node_id))
             return collector_health.describe(records, last_seen, now, self.offline_seconds)
 
-    def _serialize_node(self, row: sqlite3.Row, mask_ip: bool = False, today=None) -> Dict[str, Any]:
+    def _serialize_node(
+        self, row: sqlite3.Row, mask_ip: bool = False, today=None,
+        issue_views: Optional[Dict[str, Any]] = None, now: Optional[int] = None,
+    ) -> Dict[str, Any]:
         keys = set(row.keys())
         raw_metrics = _safe_json_loads(row["metrics_json"], {})
         metrics = {
@@ -2024,6 +2098,12 @@ class Database:
         iface = metrics.get("net_iface") or last_iface
         has_data = (last_raw_rx >= 0) or (used_bytes > 0) or (rx_bps > 0) or (tx_bps > 0)
 
+        now = int(time.time()) if now is None else now
+        health = collector_health.describe(
+            _safe_json_loads(row["collector_health_json"], {}),
+            row["last_seen_at"], now, self.offline_seconds,
+        )
+        collector_health.annotate_issue_views(health, row["id"], issue_views or {}, now)
         return {
             "id": row["id"],
             "name": row["name"],
@@ -2035,8 +2115,7 @@ class Database:
             "sort_order": int(row["sort_order"]) if "sort_order" in keys else 0,
             "metrics": metrics,
             "collectors": collectors,
-            **collector_health.describe(_safe_json_loads(row["collector_health_json"], {}),
-                                        row["last_seen_at"], int(time.time()), self.offline_seconds),
+            **health,
             "listening_ports": listening_ports,
             "service_clients": service_clients,
             "traffic": {
@@ -3036,6 +3115,13 @@ class Database:
         medium_cutoff = now - medium_days * 86400
         info_cutoff = now - info_days * 86400
         attempt_cutoff = now - 7 * 86400
+
+        if stop_event is not None and stop_event.is_set():
+            return 0
+        with self.tx(immediate=True) as conn:
+            views, dirty = self._load_collector_issue_views(conn, now)
+            if dirty:
+                self._save_collector_issue_views(conn, views, now)
 
         # Keep write locks short even on the first cleanup after an extended outage.
         for _ in range(64):

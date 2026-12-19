@@ -938,6 +938,10 @@ def make_handler(runtime: HubRuntime):
                 if user:
                     self._handle_2fa_recovery_rebind_confirm(user)
                 return
+            if path == "/api/collector-issues/view":
+                if self._require_user(check_csrf=True):
+                    self._handle_view_collector_issues()
+                return
             if path == "/api/events/batch-status":
                 if self._require_user(check_csrf=True):
                     self._handle_batch_status()
@@ -2303,6 +2307,20 @@ def make_handler(runtime: HubRuntime):
                 return
             LOG.info("Admin action=rotate_token target=%s", node_id)
             self._send_json(200, {"ok": True, "node_id": node_id, "token": plain_token, **rotation})
+
+        def _handle_view_collector_issues(self) -> None:
+            body, code = self._read_json_body()
+            if body is None:
+                self._send_json(code, {"error": "无效请求体"})
+                return
+            keys = body.get("keys")
+            if (not isinstance(keys, list) or len(keys) > 256
+                    or not all(isinstance(key, str) and 0 < len(key) <= 512 for key in keys)):
+                self._send_json(400, {"error": "keys 必须为最多 256 项的有效字符串列表"})
+                return
+            result = self._admin_write(runtime.db.mark_collector_issues_viewed, keys)
+            LOG.info("Admin action=view_collector_issues count=%s", result["viewed_count"])
+            self._send_json(200, {"ok": True, **result})
 
         def _handle_retire_collector(self, node_id: str, collector: str) -> None:
             try:

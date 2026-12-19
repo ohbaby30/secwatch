@@ -533,7 +533,7 @@ assert.match(okHtml,/文件完整性 · 命令执行失败 · 恢复 T100 · 采
 assert.match(okHtml,/进程 · 命令执行失败 · 采集已恢复，期间日志完整性待核实/);
 """)
 
-    def test_tiered_brief_jitter_display_and_real_gap_banner(self):
+    def test_single_clickable_recovered_issue_entry_and_current_warning_banner(self):
         self.run_ui("""
 const now = Math.floor(Date.now() / 1000);
 const clsState = {};
@@ -545,24 +545,28 @@ const track = id => {
   };
   return el;
 };
-for (const id of ['coverage-banner','kpi-nodes-sub','kpi-nodes','kpi-high','kpi-attacks','kpi-ips','ev-total-badge','btn-jitter-note']) track(id);
+for (const id of ['coverage-banner','kpi-nodes-sub','kpi-nodes','kpi-high','kpi-attacks','kpi-ips','ev-total-badge','btn-gap-entry']) track(id);
 state.feeds = {summary:'ok', events:'ok'};
 state.kpi = {online_nodes:2,total_nodes:2,offline_nodes:0,open_high_alerts:0,attacks_24h:0,unique_attack_ips_24h:0};
 const baseNode = (id, ch, lastIssueAt) => ({
   id, enabled:true, status:'online', coverage_state:'ok',
   collector_health: ch, last_issue_at: lastIssueAt,
 });
+const recovered = (reason, start, issue, recoveredAt, extra = {}) => ({
+  status:'ok', degraded:false, stale:false, last_issue_reason:reason,
+  issue_key:reason + issue, issue_started_at:start, last_issue_at:issue, recovered_at:recoveredAt, ...extra,
+});
 
-// 1. Two brief recovered jitters (<120s, non truncated/cursor_reset) -> subtle note, no banner, KPIs stay "0".
+// 1. All recent recovered issues (brief jitter, truncated, cursor_reset) merge into one clickable entry; zeros stay 0.
 state.nodes = [
   baseNode('n1', {
-    ssh: {status:'ok', degraded:false, stale:false, last_issue_reason:'io_error',
-          issue_started_at: now - 300, last_issue_at: now - 280, recovered_at: now - 277},
-  }, now - 280),
+    ssh: recovered('io_error', now - 300, now - 280, now - 277),
+    web: recovered('truncated', now - 200, now - 100, now - 80),
+  }, now - 100),
   baseNode('n2', {
-    docker: {status:'ok', degraded:false, stale:false, last_issue_reason:'command_timeout',
-             issue_started_at: now - 100, last_issue_at: now - 85, recovered_at: now - 81},
-  }, now - 85),
+    docker: recovered('command_timeout', now - 100, now - 85, now - 81),
+    frp: recovered('cursor_reset', now - 90, now - 70, now - 50),
+  }, now - 70),
 ];
 updateFeed('summary', 'ok');
 assert.equal($('coverage-banner').textContent, '');
@@ -571,45 +575,68 @@ assert.equal($('kpi-nodes-sub').textContent, '全部受控主机正常');
 assert.equal($('kpi-high').textContent, '0');
 assert.equal($('kpi-attacks').textContent, '0');
 assert.equal($('kpi-ips').textContent, '0');
-assert.equal(clsState['btn-jitter-note:hidden'], false);
-assert.match($('btn-jitter-note').textContent, /近 24h 有 2 次短暂抖动已恢复/);
+assert.equal(clsState['btn-gap-entry:hidden'], false);
+assert.match($('btn-gap-entry').textContent, /近 24 小时有 4 项采集异常已恢复，点击查看/);
+assert.equal(state.unviewedGapKeys.length, 4);
 
-// 2. Real gap cases stay on the prominent banner and mask zero KPIs as "—".
-const assertBanner = (label, nodes) => {
+// 2. Viewed records disappear from homepage; a new occurrence gets a new key and remains unviewed.
+state.nodes[0].collector_health.ssh.issue_viewed = true;
+state.nodes[0].collector_health.web.issue_viewed = true;
+state.nodes[1].collector_health.docker.issue_viewed = true;
+state.nodes[1].collector_health.frp.issue_viewed = true;
+updateFeed('summary', 'ok');
+assert.equal(clsState['btn-gap-entry:hidden'], true);
+assert.equal($('btn-gap-entry').textContent, '');
+state.nodes[1].collector_health.frp = recovered('cursor_reset', now - 10, now - 5, now - 1, {issue_viewed:false});
+updateFeed('summary', 'ok');
+assert.equal(clsState['btn-gap-entry:hidden'], false);
+assert.match($('btn-gap-entry').textContent, /近 24 小时有 1 项采集异常已恢复/);
+
+// 3. Active/current abnormalities still show the warning banner and mask zero KPIs.
+state.nodes = [{
+  id:'n3', enabled:true, status:'online', coverage_state:'degraded',
+  collector_health:{docker:{status:'partial',degraded:true,stale:false,last_issue_reason:'command_timeout',last_issue_at:now - 20}},
+  last_issue_at: now - 20,
+}];
+updateFeed('summary', 'ok');
+assert.match($('btn-gap-entry').textContent, /监控覆盖降级/);
+assert.equal(clsState['coverage-banner:hidden'], true);
+assert.equal($('kpi-high').textContent, '—');
+assert.equal(clsState['btn-gap-entry:hidden'], false);
+
+// Acknowledging a recovery must leave a simultaneous current problem actionable.
+state.nodes[0].collector_health.ssh = recovered('cursor_reset', now - 40, now - 30, now - 10);
+updateFeed('summary', 'ok');
+assert.match($('btn-gap-entry').textContent, /监控覆盖降级.*1 项采集异常已恢复/);
+state.nodes[0].collector_health.ssh.issue_viewed = true;
+updateFeed('summary', 'ok');
+assert.match($('btn-gap-entry').textContent, /监控覆盖降级/);
+assert.doesNotMatch($('btn-gap-entry').textContent, /已恢复/);
+assert.equal($('kpi-high').textContent, '—');
+
+// 4. Unconfirmed gaps (missing recovered_at / missing collector_health) still warn and mask zeros.
+const assertUnconfirmed = (label, nodes) => {
   state.nodes = nodes;
   updateFeed('summary', 'ok');
-  assert.match($('coverage-banner').textContent, /近一天存在监控缺口，请查看节点记录/, label);
-  assert.equal(clsState['coverage-banner:hidden'], false, label);
-  assert.equal(clsState['btn-jitter-note:hidden'], true, label);
+  assert.match($('btn-gap-entry').textContent, /近一天存在未确认恢复的监控缺口/, label);
+  assert.equal(clsState['coverage-banner:hidden'], true, label);
+  assert.equal(clsState['btn-gap-entry:hidden'], false, label);
   assert.equal($('kpi-high').textContent, '—', label);
 };
-assertBanner('truncated', [baseNode('n1', {
-  web: {status:'ok', degraded:false, stale:false, last_issue_reason:'truncated',
-        issue_started_at: now - 60, last_issue_at: now - 55, recovered_at: now - 50},
-}, now - 55)]);
-assertBanner('cursor_reset', [baseNode('n1', {
-  ssh: {status:'ok', degraded:false, stale:false, last_issue_reason:'cursor_reset',
-        issue_started_at: now - 60, last_issue_at: now - 55, recovered_at: now - 50},
-}, now - 55)]);
-assertBanner('span >= 120s', [baseNode('n1', {
-  docker: {status:'ok', degraded:false, stale:false, last_issue_reason:'command_timeout',
-           issue_started_at: now - 200, last_issue_at: now - 100, recovered_at: now - 80},
-}, now - 100)]);
-assertBanner('missing recovered_at', [baseNode('n1', {
+assertUnconfirmed('missing recovered_at', [baseNode('n1', {
   ssh: {status:'ok', degraded:false, stale:false, last_issue_reason:'io_error',
         issue_started_at: now - 60, last_issue_at: now - 50},
 }, now - 50)]);
-assertBanner('missing collector_health', [baseNode('n1', {}, now - 50)]);
+assertUnconfirmed('missing collector_health', [baseNode('n1', {}, now - 50)]);
 
-// 3. Issue older than 24h -> neither banner nor jitter note.
+// 5. Issue older than 24h -> neither banner nor entry; zeros show 0.
 state.nodes = [baseNode('n1', {
-  ssh: {status:'ok', degraded:false, stale:false, last_issue_reason:'io_error',
-        issue_started_at: now - 90020, last_issue_at: now - 90000, recovered_at: now - 89997},
+  ssh: recovered('io_error', now - 90020, now - 90000, now - 89997),
 }, now - 90000)];
 updateFeed('summary', 'ok');
 assert.equal($('coverage-banner').textContent, '');
 assert.equal(clsState['coverage-banner:hidden'], true);
-assert.equal(clsState['btn-jitter-note:hidden'], true);
+assert.equal(clsState['btn-gap-entry:hidden'], true);
 assert.equal($('kpi-high').textContent, '0');
 """)
 
@@ -632,6 +659,8 @@ const api = async url => {
       collector_health:{
         ssh:{status:'ok', degraded:false, stale:false, last_issue_reason:'io_error',
              issue_started_at: now - 300, last_issue_at: now - 280, recovered_at: now - 277},
+        proc:{status:'ok', degraded:false, stale:false, last_issue_reason:'io_error',
+              last_issue_at: now - 30},
         docker:{status:'partial', degraded:true, stale:false, reason:'command_timeout',
                 last_issue_reason:'command_timeout', last_issue_at: now - 20},
         frp:{status:'unavailable', degraded:true, stale:false, reason:'not_configured',
@@ -643,11 +672,108 @@ const api = async url => {
 };
 (async () => {
   await loadDiagnostics();
-  assert.match($('diag-summary').textContent, /近 24h 采集缺口事件 0 条 · 采集抖动\\/异常记录 3 条/);
+  assert.match($('diag-summary').textContent, /近 24h 采集缺口事件 0 条 · 采集抖动\\/异常记录 4 条/);
   assert.match($('diag-matrix').innerHTML, /node&lt;1&gt;/);
   assert.match($('diag-matrix').innerHTML, /近 24h 已恢复：SSH · 日志读取异常 · 持续 23 秒/);
+  assert.match($('diag-matrix').innerHTML, /待确认恢复：进程 · 日志读取异常/);
   assert.match($('diag-matrix').innerHTML, /当前异常：Docker · 采集超时/);
   assert.match($('diag-matrix').innerHTML, /当前异常：FRP · 未配置.*确认已停用/);
+})().catch(e => { console.error(e); process.exitCode = 1; });
+"""
+        subprocess.run(["node", "-e", script], check=True)
+
+    def test_diagnostics_highlights_targets_then_marks_viewed_and_keeps_on_failure(self):
+        import re
+        import subprocess
+        html = (ROOT / "secwatch-hub/hub/static/index.html").read_text()
+        diag_fn = re.search(r"^  async function loadDiagnostics\([\s\S]*?^  }$", html, re.M)[0]
+        script = diag_fn + """
+const assert = require('node:assert/strict'), elements = {}, toasts = [], marked = [];
+const document = {hidden:false}, requestAnimationFrame = fn => fn();
+let rejectOld = false, failMark = false, rows = [], rendered = '';
+const now = Math.floor(Date.now() / 1000);
+const mkRow = (key) => {
+  const classes = new Set();
+  return {
+    key, textContent: '',
+    classList: { add(c) { classes.add(c); }, has(c) { return classes.has(c); } },
+    getAttribute(n) { return n === 'data-diag-issue-key' ? key : null; },
+    scrollIntoView() { this.scrolled = true; },
+  };
+};
+const matrix = {
+  getClientRects() { return [1]; },
+  textContent: '',
+  get innerHTML() { return rendered; },
+  set innerHTML(v) {
+    rendered = v;
+    rows = [...v.matchAll(/data-diag-issue-key="([^"]+)"/g)].map(m => mkRow(m[1]));
+  },
+  querySelectorAll() { return rows; },
+};
+const $ = id => id === 'diag-matrix' ? matrix : (elements[id] ||= {textContent:'',innerHTML:''});
+const esc = s => String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+const fmtTime = t => 'T' + t;
+const state = {
+  nodes: [{id:'n1', collector_health:{ssh:{status:'ok',degraded:false,stale:false,
+    last_issue_reason:'cursor_reset', issue_started_at:now-60, last_issue_at:now-55,
+    recovered_at:now-50, issue_key:'key-old', issue_viewed:false}}}],
+  feeds: {summary:'ok'},
+};
+let feedUpdated = 0;
+const updateFeed = () => { feedUpdated++; };
+const showToast = (m) => toasts.push(m);
+const api = async (url, opts) => {
+  if (url === '/api/nodes') return {
+    hub_version:'3.1.2', latest_agent_version:'3.0.12',
+    nodes: state.nodes.map(n => ({
+      id:n.id, seq:1, name:'node1', status:'online', agent_version:'3.0.12', coverage_state:'ok',
+      collector_health: Object.fromEntries(Object.entries(n.collector_health).map(([k,v]) => [k, {...v}])),
+    })),
+  };
+  if (url === '/api/events?rule_id=AGENT-801&since_hours=24&limit=20') return {total:0, events:[]};
+  if (url === '/api/collector-issues/view') {
+    if (failMark) throw new Error('boom');
+    if (rejectOld) return {ok:true, viewed:[]};
+    marked.push(JSON.parse(opts.body));
+    return {ok:true, viewed:JSON.parse(opts.body).keys, viewed_count:1};
+  }
+  throw new Error('unexpected ' + url);
+};
+(async () => {
+  const stateNode = state.nodes[0];
+  await loadDiagnostics(['key-old']);
+  assert.equal(marked.length, 1);
+  assert.deepEqual(marked[0].keys, ['key-old']);
+  assert.equal(rows[0].classList.has('diag-issue-highlight'), true);
+  assert.equal(rows[0].scrolled, true);
+  assert.equal(stateNode.collector_health.ssh.issue_viewed, true);
+
+  assert.equal(feedUpdated, 1);
+  assert.match(toasts.at(-1), /已查看 1 项/);
+
+  // Mark API failure keeps pending key, issue unviewed and homepage entry intact.
+
+  stateNode.collector_health.ssh.issue_viewed = false;
+  const closed = loadDiagnostics(['key-old']);
+  matrix.requestId = null;
+  await closed;
+  document.hidden = true;
+  await loadDiagnostics(['key-old']);
+  document.hidden = false;
+  await loadDiagnostics();
+  assert.equal(marked.length, 1);
+  rejectOld = true;
+  await loadDiagnostics(['key-old']);
+  assert.equal(stateNode.collector_health.ssh.issue_viewed, false);
+  rejectOld = false;
+  failMark = true;
+  const before = feedUpdated;
+  await loadDiagnostics(['key-old']);
+  assert.equal(stateNode.collector_health.ssh.issue_viewed, false);
+
+  assert.equal(feedUpdated, before);
+  assert.match(toasts.at(-1), /标记已查看失败：boom/);
 })().catch(e => { console.error(e); process.exitCode = 1; });
 """
         subprocess.run(["node", "-e", script], check=True)
@@ -787,6 +913,133 @@ const api = async url => {
         self.assertTrue(again["expected"])
         self.assertTrue(again["degraded"])
         self.assertTrue(again["can_retire"])
+
+
+class CollectorIssueViewTests(unittest.TestCase):
+    def test_persisted_views_auth_csrf_new_issue_history_and_expiry(self):
+        from test_security_hardening import _HubTestHarness
+        h = _HubTestHarness()
+        self.addCleanup(h.close)
+        node_id = "node-0000beef"
+        h.runtime.db.create_node(node_id, "tokyo", "secret-hash")
+        base = int(time.time())
+
+        def ok(ts):
+            return {"status": "ok", "reason": "", "interval": 15,
+                    "last_run_ts": ts, "last_ok_ts": ts}
+
+        def issue(ts, reason):
+            return {"status": "partial", "reason": reason, "interval": 15,
+                    "last_run_ts": ts, "last_ok_ts": ts - 15,
+                    "last_issue_ts": ts, "last_issue_reason": reason}
+
+        def full_ok(ts, **overrides):
+            reports = {name: ok(ts) for name in collector_health.COLLECTORS}
+            reports.update(overrides)
+            return reports
+
+        with patch.object(db.time, "time", return_value=base):
+            h.runtime.db.record_health(node_id, full_ok(
+                base,
+                ssh=issue(base - 120, "cursor_reset"),
+                web=issue(base - 90, "truncated"),
+                docker=issue(base - 60, "command_timeout"),
+            ))
+            h.runtime.db.record_health(node_id, full_ok(base))
+        node = h.runtime.db.get_node(node_id)
+        self.assertEqual(node["coverage_state"], "ok")
+        for name, reason in (("ssh", "cursor_reset"), ("web", "truncated"),
+                             ("docker", "command_timeout")):
+            rec = node["collector_health"][name]
+            self.assertEqual(rec["last_issue_reason"], reason)
+            self.assertTrue(rec["issue_key"])
+            self.assertFalse(rec["issue_viewed"])
+        keys = [node["collector_health"][name]["issue_key"]
+                for name in ("ssh", "web", "docker")]
+
+        # Authentication, CSRF and restricted recovery session are all enforced.
+        path = "/api/collector-issues/view"
+        self.assertEqual(h.request("POST", path, {"keys": keys})[0], 401)
+        status, cookie, _ = h.login()
+        self.assertEqual(status, 200)
+        self.assertEqual(h.request(
+            "POST", path, {"keys": keys}, cookie=cookie,
+            headers={"X-SecWatch-CSRF": "0"},
+        )[0], 403)
+        self.assertEqual(h.request("POST", path, {"keys": "bad"}, cookie=cookie)[0], 400)
+        from hub.auth import RECOVERY_SESSION_TTL_SECONDS, sha256_hex
+        rec_token = "rec-tok-view"
+        admin_user = h.runtime.db.get_user_by_username("admin")
+        now_real = int(time.time())
+        with h.runtime.db.tx() as conn:
+            conn.execute(
+                "INSERT INTO sessions(token_hash, user_id, ip, user_agent, created_at, expires_at, via_recovery) VALUES(?,?,?,?,?,?,1)",
+                (sha256_hex(rec_token), admin_user["id"], "127.0.0.1", "ua",
+                 now_real, now_real + RECOVERY_SESSION_TTL_SECONDS),
+            )
+        self.assertEqual(h.request(
+            "POST", path, {"keys": keys}, cookie=f"secwatch_sid={rec_token}",
+        )[0], 403)
+
+        # Marking persists on the Hub and is visible from a second login/device.
+        status, _, body = h.request("POST", path, {"keys": keys}, cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["viewed_count"], 3)
+        status, cookie2, _ = h.login()
+        self.assertEqual(status, 200)
+        status, _, body = h.request("GET", "/api/dashboard/summary", cookie=cookie2)
+        self.assertEqual(status, 200)
+        second_view = json.loads(body)["nodes"][0]
+        for name in ("ssh", "web", "docker"):
+            self.assertTrue(second_view["collector_health"][name]["issue_viewed"])
+
+        # Reopening the database keeps viewed flags and all historical issue fields.
+        reopened = db.Database(h.runtime.db.db_path)
+        try:
+            persisted = reopened.get_node(node_id)
+        finally:
+            reopened.close()
+        for name in ("ssh", "web", "docker"):
+            self.assertTrue(persisted["collector_health"][name]["issue_viewed"])
+        ssh = persisted["collector_health"]["ssh"]
+        self.assertEqual(
+            (ssh["last_issue_reason"], ssh["issue_started_at"], ssh["last_issue_at"], ssh["recovered_at"]),
+            ("cursor_reset", base - 120, base, base),
+        )
+
+        # A new occurrence of the same reason on the same collector is a new issue.
+        t2, t3 = base + 60, base + 70
+        with patch.object(db.time, "time", return_value=t2):
+            h.runtime.db.record_health(node_id, full_ok(t2, ssh=issue(t2, "cursor_reset")))
+        active = h.runtime.db.get_node(node_id)["collector_health"]["ssh"]
+        self.assertTrue(active["degraded"])
+        self.assertEqual(active["issue_key"], "")
+        self.assertFalse(active["issue_viewed"])
+        with patch.object(db.time, "time", return_value=t3):
+            h.runtime.db.record_health(node_id, full_ok(t3))
+        new_rec = h.runtime.db.get_node(node_id)["collector_health"]["ssh"]
+        self.assertNotEqual(new_rec["issue_key"], keys[0])
+        self.assertFalse(new_rec["issue_viewed"])
+        status, _, body = h.request("POST", path, {"keys": [keys[0]]}, cookie=cookie)
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["viewed_count"], 0)
+        self.assertFalse(h.runtime.db.get_node(node_id)["collector_health"]["ssh"]["issue_viewed"])
+        status, _, body = h.request(
+            "POST", path, {"keys": [new_rec["issue_key"]]}, cookie=cookie,
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["viewed_count"], 1)
+
+        # After 24 hours the issue and its persisted acknowledgement expire automatically.
+        future = base + 2 * 86400
+        with patch.object(db.time, "time", return_value=future):
+            h.runtime.db.record_health(node_id, full_ok(future))
+            expired = h.runtime.db.get_node(node_id)["collector_health"]["ssh"]
+            h.runtime.db.cleanup_expired(high_days=30, medium_days=14, info_days=7)
+        self.assertEqual(expired["issue_key"], "")
+        self.assertFalse(expired["issue_viewed"])
+        stored = json.loads(h.runtime.db.get_settings().get(db.COLLECTOR_ISSUE_VIEWS_KEY, "{}"))
+        self.assertEqual(stored, {})
 
 
 class AgentReliabilityFixTests(unittest.TestCase):

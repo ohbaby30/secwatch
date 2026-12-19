@@ -7,6 +7,51 @@ RETIRABLE_REASONS = ("not_configured", "not_installed")
 REASONS = ("", "permission_denied", "io_error", "not_installed", "not_configured", "source_missing",
            "truncated", "command_timeout", "command_failed", "incomplete", "hash_pending", "cursor_reset", "invalid")
 RULES = {"PROC-301": "proc", "PROC-302": "proc", "DOCK-501": "docker", "NET-304": "network"}
+ISSUE_WINDOW_SECONDS = 24 * 3600
+
+
+def recovered_issue(node_id, collector, record, now):
+    """Return a confirmed, recent recovered issue identity, or None.
+
+    Only records that have fully recovered inside the 24-hour window are
+    included. Active/degraded/stale records stay on the current-warning path.
+    """
+    if not isinstance(record, dict):
+        return None
+    if record.get("degraded") or record.get("stale") or record.get("status") != "ok":
+        return None
+    issue_at = record.get("last_issue_at")
+    recovered_at = record.get("recovered_at")
+    if type(issue_at) is not int or issue_at <= 0:
+        return None
+    if type(recovered_at) is not int or recovered_at < issue_at:
+        return None
+    if now - issue_at >= ISSUE_WINDOW_SECONDS:
+        return None
+    reason = record.get("last_issue_reason") or record.get("reason") or "incomplete"
+    started = record.get("issue_started_at") or issue_at
+    key = "|".join(str(part) for part in (
+        node_id, collector, reason, started, issue_at, recovered_at,
+    ))
+    return {
+        "key": key,
+        "node_id": node_id,
+        "collector": collector,
+        "reason": reason,
+        "issue_started_at": started,
+        "last_issue_at": issue_at,
+        "recovered_at": recovered_at,
+    }
+
+
+def annotate_issue_views(description, node_id, views, now):
+    """Attach stable issue keys and persisted viewed flags to collector records."""
+    views = views if isinstance(views, dict) else {}
+    for name, record in description.get("collector_health", {}).items():
+        issue = recovered_issue(node_id, name, record, now)
+        record["issue_key"] = issue["key"] if issue else ""
+        record["issue_viewed"] = bool(issue and issue["key"] in views)
+    return description
 
 
 def _timestamp(value, now):
