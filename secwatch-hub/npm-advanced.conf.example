@@ -1,0 +1,8 @@
+# Nginx Proxy Manager (NPM) -> Edit Proxy Host -> Advanced 标签页粘贴以下内容
+# 作用：关闭响应缓冲与缓存，保障 /api/stream SSE 实时事件流不断连、不延迟
+
+proxy_buffering off;
+proxy_cache off;
+proxy_read_timeout 3600s;
+proxy_http_version 1.1;
+proxy_set_header Connection "";

@@ -1,0 +1,188 @@
+"""Isolated HTTP tests of guest creation, session boundaries and projection."""
+from contextlib import closing
+import http.client
+import time
+import json
+import secrets
+import unittest
+from test_security_hardening import _HubTestHarness, auth
+
+
+class GuestTests(unittest.TestCase):
+    def setUp(self):
+        self.h = _HubTestHarness()
+        self.addCleanup(self.h.close)
+        self.db = self.h.runtime.db
+        self.admin = self.h.login()[1]
+
+    def manage(self, status=200, **data):
+        code, _, raw = self.h.request("POST", "/api/guests", data, self.admin)
+        self.assertEqual(code, status)
+        return json.loads(raw)
+
+    def info(self):
+        return json.loads(self.h.request("GET", "/api/guests", cookie=self.admin)[2])
+
+    def create(self):
+        password = self.manage(action="create", username="viewer", hours=6, note="private-note")["generated_password"]
+        self.assertNotIn(password, json.dumps(self.info()))
+        status, cookie, result = self.h.login("viewer", password)
+        self.assertEqual(status, 200)
+        self.assertTrue(result["guest"])
+        return self.info()["accounts"][0]["id"], password, cookie
+
+    def test_lifecycle_and_revocation(self):
+        gid, password, cookie = self.create()
+        def check(status):
+            for path in ("/api/auth/me", "/api/guest/view", "/api/dashboard/summary", "/api/events"):
+                self.assertEqual(self.h.request("GET", path, cookie=cookie)[0], status)
+        check(200)
+        self.manage(action="extend", id=gid, hours=1)
+        check(200)
+        self.manage(action="disable", id=gid)
+        check(401)
+        self.assertEqual(self.h.login("viewer", password)[0], 401)
+        self.manage(action="enable", id=gid)
+        check(401)
+        cookie = self.h.login("viewer", password)[1]
+        check(200)
+        with self.db.tx() as conn:
+            conn.execute("UPDATE guests SET expires_at=0")
+        check(401)
+        self.assertEqual(self.h.login("viewer", password)[0], 401)
+        self.manage(action="extend", id=gid, hours=24)
+        check(401)
+        cookie = self.h.login("viewer", password)[1]
+        check(200)
+        self.manage(action="delete", id=gid)
+        check(401)
+        self.assertFalse(self.info()["accounts"])
+        self.assertEqual(self.db.count_users(), 1)
+        self.assertEqual({a["action"] for a in self.info()["audit"]},
+                         {"login", "create", "delete", "extend", "disable", "enable"})
+
+    def test_isolation_and_logout(self):
+        _, _, cookie = self.create()
+        routes = {
+            "GET": "guests auth/login-history auth/2fa/status whitelist settings/notifications "
+                   "v1/agent/script v1/agent/updater v1/agent/install v1/agent/service-tmpl v1/agent/other",
+            "POST": "guests auth/login auth/change-password auth/2fa/setup auth/2fa/enable auth/2fa/disable "
+                    "auth/2fa/recovery-codes/regenerate auth/2fa/recovery-rebind/start auth/2fa/recovery-rebind/confirm "
+                    "collector-issues/view events/batch-status events/1/whitelist nodes nodes/node-12345678/rotate-token "
+                    "nodes/node-12345678/collectors/docker/retire whitelist settings/notifications/test "
+                    "v1/ingest v2/ingest v3/ingest",
+            "PATCH": "events/1 nodes/node-12345678",
+            "PUT": "nodes/order settings/notifications nodes/node-12345678/traffic",
+            "DELETE": "nodes/node-12345678 whitelist/1",
+        }
+        for method, paths in routes.items():
+            for path in paths.split():
+                with self.subTest(method=method, path=path):
+                    body = None if method == "GET" else {}
+                    self.assertIn(self.h.request(method, "/api/" + path, body, cookie)[0], (401, 403))
+        self.assertEqual(self.h.request("POST","/api/guests",{},self.admin,{"X-SecWatch-CSRF":"0"})[0],403)
+        self.assertEqual(self.h.request("POST","/api/auth/logout",{},cookie)[0],200)
+        self.assertEqual(self.h.request("GET","/api/guest/view",cookie=cookie)[0],401)
+        self.assertEqual(self.h.request("GET","/api/guest/view",cookie=self.admin)[0],401)
+
+    def test_full_dashboard(self):
+        _, _, cookie = self.create()
+        code, headers, _ = self.h.request("GET", "/guest", cookie=cookie)
+        self.assertEqual((code, headers["location"]), (302, "/"))
+        node = "node-12345678"
+        self.db.create_node(node, "server", auth.sha256_hex(secrets.token_urlsafe()))
+        with self.db.tx() as conn:
+            clients = [dict(service="xray", ip="1.1.1.1", port=443, connections=2)]
+            conn.execute("UPDATE nodes SET status='online',ip='192.0.2.1', service_clients_json=?",
+                         (json.dumps(clients),))
+        ev = self.db.insert_event(node_id=node, node_name="server", rule_id="SSH-101", ts=int(time.time()),
+            severity="high", category="ssh", title="login", summary="host 192.0.2.1:22", src_ip="8.8.8.8",
+            target="192.0.2.1", count=1, status="open", whitelisted=0, raw={"node_ip":"192.0.2.99"})
+        detail = "/api/events/" + str(ev["id"])
+        for path in ("/", "/api/auth/me", "/api/rules", "/api/dashboard/summary", "/api/nodes", "/api/events",
+                     detail, "/api/analytics/cross-node-ips", "/api/analytics/cross-node-ips/export",
+                     "/api/analytics/cross-node-ips/export?format=csv", "/api/traffic/today",
+                     "/api/nodes/" + node + "/traffic/today"):
+            code, _, raw = self.h.request("GET", path, cookie=cookie)
+            self.assertEqual(code, 200, path)
+            for hidden in (b"192.0.2.1", b"192.0.2.99", b"1.1.1.1"):
+                self.assertNotIn(hidden, raw, path)
+            if path == "/":
+                self.assertIn(b"guest-clock", raw)
+                self.assertNotIn(b'location.replace("/guest")', raw)
+            if path == detail:
+                self.assertIn(b"8.8.8.8", raw)
+            if path == "/api/dashboard/summary":
+                self.assertEqual(json.loads(raw)["active_service_visitors"][0]["ip"], "1.1.*.*")
+        for path in ("/api/dashboard/summary", "/api/events"):
+            code, _, raw = self.h.request("GET", path, cookie=cookie, headers={"X-SecWatch-Base": ""})
+            self.assertEqual(code, 200)
+            self.assertIn("full", json.loads(raw))
+            self.assertNotIn(b"192.0.2.1", raw)
+            self.assertNotIn(b"1.1.1.1", raw)
+        admin = json.loads(self.h.request("GET", "/api/dashboard/summary", cookie=self.admin)[2])
+        self.assertEqual(admin["nodes"][0]["ip"], "192.0.2.1")
+        self.assertEqual(admin["active_service_visitors"][0]["ip"], "1.1.1.1")
+
+    def check_stream(self, action, suffix=""):
+        gid, _, cookie = self.create()
+        with closing(http.client.HTTPConnection("127.0.0.1", self.h.port, timeout=4)) as conn:
+            conn.request("GET", "/api/stream" + suffix, headers={"Cookie": cookie})
+            response = conn.getresponse()
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.readline(), b": connected\n")
+            self.assertEqual(response.readline(), b"\n")
+            self.h.runtime.sse.publish("event", dict(notify=True, summary="192.0.2.1 1.1.1.1",
+                node_ip="192.0.2.1", active_service_visitors=[{"ip": "1.1.1.1"}]))
+            self.assertEqual(response.readline(), b"event: event\n")
+            self.assertEqual(response.readline(), b"data: {}\n")
+            self.assertEqual(response.readline(), b"\n")
+            if action == "expire":
+                with self.db.tx() as db:
+                    db.execute("UPDATE guests SET expires_at=0")
+            else:
+                self.manage(action=action, id=gid)
+            self.assertEqual(response.read(), b"")
+        self.assertEqual(self.h.request("GET", "/api/stream", cookie=cookie)[0], 401)
+
+    def test_stream_disable(self):
+        self.check_stream("disable")
+
+    def test_stream_expire(self):
+        self.check_stream("expire", "?compact=1")
+
+    def test_stream_delete(self):
+        self.check_stream("delete")
+
+    def test_projection(self):
+        _, _, cookie = self.create()
+        self.db.create_node("node-sensitive", "secret-host", auth.sha256_hex(secrets.token_urlsafe()))
+        with self.db.tx() as conn:
+            conn.execute("""UPDATE nodes SET status='online',ip='192.0.2.1',os_info='private-os',
+                service_clients_json=?, metrics_json=?, listening_ports_json=?,collectors_json=?""",
+                (json.dumps([dict(service="private-app",ip="1.1.1.1",port=54322,connections=2)]),
+                 json.dumps(dict(cpu_pct=28,net_iface="secret-net")),
+                 json.dumps([dict(process="private-app",proto="tcp",port=54322)]),
+                 json.dumps(["private-app"])))
+        code, headers, raw = self.h.request("GET","/api/guest/view?node=1",cookie=cookie)
+        self.assertEqual(code,200)
+        self.assertEqual(headers["cache-control"],"no-store")
+        for hidden in ("node-sensitive","secret-host","192.0.2.1","private-app","1.1.1.1","secret-net",
+                       "private-os","private-note","password_hash","listening_ports","top_ips"):
+            self.assertNotIn(hidden, raw.decode())
+        data = json.loads(raw)
+        self.assertEqual(data["nodes"][0]["metrics"]["cpu_pct"],28)
+        self.assertEqual(data["visitors"],[{"node":1,"connections":2}])
+        self.assertTrue(data["points"])
+
+    def test_validation_and_password(self):
+        for name in ("ADMIN", "with space", "", "a"*49):
+            self.manage(400, action="create", username=name, hours=1)
+        for hours in (0, -1, True, 8761, 0.1):
+            self.manage(400, action="create", username="guest", hours=hours)
+        self.manage(400, action="create", username="guest", hours=1, password=secrets.token_hex(3))
+        pw = secrets.token_urlsafe()
+        self.assertEqual(self.manage(action="create", username="guest", hours=1, password=pw),{"ok":True})
+        self.manage(400, action="create", username="Guest", hours=1)
+        self.assertEqual(self.h.login("guest",pw)[0],200)
+        self.assertEqual(self.h.login("guest",secrets.token_urlsafe())[0],401)

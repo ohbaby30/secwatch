@@ -1,0 +1,253 @@
+name: Publish SecWatch Hub Docker Image
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+    paths:
+      - "LICENSE"
+      - "secwatch-hub/**"
+      - "secwatch-agent/**"
+      - "tests/**"
+      - ".github/workflows/docker-publish.yml"
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Publish the version tag and latest
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ${{ (github.ref_type == 'tag' || inputs.release == true) && 'secwatch-hub-release' || 'secwatch-hub-edge' }}
+  queue: max
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Run release gate tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B -m unittest discover -s tests -p 'test_*.py' -v
+
+  build-and-push:
+    needs: test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Resolve image tags
+        id: meta
+        env:
+          DISPATCH_RELEASE: ${{ inputs.release }}
+        run: |
+          HUB_VER=$(python3 -c 'import pathlib, re; print(re.search(r"^HUB_VERSION = \"([0-9]+\.[0-9]+\.[0-9]+)\"$", pathlib.Path("secwatch-hub/hub/config.py").read_text(), re.M)[1])')
+          OWNER_LOWER=$(printf '%s' "$GITHUB_REPOSITORY_OWNER" | tr '[:upper:]' '[:lower:]')
+          IMAGE="ghcr.io/$OWNER_LOWER/secwatch-hub"
+          RELEASE=false
+          if [[ "$GITHUB_EVENT_NAME" == push && "$GITHUB_REF" == refs/tags/v* ]]; then
+            if [[ "$GITHUB_REF_NAME" != "v$HUB_VER" ]]; then
+              echo "Git tag must be v$HUB_VER to match HUB_VERSION." >&2
+              exit 1
+            fi
+            RELEASE=true
+          elif [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$DISPATCH_RELEASE" == true ]]; then
+            RELEASE=true
+          fi
+
+          {
+            echo "release=$RELEASE"
+            echo "hub_version=$HUB_VER"
+            echo "image=$IMAGE"
+            echo "release_image=$IMAGE:v$HUB_VER"
+            echo 'tags<<SECWATCH_TAGS'
+            if [[ "$RELEASE" == true ]]; then
+              echo "$IMAGE:v$HUB_VER"
+            else
+              echo "$IMAGE:sha-${GITHUB_SHA:0:7}"
+              if [[ "$GITHUB_REF" == refs/heads/main ]]; then
+                echo "$IMAGE:edge"
+              fi
+            fi
+            echo 'SECWATCH_TAGS'
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Protect the existing release tag
+        if: steps.meta.outputs.release == 'true'
+        id: release_check
+        env:
+          RELEASE_IMAGE: ${{ steps.meta.outputs.release_image }}
+        run: |
+          if MANIFEST=$(docker buildx imagetools inspect --raw "$RELEASE_IMAGE" 2>&1); then
+            if ! python3 -c 'import json, os, sys; sys.exit(json.load(sys.stdin).get("annotations", {}).get("org.opencontainers.image.revision") != os.environ["GITHUB_SHA"])' <<< "$MANIFEST"; then
+              echo "Refusing to overwrite existing $RELEASE_IMAGE." >&2
+              exit 1
+            fi
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          elif [[ "$MANIFEST" != *"$RELEASE_IMAGE: not found"* ]]; then
+            printf '%s\n' "$MANIFEST" >&2
+            exit 1
+          fi
+
+      - name: Verify bundled LICENSE matches repository LICENSE
+        run: cmp LICENSE secwatch-hub/LICENSE
+
+      - name: Pin legal links to the build commit
+        run: |
+          python3 - <<'PIN_LEGAL_LINKS'
+          import os
+          import pathlib
+          import re
+
+          path = pathlib.Path("secwatch-hub/hub/static/index.html")
+          text = path.read_text(encoding="utf-8")
+          base = os.environ["GITHUB_SERVER_URL"].rstrip("/") + "/" + os.environ["GITHUB_REPOSITORY"]
+          sha = os.environ["GITHUB_SHA"]
+          links = {
+              'href="https://github.com/ohbaby30/secwatch/blob/main/LICENSE"': f'href="{base}/blob/{sha}/LICENSE"',
+              'href="https://github.com/ohbaby30/secwatch"': f'href="{base}/tree/{sha}"',
+          }
+
+          def pin_links(match):
+              block = match.group(0)
+              for old, new in links.items():
+                  if block.count(old) != 1:
+                      raise SystemExit(f"Expected one {old} per legal footer")
+                  block = block.replace(old, new)
+              return block
+
+          for tag in ("div", "footer"):
+              pattern = rf'<{tag} class="legal-foot">.*?</{tag}>'
+              text, count = re.subn(pattern, pin_links, text, flags=re.S)
+              if count != 1:
+                  raise SystemExit(f"Expected one legal {tag}, found {count}")
+          path.write_text(text, encoding="utf-8")
+          PIN_LEGAL_LINKS
+
+      - name: Build and push multi-arch image
+        if: steps.release_check.outputs.exists != 'true'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: ./secwatch-hub
+          file: ./secwatch-hub/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          annotations: |
+            index:org.opencontainers.image.revision=${{ github.sha }}
+            index:org.opencontainers.image.version=${{ steps.meta.outputs.hub_version }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.title=SecWatch Hub
+            org.opencontainers.image.version=${{ steps.meta.outputs.hub_version }}
+            org.opencontainers.image.licenses=AGPL-3.0-only
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test the published Hub on the ephemeral Ubuntu runner
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          RELEASE: ${{ steps.meta.outputs.release }}
+        run: |
+          ref="$IMAGE:sha-${GITHUB_SHA:0:7}"
+          if [[ "$RELEASE" == true ]]; then
+            ref="${{ steps.meta.outputs.release_image }}"
+          fi
+          # Exercise real Compose and health checks without public DNS or certificates.
+          sudo python3 -B - "$ref" <<'INSTALL_CHECK'
+          import runpy
+          import sys
+          main = runpy.run_path("install-hub")["main"]
+          config = main.__globals__
+          config["HUB_IMAGE"] = sys.argv[1]
+          config["check_dns"] = lambda *a, **kw: dict(checks=[], blockers=[], warnings=[], addresses=[])
+          config["check_https_health"] = lambda domain: (False, "No TLS endpoint in CI")
+          for args in (["--yes", "--domain", "sec.example.com", "--mode", "nginx"], ["--check"]):
+              if main(args) != 3:
+                  raise SystemExit("Expected healthy Hub pending reverse proxy setup")
+          INSTALL_CHECK
+          docker exec secwatch-hub cat /app/LICENSE | cmp LICENSE -
+          curl -fsS http://127.0.0.1:8780/healthz
+          curl -fsS http://127.0.0.1:8780/ > "$RUNNER_TEMP/secwatch-index.html"
+          cmp secwatch-hub/hub/static/index.html "$RUNNER_TEMP/secwatch-index.html"
+
+      - name: Publish latest from the fixed version tag
+        if: steps.meta.outputs.release == 'true'
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          RELEASE_IMAGE: ${{ steps.meta.outputs.release_image }}
+          HUB_VERSION: ${{ steps.meta.outputs.hub_version }}
+        run: |
+          python3 - <<'PYTHON'
+          import json
+          import os
+          import re
+          import subprocess
+
+          version_pattern = r"[0-9]+\.[0-9]+\.[0-9]+"
+
+          def version(v):
+              if not isinstance(v, str) or not re.fullmatch(version_pattern, v):
+                  raise SystemExit("Could not determine the version of the existing latest image.")
+              return tuple(map(int, v.split('.')))
+
+          candidate = version(os.environ["HUB_VERSION"])
+          refs = subprocess.check_output(["git", "ls-remote", "--tags", "--refs", "origin", "v*"], text=True)
+          tags = re.findall(r"\trefs/tags/v(" + version_pattern + r")$", refs, re.M)
+          if any(version(tag) > candidate for tag in tags):
+              print("Skipping latest promotion because a newer repository tag exists.")
+              raise SystemExit(0)
+          image = os.environ["IMAGE"]
+          latest = image + ":latest"
+          docker = ["docker", "buildx", "imagetools"]
+          result = subprocess.run(
+              [*docker, "inspect", "--raw", latest], capture_output=True, text=True, check=False,
+          )
+          if result.returncode == 0:
+              manifest = json.loads(result.stdout)
+              key = "org.opencontainers.image.version"
+              published = manifest.get("annotations", {}).get(key)
+              if published is None:
+                  images = [entry["digest"] for entry in manifest.get("manifests", [])
+                            if entry.get("platform", {}).get("os") == "linux"]
+                  refs = [f"{image}@{digest}" for digest in images] or [latest]
+                  published_versions = []
+                  for ref in refs:
+                      metadata = json.loads(subprocess.check_output(
+                          [*docker, "inspect", "--format", "{{json .Image}}", ref], text=True,
+                      ))
+                      published_versions.append(version(metadata.get("config", {}).get("Labels", {}).get(key)))
+                  latest_version = max(published_versions)
+              else:
+                  latest_version = version(published)
+              if latest_version >= candidate:
+                  print("Skipping latest promotion because the registry already has this or a newer version.")
+                  raise SystemExit(0)
+          elif f"{latest}: not found" not in result.stderr:
+              raise SystemExit("Could not determine whether latest exists in the registry.")
+
+          subprocess.run([*docker, "create", "--tag", latest, os.environ["RELEASE_IMAGE"]], check=True)
+          PYTHON
