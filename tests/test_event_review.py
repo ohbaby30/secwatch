@@ -39,6 +39,17 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(agent.parse_ssh_auth_lines(lines[:1])[0]["raw"]["reasons"], {"password_fail":1})
         self.assertIn("SSH 认证异常", event["title"])
 
+    def test_sudo_journal_accepts_known_executables_only(self):
+        item = dict(SYSLOG_IDENTIFIER="sudo", _UID="1001",
+                    MESSAGE="alice : TTY=/dev/pts/0 ; PWD=/ ; USER=root ; COMMAND=/usr/bin/true")
+        for exe in ("/usr/bin/sudo", "/bin/sudo", "/usr/bin/sudo.ws", "/usr/lib/cargo/bin/sudo"):
+            with self.subTest(exe=exe):
+                event, = agent.parse_ssh_auth_lines([agent._trusted_auth_line(dict(item, _EXE=exe))])
+                self.assertEqual((event["rule_id"], event["target"]), ("PRIV-103", "alice"))
+        for exe in ("/opt/fake/sudo", "/opt/usr/lib/cargo/bin/sudo", "/usr/lib/cargo/bin/sudo (deleted)", None):
+            with self.subTest(exe=exe):
+                self.assertIsNone(agent._trusted_auth_line(dict(item, _EXE=exe)))
+
     def test_auth_program_and_peer_boundaries(self):
         for prefix, ssh in (("", "sshd:"), ("Dec  3 10:00:00 host ", "sshd[1]:"),
                             ("2026-12-03T10:00:00.123+08:00 host-1 ", "sshd-session[2]:")):

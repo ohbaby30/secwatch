@@ -35,7 +35,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "4.0.1"
+AGENT_VERSION = "4.0.2"
 CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
@@ -1300,6 +1300,8 @@ def _read_journal(
     return ([] if initialize else records), recovering
 
 
+# Newer Ubuntu releases install sudo-rs and the original sudo under these resolved paths.
+SUDO_EXECUTABLES = {"/usr/bin/sudo", "/bin/sudo", "/usr/bin/sudo.ws", "/usr/lib/cargo/bin/sudo"}
 SSH_JOURNAL_UNITS = {"ssh.service", "sshd.service", "ssh@.service", "sshd@.service", "sshd-session.service"}
 
 
@@ -1314,7 +1316,7 @@ def _trusted_auth_line(item: Dict[str, Any]) -> Optional[str]:
         (unit.startswith(("ssh@", "sshd@", "sshd-session@")) and unit.endswith(".service"))
     )
     # sudo's syslog record can carry the invoking user's real UID.
-    trusted_sudo = ident == "sudo" and item.get("_EXE") in ("/usr/bin/sudo", "/bin/sudo")
+    trusted_sudo = ident == "sudo" and item.get("_EXE") in SUDO_EXECUTABLES
     if item.get("_UID") != "0" and not (ident in {"ssh", "sshd", "sshd-session"} and ssh_unit) and not trusted_sudo:
         return None
     pid = item.get("_PID")
