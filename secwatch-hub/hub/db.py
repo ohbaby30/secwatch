@@ -231,6 +231,8 @@ def _finite_or_none(raw: str) -> Optional[float]:
 # Read only the relevant JSON rows, including on databases with malformed legacy evidence.
 FAIL2BAN_ACTION_SQL = """CASE WHEN rule_id='FW-401' AND json_valid(raw_json)
     THEN lower(json_extract(raw_json, '$.action')) END"""
+GUEST_EVENT_FILTER = "rule_id NOT IN ('HUB-900','HUB-901')"
+KNOWN_IP_SECONDS = 90 * 86400
 EXCLUDE_UNBAN_SQL = f" AND ({FAIL2BAN_ACTION_SQL}) IS NOT 'unban'"
 
 
@@ -403,6 +405,10 @@ def _instance_evidence(rule_id, raw, identities=b"", samples=None):
     return identities, (samples + [sample])[-5:]
 
 
+def _guest_filter(guest: bool) -> str:
+    return " AND " + GUEST_EVENT_FILTER if guest else ""
+
+
 class Database:
     """Thread-safe SQLite database wrapper for SecWatch Hub."""
 
@@ -434,6 +440,16 @@ class Database:
 
     def _run_migrations(self) -> None:
         """Apply idempotent schema and data migrations for existing databases."""
+        # Table creation is the one-time migration marker, even before the first login.
+        with self.tx(immediate=True) as conn:
+            if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='known_login_ips'").fetchone():
+                conn.execute("CREATE TABLE known_login_ips(ip TEXT PRIMARY KEY, last_seen INTEGER NOT NULL)")
+                conn.execute("""INSERT INTO known_login_ips(ip,last_seen)
+                                SELECT ip,MAX(ts) FROM login_attempts WHERE success=1 GROUP BY ip""")
+                conn.execute("""INSERT OR IGNORE INTO settings(key,value,updated_at)
+                                SELECT 'admin_login_seen','1',? WHERE EXISTS (SELECT 1 FROM users)
+                                OR EXISTS (SELECT 1 FROM known_login_ips)""", (int(time.time()),))
+
         user_cols = {
             r["name"] for r in self._conn.execute("PRAGMA table_info(users)").fetchall()
         }
@@ -862,13 +878,8 @@ class Database:
                        VALUES (?, ?, ?, ?, ?, ?, 0)""",
                     (new_token_hash, user_id, str(ip or "")[:64], str(user_agent or "")[:256], now, expires_at),
                 )
-                clean_user = str(username or "").strip()[:80]
-                norm_user = normalize_login_username(username)
-                conn.execute(
-                    """INSERT INTO login_attempts(ip, ts, success, username, username_norm, user_agent, reason, account_id)
-                       VALUES (?, ?, 1, ?, ?, ?, 'ok_recovery_rebind', ?)""",
-                    (str(ip or "")[:64], now, clean_user, norm_user, str(user_agent or "")[:256], user_id),
-                )
+                self.record_login_attempt(str(ip or ""), True, username, str(user_agent or ""),
+                                          "ok_recovery_rebind", account_id=user_id)
             return True
 
     def count_users(self) -> int:
@@ -992,17 +1003,19 @@ class Database:
                 (ip[:64], now, int(success), clean_user, norm_user, user_agent[:256], reason[:64], account_id),
             )
 
+            if success:
+                conn.execute("INSERT OR IGNORE INTO settings(key,value,updated_at) VALUES ('admin_login_seen','1',?)",
+                             (now,))
+                conn.execute("""INSERT INTO known_login_ips(ip,last_seen) VALUES (?,?)
+                                ON CONFLICT(ip) DO UPDATE SET last_seen=excluded.last_seen""", (ip[:64], now))
+
     def has_prior_successful_login(self, ip: str) -> Tuple[bool, bool]:
         """Return (any_prior_success, this_ip_seen_before) before recording current login."""
         with self._lock:
             any_row = self._conn.execute(
-                "SELECT 1 FROM login_attempts WHERE success = 1 LIMIT 1"
+                "SELECT 1 FROM settings WHERE key='admin_login_seen'"
             ).fetchone()
-            ip_row = self._conn.execute(
-                "SELECT 1 FROM login_attempts WHERE success = 1 AND ip = ? LIMIT 1",
-                (ip[:64],),
-            ).fetchone()
-            return bool(any_row), bool(ip_row)
+            return bool(any_row), self.has_successful_login_from_ip(ip)
 
     def has_successful_login_from_ip(self, ip: str) -> bool:
         """Return True if this IP has previously completed a successful login."""
@@ -1011,8 +1024,8 @@ class Database:
             return False
         with self._lock:
             row = self._conn.execute(
-                "SELECT 1 FROM login_attempts WHERE ip = ? AND success = 1 LIMIT 1",
-                (clean_ip,),
+                "SELECT 1 FROM known_login_ips WHERE ip = ? AND last_seen >= ?",
+                (clean_ip, int(time.time()) - KNOWN_IP_SECONDS),
             ).fetchone()
             return row is not None
 
@@ -1565,13 +1578,14 @@ class Database:
             row = self._conn.execute("SELECT * FROM nodes WHERE token_hash = ?", (token_hash,)).fetchone()
             return self._serialize_node(row) if row else None
 
-    def list_nodes(self, mask_ip: bool = False) -> List[Dict[str, Any]]:
+    def list_nodes(self, mask_ip: bool = False, *, guest: bool = False) -> List[Dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM nodes ORDER BY sort_order ASC, created_at ASC, rowid ASC").fetchall()
             open_counts = {
                 r["node_id"]: int(r["c"])
                 for r in self._conn.execute(
-                    "SELECT node_id, COUNT(*) AS c FROM events WHERE status = 'open' AND severity IN ('critical', 'high') GROUP BY node_id"
+                    f"""SELECT node_id, COUNT(*) AS c FROM events WHERE status = 'open'
+                        AND severity IN ('critical', 'high') {_guest_filter(guest)} GROUP BY node_id"""
                 ).fetchall()
             }
             result = []
@@ -2442,20 +2456,20 @@ class Database:
         assert event is not None
         return event
 
-    def get_event(self, event_id: int) -> Optional[Dict[str, Any]]:
+    def get_event(self, event_id: int, *, guest: bool = False) -> Optional[Dict[str, Any]]:
         with self._lock:
             row = self._conn.execute(
-                """
+                f"""
                 SELECT e.*, g.country_code, g.country_name, g.city, g.asn, g.org, g.is_private
                 FROM events e
                 LEFT JOIN geoip_cache g ON g.ip = e.src_ip
-                WHERE e.id = ?
+                WHERE e.id = ? {_guest_filter(guest)}
                 """,
                 (event_id,),
             ).fetchone()
             return self._serialize_event(row) if row else None
 
-    def recent_clues(self, event: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    def recent_clues(self, event: Dict[str, Any], *, guest: bool = False) -> Optional[Dict[str, Any]]:
         """Only called for one drawer. Group by rule so bursts cannot bury a successful login."""
         if not event.get("src_ip") or not event.get("node_id"):
             return None
@@ -2465,7 +2479,7 @@ class Database:
             rows = self._conn.execute(
                 f"""SELECT rule_id, {FAIL2BAN_ACTION_SQL} AS action,
                            MIN(ts) AS first_ts, MAX(ts) AS last_ts, SUM({_event_count_sql('count')}) AS count
-                    FROM events WHERE node_id=? AND src_ip=? AND ts BETWEEN ? AND ? AND id!=?
+                    FROM events WHERE node_id=? AND src_ip=? AND ts BETWEEN ? AND ? AND id!=? {_guest_filter(guest)}
                     GROUP BY rule_id, action ORDER BY first_ts, rule_id""",
                 (node, event["src_ip"], *window, event["id"]),
             ).fetchall()
@@ -2511,8 +2525,9 @@ class Database:
         since_hours: int = 0,
         limit: int = 50,
         offset: int = 0,
+        guest: bool = False,
     ) -> Tuple[List[Dict[str, Any]], int]:
-        where: List[str] = []
+        where: List[str] = [GUEST_EVENT_FILTER] if guest else []
         params: List[Any] = []
 
         if node_id:
@@ -2905,16 +2920,18 @@ class Database:
 
     # --- Dashboard & Retention ---
 
-    def get_dashboard_summary(self, node_id: str = "", mask_node_ip: bool = False) -> Dict[str, Any]:
+    def get_dashboard_summary(self, node_id: str = "", mask_node_ip: bool = False, *, guest: bool = False) -> Dict[str, Any]:
         now = int(time.time())
         since_24h = now - 24 * 3600
         latest_ts = now + 300
-        nodes = self.list_nodes(mask_ip=mask_node_ip)
+        nodes = self.list_nodes(mask_ip=mask_node_ip, guest=guest)
         online_count = sum(1 for n in nodes if n["status"] == "online" and n["enabled"])
         offline_count = sum(1 for n in nodes if n["status"] == "offline" and n["enabled"])
 
         node_filter_sql = " AND node_id = ?" if node_id else ""
         node_filter_e_sql = " AND e.node_id = ?" if node_id else ""
+        node_filter_sql += _guest_filter(guest)
+        node_filter_e_sql += _guest_filter(guest)
         node_params: Tuple[Any, ...] = (node_id,) if node_id else ()
 
         attack_rules = (
@@ -3057,7 +3074,7 @@ class Database:
     )
 
     @classmethod
-    def cross_node_ips_sql(cls) -> str:
+    def cross_node_ips_sql(cls, *, guest: bool = False) -> str:
         return f"""
             SELECT e.src_ip,
                    COUNT(DISTINCT e.node_id) AS node_count,
@@ -3078,7 +3095,7 @@ class Database:
               AND e.severity != 'info'
               AND NOT (e.rule_id = 'SSH-102' AND e.status = 'resolved')
               AND +e.rule_id IN ({cls.CROSS_NODE_ATTACK_RULES})
-              {EXCLUDE_UNBAN_SQL}
+              {EXCLUDE_UNBAN_SQL}{_guest_filter(guest)}
             GROUP BY e.src_ip
             HAVING COUNT(DISTINCT e.node_id) >= ?
             ORDER BY node_count DESC, sev_rank ASC, hits DESC, last_ts DESC
@@ -3093,6 +3110,7 @@ class Database:
         limit: int = 200,
         timeout_seconds: float = 3.0,
         bypass_cache: bool = False,
+        guest: bool = False,
     ) -> Dict[str, Any]:
         """Aggregate cross-node attacking IPs on a short-lived read-only SQLite connection."""
         win_sec = self.CROSS_NODE_WINDOWS.get(window)
@@ -3100,7 +3118,7 @@ class Database:
             raise ValueError("仅支持 24h 或 7d 时间窗口")
         min_nodes = max(2, min(100, int(min_nodes)))
         limit = max(1, min(200, int(limit)))
-        cache_key = (window, min_nodes, limit)
+        cache_key = (window, min_nodes, limit, guest)
 
         if not bypass_cache:
             now_mono = time.monotonic()
@@ -3130,7 +3148,7 @@ class Database:
             ro_conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
 
             rows = ro_conn.execute(
-                self.cross_node_ips_sql(),
+                self.cross_node_ips_sql(guest=True) if guest else self.cross_node_ips_sql(),
                 (since_ts, latest_ts, min_nodes, limit + 1),
             ).fetchall()
             node_name_map = {
@@ -3276,6 +3294,7 @@ class Database:
             ("events", "severity = 'info' AND presence_state IN ('na','gone') AND created_at < ?", (info_cutoff,)),
             ("sessions", "expires_at <= ?", (now,)),
             ("login_attempts", "ts < ?", (attempt_cutoff,)),
+            ("known_login_ips", "last_seen < ?", (now - KNOWN_IP_SECONDS,)),
             ("geoip_cache", "updated_at < ?", (now - 30 * 86400,)),
         ):
             while True:

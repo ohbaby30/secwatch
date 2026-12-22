@@ -425,6 +425,10 @@ class Notifier:
             key = (node_id, rule_id, event["id"])
         elif rule_id in {"PROC-301", "PROC-302", "FIM-201", "DOCK-501", "NET-304"} or raw.get("target_gone_at_ingest") is True:
             key = (node_id, rule_id, str(event.get("src_ip") or ""), str(event.get("finding_key") or event.get("target") or ""))
+        elif rule_id in {"PRIV-103", "ACCT-104"}:
+            key = (node_id, rule_id, str(event.get("src_ip") or ""), str(event.get("target") or ""))
+            if rule_id == "PRIV-103":
+                key += (str(raw.get("outcome") or ""),)
         else:
             key = (node_id, rule_id, str(event.get("src_ip") or ""))
         return key

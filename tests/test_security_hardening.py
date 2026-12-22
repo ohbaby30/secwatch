@@ -112,6 +112,92 @@ class _HubTestHarness:
         return status, new_cookie, json.loads(data.decode("utf-8"))
 
 
+class HubLoginMemoryTests(unittest.TestCase):
+    def test_restart_before_first_login_and_retention(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = str(Path(tmp) / "new.db")
+            database = db.Database(path)
+            database.create_user("admin", auth.hash_password(FIXTURE_PASSWORD))
+            database.close()
+            database = db.Database(path)
+            try:
+                def login(ip):
+                    result = auth.attempt_login(database, hub_app.load_config(), username="admin",
+                                                password=FIXTURE_PASSWORD, ip=ip, user_agent="test")
+                    self.assertTrue(result["ok"])
+                    return result["is_new_ip"]
+
+                known = "192.0.2.1"
+                self.assertFalse(login(known))
+                now = int(time.time())
+                for days in (8, 91):
+                    with patch("time.time", return_value=now + days * 86400):
+                        database.cleanup_expired(high_days=90, medium_days=30, info_days=7)
+                        self.assertEqual(database.list_login_history(), [])
+                        self.assertEqual(database.has_prior_successful_login(known), (True, days == 8))
+                        if days == 8:
+                            self.assertTrue(login("192.0.2.2"))
+                        else:
+                            self.assertIsNone(database._conn.execute(
+                                "SELECT 1 FROM known_login_ips WHERE ip=?", (known,)).fetchone())
+                            self.assertTrue(login(known))
+            finally:
+                database.close()
+
+    def test_upgrade_with_and_without_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for history in (False, True):
+                path = str(Path(tmp) / f"legacy-{history}.db")
+                conn = sqlite3.connect(path)
+                conn.executescript(db.SCHEMA_SQL)
+                conn.execute("INSERT INTO users(username,password_hash,created_at,updated_at) VALUES ('admin','x',1,1)")
+                ip = "192.0.2.5"
+                if history:
+                    conn.executemany("INSERT INTO login_attempts(ip,ts,success) VALUES (?,?,?)",
+                                     [(ip, int(time.time()), 1), (ip, 1, 1), ("192.0.2.6", int(time.time()), 0)])
+                conn.commit()
+                conn.close()
+                for _ in range(2):
+                    database = db.Database(path)
+                    try:
+                        self.assertEqual(database.has_prior_successful_login(ip), (True, history))
+                        self.assertFalse(database.has_successful_login_from_ip("192.0.2.6"))
+                    finally:
+                        database.close()
+
+    def test_rebind_login_memory_is_atomic(self):
+        database = db.Database(":memory:")
+        self.addCleanup(database.close)
+        uid = database.create_user("admin", "x")
+        database.set_user_totp(uid, auth.generate_totp_secret(), True)
+        version = database.get_user_by_id(uid)["auth_version"]
+        ip = "203.0.113.5"
+
+        def rebind():
+            self.assertTrue(database.complete_recovery_totp_rebind(
+                uid, auth.generate_totp_secret(), [], auth_version=version, username="admin",
+                new_session=(secrets.token_hex(), ip, "test", int(time.time()) + 60)))
+
+        with self.assertRaisesRegex(RuntimeError, "rollback"):
+            with database.tx():
+                rebind()
+                raise RuntimeError("rollback")
+        self.assertEqual(database.has_prior_successful_login(ip), (False, False))
+        rebind()
+        self.assertEqual(database.has_prior_successful_login(ip), (True, True))
+
+    def test_privilege_and_account_cooldown(self):
+        key = notifier.Notifier.cooldown_key
+        for rule in ("PRIV-103", "ACCT-104"):
+            event = dict(node_id="node", rule_id=rule, src_ip="", target="alice",
+                         raw={"outcome": "success", "operation": "create"})
+            self.assertNotEqual(key(event), key(dict(event, target="bob")))
+            self.assertEqual(key(event), key(dict(event, id=2, raw=dict(event["raw"], operation="update"))))
+            self.assertEqual(key(dict(event, reappeared=True, id=3)), ("node", rule, 3))
+            other = dict(event, raw={"outcome": "failure"})
+            self.assertEqual(key(event) == key(other), rule == "ACCT-104")
+
+
 class LoginHardeningTests(unittest.TestCase):
     def test_username_bucket_normalizes_and_uniformly_locks_nonexistent_user(self) -> None:
         h = _HubTestHarness(

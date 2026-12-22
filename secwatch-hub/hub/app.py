@@ -100,6 +100,9 @@ MAX_PENDING_HEADERS = 8
 MAX_HEADER_PARSERS = 8
 MAX_HEADER_BYTES = 64 * 1024
 MAX_UNAUTHENTICATED = 8
+MAX_GUEST_REQUESTS = 16
+MAX_GUEST_STREAMS = 10
+MAX_STREAMS_PER_GUEST = 3
 INGEST_RESERVED = 5
 HEALTH_RESERVED = 1
 HEADER_END = re.compile(rb"\r?\n\r?\n")
@@ -171,13 +174,18 @@ class SSEBroker:
         self._lock = threading.Lock()
         self._clients: List["queue.Queue[str]"] = []
 
-    def subscribe(self, compact=False) -> Optional["queue.Queue[str]"]:
+    def subscribe(self, compact=False, *, guest_name=None) -> Optional["queue.Queue[str]"]:
         q: "queue.Queue[str]" = queue.Queue(maxsize=128)
+        q.guest_name = guest_name
         q.compact = compact
         q.next_heartbeat = 0.0
         with self._lock:
             if len(self._clients) >= self.max_clients:
                 return None
+            if guest_name is not None:
+                names = [client.guest_name for client in self._clients if client.guest_name is not None]
+                if len(names) >= MAX_GUEST_STREAMS or names.count(guest_name) >= MAX_STREAMS_PER_GUEST:
+                    return None
             self._clients.append(q)
             return q
 
@@ -507,15 +515,17 @@ def make_handler(runtime: HubRuntime):
                 self._send_json(403, {"error": "体验账号仅允许只读访问"})
                 return False
             kind = "ordinary"
-            if self.command == "GET" and path == "/healthz" and not self._body_length:
+            if self.guest:
+                kind = "guest"
+            elif self.command == "GET" and path == "/healthz" and not self._body_length:
                 kind = "health"
             elif self.command == "POST" and path in ("/api/v1/ingest", "/api/v2/ingest", "/api/v3/ingest"):
                 self._ingest_node = self._authenticated_agent()
                 if self._ingest_node is not None:
                     kind = "ingest"
                     self._body_seconds = INGEST_BODY_SECONDS
-            elif path.startswith("/api/") and path != "/api/auth/login":
-                if token and not self.guest and runtime.db.get_session_user(sha256_hex(token)):
+            elif (self.command, path) != ("POST", "/api/auth/login") and token:
+                if runtime.db.get_session_user(sha256_hex(token)):
                     kind = "session"
             if self.server.admit(self.connection, kind):
                 return True
@@ -831,6 +841,7 @@ def make_handler(runtime: HubRuntime):
                 node_id = qs.get("node_id", [""])[0].strip()
                 summary = runtime.db.get_dashboard_summary(
                     node_id=node_id,
+                    guest=bool(self.guest),
                     mask_node_ip=bool(self.guest) or runtime.config.mask_node_ip,
                 )
                 latest_ver = get_latest_agent_version()
@@ -884,7 +895,7 @@ def make_handler(runtime: HubRuntime):
                     return
                 latest_ver = get_latest_agent_version()
                 nodes = _annotate_nodes_version(
-                    runtime.db.list_nodes(mask_ip=bool(self.guest) or runtime.config.mask_node_ip),
+                    runtime.db.list_nodes(mask_ip=bool(self.guest) or runtime.config.mask_node_ip, guest=bool(self.guest)),
                     latest_ver,
                 )
                 self._send_json(200, {"nodes": nodes, "hub_version": HUB_VERSION, "latest_agent_version": latest_ver})
@@ -2167,6 +2178,7 @@ def make_handler(runtime: HubRuntime):
                     return default
 
             items, total = runtime.db.query_events(
+                guest=bool(self.guest),
                 node_id=_q("node_id"),
                 severity=_q("severity"),
                 category=_q("category"),
@@ -2191,12 +2203,12 @@ def make_handler(runtime: HubRuntime):
             self._send_dashboard({"events": items, "total": total})
 
         def _handle_get_event(self, event_id: int) -> None:
-            ev = runtime.db.get_event(event_id)
+            ev = runtime.db.get_event(event_id, guest=bool(self.guest))
             if not ev:
                 self._send_json(404, {"error": "事件不存在"})
                 return
             ev.update(event_presentation(ev))
-            ev["recent_clues"] = runtime.db.recent_clues(ev)
+            ev["recent_clues"] = runtime.db.recent_clues(ev, guest=bool(self.guest))
             ev["can_whitelist"] = ev["status"] == "open" and can_whitelist_source(
                 ev["node_id"], ev["rule_id"], ev["src_ip"]
             )
@@ -2228,7 +2240,7 @@ def make_handler(runtime: HubRuntime):
             except ValueError:
                 self._send_json(400, {"error": "min_nodes 参数无效"})
                 return
-            data = runtime.db.query_cross_node_ips(window=window, min_nodes=min_nodes)
+            data = runtime.db.query_cross_node_ips(window=window, min_nodes=min_nodes, guest=bool(self.guest))
             if data.get("busy"):
                 self._send_json(429, {"error": "跨节点分析查询并发已满，请稍后重试"})
                 return
@@ -2251,7 +2263,7 @@ def make_handler(runtime: HubRuntime):
             except ValueError:
                 self._send_json(400, {"error": "min_nodes 参数无效"})
                 return
-            data = runtime.db.query_cross_node_ips(window=window, min_nodes=min_nodes)
+            data = runtime.db.query_cross_node_ips(window=window, min_nodes=min_nodes, guest=bool(self.guest))
             if data.get("busy"):
                 self._send_json(429, {"error": "跨节点分析查询并发已满，请稍后重试"})
                 return
@@ -2561,7 +2573,8 @@ def make_handler(runtime: HubRuntime):
                     return guests.session(runtime.db, token_hash)
                 return runtime.db.get_session_user(token_hash)
 
-            q = runtime.sse.subscribe(compact=compact)
+            # The canonical username is unique and shared by every session of the account.
+            q = runtime.sse.subscribe(compact=compact, guest_name=self.guest["username"] if self.guest else None)
             if q is None:
                 self._send_json(503, {"error": "实时连接数已达上限"})
                 return
@@ -2711,9 +2724,11 @@ def create_server(config: Optional[HubConfig] = None) -> Tuple[ThreadingHTTPServ
                 elif kind == "ingest" and counts.count("ingest") < INGEST_RESERVED:
                     admitted = True
                 else:
-                    admitted = counts.count("session") + counts.count("ordinary") < common_limit
+                    admitted = counts.count("session") + counts.count("ordinary") + counts.count("guest") < common_limit
                     if kind == "ordinary":
                         admitted = admitted and counts.count("ordinary") < MAX_UNAUTHENTICATED
+                    elif kind == "guest":
+                        admitted = admitted and counts.count("guest") < MAX_GUEST_REQUESTS
                     elif kind == "ingest":
                         kind = "session"  # Borrow an available slot from the shared pool.
                 if admitted:

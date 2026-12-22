@@ -117,7 +117,7 @@ SERVICES = ("xray sing-box v2ray frps hysteria hysteria2 tuic trojan realm gost 
 
 def dashboard(db, public_node, selected):
     """Explicit allow-list, no raw node data, browser IDs, event details or agent labels."""
-    data = db.get_dashboard_summary(mask_node_ip=True)
+    data = db.get_dashboard_summary(mask_node_ip=True, guest=True)
     nodes = []
     aliases = {}
     ids = []
