@@ -187,3 +187,59 @@ class ReleaseGateTests(unittest.TestCase):
             "SECWATCH_RETENTION_INFO_DAYS=7",
         ):
             self.assertIn(expected, env_example)
+
+    def test_no_unallowlisted_public_ipv4_in_tracked_files(self):
+        import ipaddress
+        import re
+
+        ipv4_re = re.compile(r"(?<![0-9.])(\d{1,3}(?:\.\d{1,3}){3})(?![0-9.])")
+        svg_path_d_re = re.compile(r'(<path\b[^>]*\bd=")([^"]*)(")', re.IGNORECASE)
+        doc_nets = (
+            ipaddress.ip_network("192.0.2.0/24"),
+            ipaddress.ip_network("198.51.100.0/24"),
+            ipaddress.ip_network("203.0.113.0/24"),
+            ipaddress.ip_network("100.64.0.0/10"),
+        )
+        allowed_public = {
+            "1.1.1.1", "1.0.0.1", "1.1.1.10",
+            "8.8.8.8", "8.8.4.4", "8.8.8.0", "9.9.9.9",
+            "1.2.3.4",  # GeoIPWorker requires a non-private placeholder IP.
+            "100.63.255.255", "100.128.0.0",  # CGNAT boundary test vectors.
+            "192.0.0.192",  # Cloud metadata SSRF test vector.
+        }
+        tracked = subprocess.check_output(
+            ["git", "-C", str(REPO_ROOT), "ls-files"],
+            text=True,
+        ).splitlines()
+        hits = []
+        for rel in tracked:
+            path = REPO_ROOT / rel
+            if not path.is_file():
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            if path.suffix.lower() in {".html", ".svg"}:
+                text = svg_path_d_re.sub(
+                    lambda m: m.group(1) + re.sub(r"[^\n]", " ", m.group(2)) + m.group(3),
+                    text,
+                )
+            for lineno, line in enumerate(text.splitlines(), 1):
+                for match in ipv4_re.finditer(line):
+                    ip_str = match.group(1)
+                    if ip_str in allowed_public:
+                        continue
+                    try:
+                        ip = ipaddress.IPv4Address(ip_str)
+                    except ValueError:
+                        continue
+                    if (
+                        ip.is_private or ip.is_loopback or ip.is_link_local
+                        or ip.is_multicast or ip.is_unspecified or ip.is_reserved
+                        or ip_str == "255.255.255.255"
+                        or any(ip in net for net in doc_nets)
+                    ):
+                        continue
+                    hits.append(f"{rel}:{lineno} -> {ip_str}")
+        self.assertEqual(hits, [], "Unexpected public IPv4 literals found:\n" + "\n".join(hits))
