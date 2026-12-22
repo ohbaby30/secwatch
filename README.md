@@ -24,8 +24,8 @@
   <a href="#features">Features</a>　·　
   <a href="#quick-start">Quick Start</a>　·　
   <a href="#updates-and-operations">Updates &amp; Operations</a>　·　
-  <a href="docs/手动部署.md">Manual Deployment</a>　·　
-  <a href="docs/运维与救援.md">Account Recovery</a>　·　
+  <a href="docs/manual-deployment.md">Manual Deployment</a>　·　
+  <a href="docs/operations.md">Account Recovery</a>　·　
   <a href="#how-it-works">How It Works</a>
 </p>
 
@@ -37,7 +37,7 @@ SecWatch is a self-hosted security dashboard for Debian / Ubuntu servers. Each m
 | **Agent** | Every monitored Debian / Ubuntu server | Collects security events and reports them to the Hub over HTTPS |
 
 > [!NOTE]
-> The dashboard interface, the guides under `docs/` and the policy documents are currently available in Chinese only.
+> The dashboard and installer interfaces are currently in Chinese only. The documentation is available in both English and Chinese.
 
 ## Features
 
@@ -73,9 +73,9 @@ Enter your domain, choose the standalone **Caddy** mode (独立 Caddy), review t
 
 > [!NOTE]
 > - By default, the Hub sends the public IPs of logins, visitors and event sources to `ipwho.is` for geolocation. To turn this off, end the command with `./install-hub --no-geoip` instead.
-> - The one-line installer is in beta. Installing Docker on a clean system and issuing public certificates have not been tested on real hosts yet. See [what has been verified](docs/安装主控端.md#测试与验证边界).
+> - The one-line installer is in beta. Installing Docker on a clean system and issuing public certificates have not been tested on real hosts yet. See [what has been verified](docs/install-hub.md#testing-and-verification-scope).
 
-If you already run Nginx, Caddy or Nginx Proxy Manager, or if the installation fails, see the [Hub installation guide](docs/安装主控端.md). To manage Compose and the reverse proxy yourself, see [Manual Deployment](docs/手动部署.md).
+If you already run Nginx, Caddy or Nginx Proxy Manager, or if the installation fails, see the [Hub installation guide](docs/install-hub.md). To manage Compose and the reverse proxy yourself, see [Manual Deployment](docs/manual-deployment.md).
 
 ### Sign in
 
@@ -88,8 +88,6 @@ If you already run Nginx, Caddy or Nginx Proxy Manager, or if the installation f
 2. Open your HTTPS domain in a browser and sign in as `admin`.
 3. Change the password and delete the initial password file right away. We recommend enabling two-factor authentication and storing the recovery codes offline, as they are shown only once.
 
-<a name="接入第一台服务器"></a>
-
 ### Add your first server
 
 Monitored servers need Python 3.8+ and systemd.
@@ -101,9 +99,7 @@ Monitored servers need Python 3.8+ and systemd.
 > [!IMPORTANT]
 > The node token is shown only once. Never paste the install command into public issues or chats.
 
-To install the Agent manually, monitor critical ports or customize visitor detection, see [Manual Agent setup and options](docs/接入被控端.md).
-
-<a name="更新与日常运维"></a>
+To install the Agent manually, monitor critical ports or customize visitor detection, see [Manual Agent setup and options](docs/agent-setup.md).
 
 ## Updates and Operations
 
@@ -123,7 +119,7 @@ Run Hub commands in the Compose directory, which is `/opt/secwatch-hub` by defau
 - **Project name**: If you installed with `--project-name`, or the directory name differs from the project name, add `-p <project>` to `docker compose` commands.
 - **Uninstall an Agent**: Run `sudo bash ./install-agent.sh --uninstall` in the installer directory. This also deletes its local configuration, offline queue and backups.
 
-For sign-in problems, version rollback, guest accounts and data retention, see [Operations and Recovery](docs/运维与救援.md).
+For sign-in problems, version rollback, guest accounts and data retention, see [Operations and Recovery](docs/operations.md).
 
 ## How It Works
 
@@ -145,14 +141,12 @@ Debian / Ubuntu                         Docker Compose
 
 Please report suspected vulnerabilities [privately](https://github.com/ohbaby30/secwatch/security/advisories/new) and never disclose details in public. See the [security policy](SECURITY.md).
 
-Issues and suggestions are welcome. Before submitting code or documentation, external contributors should read the [contributing guide](CONTRIBUTING.md) and the [Contributor License Agreement (CLA 1.1)](CLA.md).
+Issues and suggestions are welcome. Before submitting code or documentation, external contributors should read the [contributing guide](CONTRIBUTING.md) and the [Contributor License Agreement (CLA 1.1)](CLA.en.md).
 
 ## License
 
 Copyright (c) 2026 ohbaby30
 
-SecWatch is licensed under the **GNU Affero General Public License v3.0 only** (SPDX: `AGPL-3.0-only`). See [LICENSE](LICENSE) for the full text. Versions `v3.0.7` to `v3.0.14` remain under the MIT License they were released with. No license should be assumed for earlier versions.
-
-SecWatch is currently offered free of charge as an open-source project. Individuals and companies may use it under the terms of AGPL-3.0-only. Separate commercial licenses, closed-source integration licenses and paid services are not available at this time. Any future plans will be announced in the official repository. The current arrangement is not a promise that the project will always be free, and it does not limit any rights already granted by AGPL-3.0-only.
+SecWatch is licensed under the **GNU Affero General Public License v3.0 only** (SPDX: `AGPL-3.0-only`). See [LICENSE](LICENSE) for the full text. Individuals and companies may use it free of charge under the terms of that license.
 
 [Hub source](secwatch-hub/) · [Agent source](secwatch-agent/) · [Tests](tests/) · [Build workflow](.github/workflows/docker-publish.yml) · [AGPL-3.0-only license](LICENSE)

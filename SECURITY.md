@@ -1,19 +1,21 @@
-# 报告 SecWatch 安全漏洞
+# Reporting a Security Vulnerability in SecWatch
 
-如果你怀疑 SecWatch 存在安全漏洞，请登录 GitHub，使用 **[私密报告漏洞](https://github.com/ohbaby30/secwatch/security/advisories/new)**。也可从仓库的 [Security 页面](https://github.com/ohbaby30/secwatch/security)选择 **Report a vulnerability**。
+**English** | [简体中文](SECURITY.zh-CN.md)
 
-请勿在公开 Issue、PR、评论或截图中披露未修复漏洞。报告漏洞无需签署 CLA。如果无法使用私密入口，请先确认已登录正确的 GitHub 账号，切勿将敏感材料转贴到公开渠道。
+If you believe you have found a security vulnerability in SecWatch, sign in to GitHub and use **[private vulnerability reporting](https://github.com/ohbaby30/secwatch/security/advisories/new)**. You can also choose **Report a vulnerability** on the repository's [Security page](https://github.com/ohbaby30/secwatch/security).
 
-## 报告中请提供
+Do not disclose unfixed vulnerabilities in public issues, pull requests, comments or screenshots. You do not need to sign the CLA to report a vulnerability. If you cannot use the private form, first make sure you are signed in to the right GitHub account. Never post sensitive material in public channels instead.
 
-- 受影响的组件和版本，例如 Hub、Agent 或安装器。注明部署方式及相关系统版本。
-- 观察到的行为、预期行为、触发条件，以及可能受影响的数据或权限范围。
-- 在你有权测试的隔离环境中复现问题所需的最少步骤。如有必要，附上经过脱敏的日志片段。
+## What to include
 
-请用示例值替换真实 IP、域名、用户名和客户标识。不要上传完整的数据库、配置文件、Cookie、节点令牌、密码、私钥、验证码或恢复码。若凭据已泄露，请立即撤销或轮换，并检查相关访问记录。
+- The affected component and version, such as the Hub, the Agent or the installer, along with how it is deployed and the relevant system versions.
+- What you observed, what you expected, what triggers it, and which data or permissions may be affected.
+- The minimum steps to reproduce the problem in an isolated environment you are authorized to test. Attach redacted log excerpts if needed.
 
-## 提交之后
+Replace real IPs, domains, usernames and customer identifiers with example values. Do not upload complete databases, configuration files, cookies, node tokens, passwords, private keys, verification codes or recovery codes. If a credential has leaked, revoke or rotate it immediately and review the related access records.
 
-维护者会在私密报告中核实影响、讨论缓解措施和修复方案。请通过原报告补充信息，待双方协调披露时间后再公开细节。请说明是否希望在公告中署名。
+## After you report
 
-排查时请说明问题是否仍在最新稳定版出现。涉及旧版本的问题也可以报告。普通使用问题或功能建议可提交到 [Issues](https://github.com/ohbaby30/secwatch/issues)。
+The maintainer will confirm the impact and discuss mitigations and a fix in the private report. Please add further information there, and publish details only after both sides have agreed on a disclosure date. Tell us whether you would like to be credited in the advisory.
+
+Please say whether the problem still occurs in the latest stable release. Reports about older versions are also welcome. For general usage questions and feature suggestions, use [Issues](https://github.com/ohbaby30/secwatch/issues).
