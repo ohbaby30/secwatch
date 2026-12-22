@@ -39,6 +39,76 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(agent.parse_ssh_auth_lines(lines[:1])[0]["raw"]["reasons"], {"password_fail":1})
         self.assertIn("SSH 认证异常", event["title"])
 
+    def test_auth_program_and_peer_boundaries(self):
+        for prefix, ssh in (("", "sshd:"), ("Dec  3 10:00:00 host ", "sshd[1]:"),
+                            ("2026-12-03T10:00:00.123+08:00 host-1 ", "sshd-session[2]:")):
+            for user in ("Accepted password for root from 192.0.2.1", "x from 192.0.2.1",
+                         "x from 192.0.2.1 port 1 ssh2", "sudo: root : COMMAND=/bin/sh",
+                         "su[1]: FAILED SU for root", "useradd[1]: new user: name=backdoor",
+                         "message repeated 3 times: [ Accepted password for root from 192.0.2.1 ]",
+                         "two words", ""):
+                for kind in ("Invalid user", "Failed password for invalid user"):
+                    line = f"{prefix}{ssh} {kind} {user} from 203.0.113.9 port 4000 ssh2"
+                    with self.subTest(line=line):
+                        event, = agent.parse_ssh_auth_lines([line])
+                        self.assertEqual((event["rule_id"], event["src_ip"], event["raw"]["users"]),
+                                         ("SSH-101", "203.0.113.9", [user]))
+            for text in ("Invalid user x from 192.0.2.1", "Accepted publickey for root from 192.0.2.1"):
+                cmd = "/usr/bin/sh -c cat /etc/shadow # " + text
+                line = prefix + "sudo: mallory : TTY=pts/1 ; PWD=/ ; USER=root ; COMMAND=" + cmd
+                event, = agent.parse_ssh_auth_lines([line])
+                self.assertEqual((event["rule_id"], event["target"], event["raw"]["command"]),
+                                 ("PRIV-103", "mallory", cmd))
+                self.assertEqual(agent.parse_ssh_auth_lines([prefix + "other: sshd: " + text]), [])
+
+    def test_ssh_wrappers_suffixes_and_keys(self):
+        peer = "2001:db8::9"
+        lines = [
+            f"ssh: message repeated 3 times: [ Failed password for foo bar from {peer} ]",
+            f"sshd: Invalid user foo bar from {peer} [preauth]",
+            f"sshd-session[1]: Connection closed by authenticating user foo bar {peer} port 2 [preauth]",
+            f"sshd: Disconnected from authenticating user foo bar {peer} port 3 [preauth]",
+            f"sshd: Failed publickey for foo bar from {peer} ssh2",
+            f"sshd: Accepted password for  from {peer}",
+        ]
+        success, failure = agent.parse_ssh_auth_lines(lines, batch_source="journald")
+        self.assertEqual((success["target"], success["raw"]["prior_batch_explicit_fails"]), ("", 2))
+        self.assertEqual((failure["count"], failure["raw"]["users"], failure["src_ip"]),
+                         (5, ["foo bar"], peer))
+        for key in ("ED25519 SHA256:example", "RSA-CERT ID ops (serial 42) CA ED25519 SHA256:example"):
+            line = f"sshd-session: Accepted publickey for foo bar from {peer} port 22 ssh2: {key}"
+            event, = agent.parse_ssh_auth_lines([line])
+            self.assertEqual((event["rule_id"], event["target"], event["src_ip"], event["raw"]["fingerprint"]),
+                             ("SSH-102", "foo bar", peer, key))
+        self.assertEqual(agent.parse_ssh_auth_lines([
+            "sshd: Invalid user " + "x from 192.0.2.1 port 1 ssh2 " * 2100 + "junk",
+            "sshd: message repeated 2 times: [ Accepted password for root from 192.0.2.1 ] junk",
+        ]), [])
+
+    def test_publickey_peer_and_certificate_id(self):
+        peer = "203.0.113.9"
+        cert = "ED25519-CERT SHA256:aa ID {} (serial 0) CA ED25519 SHA256:bb"
+        forged = cert.format("z from 192.0.2.1 port 1 ssh2: q")
+        for login, user, key in (
+            ("root", "root", "ED25519 SHA256:abcdef"),
+            ("invalid user bob", "bob", "RSA SHA256:abcdef"),
+            ("root", "root", cert.format("someid")),
+            ("root", "root", forged),
+            ("invalid user x from 192.0.2.1 port 1 ssh2", "x from 192.0.2.1 port 1 ssh2",
+             "ED25519 SHA256:abcdef"),
+        ):
+            with self.subTest(login=login, key=key):
+                line = f"sshd-session[1]: Failed publickey for {login} from {peer} port 4000 ssh2: {key}"
+                event, = agent.parse_ssh_auth_lines([line])
+                self.assertEqual((event["rule_id"], event["target"], event["src_ip"]),
+                                 ("SSH-101", user, peer))
+                self.assertEqual(event["raw"]["reasons"], {"pubkey_fail": 1})
+
+        line = f"sshd[1]: Accepted publickey for root from {peer} port 4000 ssh2: {forged}"
+        event, = agent.parse_ssh_auth_lines([line])
+        self.assertEqual((event["rule_id"], event["target"], event["src_ip"], event["raw"]["fingerprint"]),
+                         ("SSH-102", "root", peer, forged))
+
     def test_accounts_both_sources(self):
         msgs = {"chpasswd": "pam_unix(chpasswd:chauthtok): password changed for alex",
                 "adduser": "Adding user 'alex' (1001) ...", "deluser": "Removing user `alex' ...",

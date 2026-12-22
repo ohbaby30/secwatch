@@ -186,3 +186,123 @@ class GuestTests(unittest.TestCase):
         self.manage(400, action="create", username="Guest", hours=1)
         self.assertEqual(self.h.login("guest",pw)[0],200)
         self.assertEqual(self.h.login("guest",secrets.token_urlsafe())[0],401)
+
+    def test_guest_login_never_establishes_admin_history(self):
+        password = self.manage(action="create", username="viewer", hours=1)["generated_password"]
+        with self.db.tx() as conn:
+            conn.execute("DELETE FROM settings WHERE key='admin_login_seen'")
+            conn.execute("DELETE FROM known_login_ips")
+        ip = "192.0.2.14"
+        self.assertEqual(self.h.login("viewer", password, headers={"X-Forwarded-For": ip})[0], 200)
+        self.assertEqual(self.db.has_prior_successful_login(ip), (False, False))
+
+    def test_stream_limits_and_release(self):
+        def stream(cookie, expected=200):
+            conn = http.client.HTTPConnection("127.0.0.1", self.h.port, timeout=4)
+            self.addCleanup(conn.close)
+            conn.request("GET", "/api/stream?compact=1", headers={"Cookie": cookie})
+            response = conn.getresponse()
+            self.addCleanup(response.close)
+            self.assertEqual(response.status, expected)
+            if expected == 200:
+                self.assertEqual(response.readline(), b": connected\n")
+            return response
+
+        _, password, cookie = self.create()
+        second = self.h.login("viewer", password)[1]
+        first = stream(cookie)
+        stream(cookie)
+        stream(second)
+        stream(second, 503)
+        first.close()
+        broker = self.h.runtime.sse
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            broker.publish("heartbeat", {})
+            with broker._lock:
+                if len(broker._clients) == 2:
+                    break
+            time.sleep(0.05)
+        stream(second)
+        for name, count in (("two", 3), ("three", 3), ("four", 1)):
+            password = self.manage(action="create", username=name, hours=1)["generated_password"]
+            other = self.h.login(name, password)[1]
+            for _ in range(count):
+                stream(other)
+        stream(other, 503)
+        stream(self.admin)
+        for cookie in ("", self.admin):
+            self.assertEqual(self.h.request("GET", "/", cookie=cookie)[0], 200)
+        self.assertEqual(self.h.login(cookie=self.admin)[0], 200)
+        token = secrets.token_urlsafe()
+        self.db.create_node("node-12345678", "server", auth.sha256_hex(token))
+        self.assertEqual(self.h.request("GET", "/api/v1/agent/updater",
+                                        headers={"Authorization": "Bearer " + token})[0], 200)
+
+    def test_request_pools(self):
+        _, _, cookie = self.create()
+        server = self.h.server
+        slots = [object() for _ in range(16)]
+        try:
+            for slot in slots[:8]:
+                self.assertTrue(server.admit(slot, "ordinary"))
+            self.assertEqual(self.h.request("GET", "/", cookie=self.admin)[0], 200)
+            self.assertEqual(self.h.request("GET", "/", cookie=cookie)[0], 200)
+            self.assertEqual(self.h.login(cookie=self.admin)[0], 503)
+            for slot in slots:
+                self.assertTrue(server.admit(slot, "guest"))
+            self.assertEqual(self.h.request("GET", "/", cookie=cookie)[0], 503)
+            self.assertEqual(self.h.request("GET", "/")[0], 200)
+        finally:
+            with server._changed:
+                for slot in slots:
+                    server._requests.pop(slot, None)
+
+    def test_private_login_events_and_caches(self):
+        _, _, cookie = self.create()
+        ip = "203.0.113.18"
+        private = []
+        for node, rule in (("hub", "HUB-900"), ("hub", "HUB-901"), ("node-12345678", "HUB-901")):
+            private.append(self.db.insert_event(
+                node_id=node, node_name=node, rule_id=rule, ts=int(time.time()), severity="high",
+                category="hub", title="login", summary="private-login", src_ip=ip, target="private-login",
+                count=1, status="open", whitelisted=0, raw={"user_agent": "private-browser"}))
+        visible = self.db.insert_event(
+            node_id="node-12345678", node_name="server", rule_id="SSH-101", ts=int(time.time()),
+            severity="high", category="ssh", title="ssh", summary="public", src_ip="192.0.2.9",
+            target="ssh", count=1, status="open", whitelisted=0, raw={})
+
+        def get(path, reader=cookie, status=200, headers=None):
+            code, _, raw = self.h.request("GET", path, cookie=reader, headers=headers)
+            self.assertEqual(code, status, path)
+            if reader == cookie:
+                for secret in (ip.encode(), b"private-login", b"private-browser", b"HUB-900", b"HUB-901"):
+                    self.assertNotIn(secret, raw, path)
+            return raw
+
+        events = "/api/events"
+        self.assertEqual(json.loads(get(events, self.admin))["total"], 5)
+        data = json.loads(get(events))
+        self.assertEqual((data["total"], [e["id"] for e in data["events"]]), (1, [visible["id"]]))
+        for query in ("rule_id=HUB-900", "rule_id=HUB-901", "rule_id=HUB-900,HUB-901",
+                      "src_ip=" + ip, "q=private-login", "q=HUB-90"):
+            self.assertEqual(json.loads(get(events + "?" + query)), {"events": [], "total": 0})
+        missing = get(events + "/999999", status=404)
+        for event in private:
+            path = events + "/" + str(event["id"])
+            self.assertEqual(get(path, status=404), missing)
+            self.assertIn(b"private-browser", get(path, self.admin))
+        summary = "/api/dashboard/summary"
+        self.assertEqual(json.loads(get(summary))["kpi"]["attacks_24h"], 1)
+        self.assertEqual(json.loads(get("/api/guest/view"))["attacks"], 1)
+        for path in (events, summary):
+            packet = json.loads(get(path, self.admin, headers={"X-SecWatch-Base": "full"}))
+            self.assertIn(ip, json.dumps(packet["full"]))
+            result = json.loads(get(path, headers={"X-SecWatch-Base": packet["revision"]}))
+            self.assertIn("full", result)
+        analytics = "/api/analytics/cross-node-ips"
+        self.assertIn(ip.encode(), get(analytics, self.admin))
+        self.assertEqual(json.loads(get(analytics))["items"], [])
+        for suffix in ("/export", "/export?format=csv"):
+            get(analytics + suffix)
+            self.assertIn(ip.encode(), get(analytics + suffix, self.admin))
