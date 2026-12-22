@@ -150,16 +150,14 @@ Debian / Ubuntu                         Docker Compose
 
 ## 安全与贡献
 
-疑似漏洞请通过[私密报告](https://github.com/ohbaby30/secwatch/security/advisories/new)提交，切勿公开披露细节，详见[安全报告指南](SECURITY.md)。
+疑似漏洞请通过[私密报告](https://github.com/ohbaby30/secwatch/security/advisories/new)提交，切勿公开披露细节，详见[安全报告指南](SECURITY.zh-CN.md)。
 
-欢迎提交问题与建议。外部贡献者提交代码或文档前，请先阅读[贡献指南](CONTRIBUTING.md)与[贡献者许可协议（CLA 1.1）](CLA.md)。
+欢迎提交问题与建议。外部贡献者提交代码或文档前，请先阅读[贡献指南](CONTRIBUTING.zh-CN.md)与[贡献者许可协议（CLA 1.1）](CLA.md)。
 
 ## 许可证
 
 Copyright (c) 2026 ohbaby30
 
-本项目采用 **GNU Affero General Public License v3.0 only**（SPDX：`AGPL-3.0-only`）开源，完整协议见 [LICENSE](LICENSE)。已发布的 `v3.0.7` 至 `v3.0.14` 版本继续适用其发布时的 MIT 许可证；更早版本的许可不予推定。
-
-SecWatch 目前以开源项目形式免费提供，个人及企业均可在遵守 AGPL-3.0-only 许可证的前提下使用。项目暂未开放独立的商业授权、闭源集成授权及付费服务；未来如有相关计划，将通过官方仓库另行公布。当前安排不构成永久免费的承诺，也不限制 AGPL-3.0-only 已赋予用户的权利。
+本项目采用 **GNU Affero General Public License v3.0 only**（SPDX：`AGPL-3.0-only`）开源，完整协议见 [LICENSE](LICENSE)。个人和企业均可在遵守该协议的前提下免费使用。
 
 [Hub 源码](secwatch-hub/) · [Agent 源码](secwatch-agent/) · [回归测试](tests/) · [构建流程](.github/workflows/docker-publish.yml) · [AGPL-3.0-only 许可证](LICENSE)
