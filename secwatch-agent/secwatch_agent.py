@@ -35,7 +35,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "4.0.0"
+AGENT_VERSION = "4.0.1"
 CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
@@ -56,28 +56,35 @@ VIRTUAL_IFACE_PREFIXES = (
 )
 
 # Regex patterns for SSH / Auth
+RE_AUTH_HOST = re.compile(r"\S+\s+")
+RE_AUTH_IDENT = re.compile(r"([a-zA-Z0-9_-]+)(?:\[\d+\])?:[ \t]+")
+RE_AUTH_REPEAT = re.compile(r"message repeated \d+ times: \[(.*)\]")
+# Greedy usernames leave the last complete peer suffix for fullmatch.
+# sshd splits user:style. Stop key-bearing usernames at ':' so a certificate
+# ID containing another peer suffix cannot take over the match.
+_SSH_PEER = r"(?P<ip>[0-9a-fA-F]*[.:][0-9a-fA-F:.]+)(?: port \d+)?(?: ssh2)?"
 RE_SSH_FAIL = re.compile(
-    r"(?:(?P<password_fail>Failed password)|(?P<pubkey_fail>Failed publickey)|"
-    r"(?P<invalid_user>Invalid user)|(?P<auth_disconnect>Connection closed by authenticating user|Disconnected from authenticating user))"
-    r"\s+(?:for\s+(?:invalid user\s+)?)?(?P<user>\S+)\s+(?(auth_disconnect)(?:from\s+)?|from\s+)(?P<ip>[0-9a-fA-F:.]+)(?=\s|$)"
+    r"(?:(?:(?P<password_fail>Failed password)|(?P<pubkey_fail>Failed publickey)) for (?:invalid user )?|"
+    r"(?P<invalid_user>Invalid user) |(?P<auth_disconnect>Connection closed by authenticating user|Disconnected from authenticating user) )"
+    r"(?P<user>(?(pubkey_fail)[^:\n]*|.*)) (?(auth_disconnect)|from )" + _SSH_PEER
+    + r"(?(pubkey_fail)(?:: .+)?)(?: \[preauth\])?"
 )
 RE_SSH_ACCEPT = re.compile(
-    r"Accepted\s+(\S+)\s+for\s+(\S+)\s+from\s+([0-9a-fA-F:.]+)(?:\s+port\s+\d+(?:\s+\S+:\s*(.+))?)?"
+    r"Accepted (\S+) for ([^:\n]*) from " + _SSH_PEER + r"(?:: (.+))?(?: \[preauth\])?"
 )
 RE_SUDO_PAM_FAIL = re.compile(
-    r"sudo(?:\[\d+\])?:\s+pam_unix\(sudo:auth\):\s+authentication failure;?(.*)"
+    r"pam_unix\(sudo:auth\):\s+authentication failure;?(.*)"
 )
 RE_SUDO_PAM_USER = re.compile(r"(?<!\S)(user|ruser|logname)=([a-zA-Z0-9_.-]+)")
-RE_SUDO = re.compile(r"sudo(?:\[\d+\])?:\s+(\S+)\s*:\s*(.+)")
+RE_SUDO = re.compile(r"(\S+)\s*:\s*(.+)")
 RE_SUDO_FAIL_MARKER = re.compile(
     r"(?:\b\d+\s+incorrect password attempts?|\buser NOT in sudoers|\bNOT in sudoers"
     r"|\bauthentication failure|\bcommand not allowed|\buser NOT authorized)",
     re.I,
 )
 RE_SUDO_COMMAND = re.compile(r"\bCOMMAND=(.+)")
-RE_SU_FAIL = re.compile(r"su\[\d+\]:\s+(?:FAILED SU|pam_unix\(su:auth\): authentication failure).*?(?:user=(\S+)|for\s+(\S+))")
+RE_SU_FAIL = re.compile(r"(?:FAILED SU|pam_unix\(su:auth\): authentication failure).*?(?:user=(\S+)|for\s+(\S+))")
 ACCOUNT_TOOLS = ("useradd", "usermod", "userdel", "groupadd", "passwd", "chpasswd", "adduser", "deluser", "gpasswd")
-RE_ACCT = re.compile(r"(?<!\S)(" + "|".join(ACCOUNT_TOOLS) + r")\[\d+\]:\s+(.+)")
 RE_ACCOUNT_USER = re.compile(
     r"(?:\bnew user:\s*name=|\bpassword (?:changed|change failed) for (?:user )?|"
     r"\b(?:adding|removing|delete|change|modify|rename|lock|unlock) user\s+|"
@@ -926,7 +933,24 @@ def parse_ssh_auth_lines(
             else:
                 ev_ts = None if (batch_source or recovered) else ts
             ev_cursor = ""
-        m_acc = RE_SSH_ACCEPT.search(line)
+        stamp = _RE_RFC3339_PREFIX.match(line) or _RE_BSD_SYSLOG_PREFIX.match(line)
+        start = 0
+        if stamp:
+            host = RE_AUTH_HOST.match(line, stamp.end())
+            if not host:
+                continue
+            start = host.end()
+        tag = RE_AUTH_IDENT.match(line, start)
+        if not tag:
+            continue
+        ident = tag.group(1)
+        message = line[tag.end():].rstrip()
+        repeated = RE_AUTH_REPEAT.fullmatch(message)
+        if repeated:
+            message = repeated.group(1).strip()
+
+        is_ssh = ident in ("sshd", "sshd-session", "ssh")
+        m_acc = RE_SSH_ACCEPT.fullmatch(message) if is_ssh else None
         if m_acc:
             method, user, src_ip, fp = m_acc.groups()
             raw_acc: Dict[str, Any] = {
@@ -957,9 +981,11 @@ def parse_ssh_auth_lines(
             })
             continue
 
-        m_fail = RE_SSH_FAIL.search(line)
+        m_fail = RE_SSH_FAIL.fullmatch(message) if is_ssh else None
         if m_fail:
             user, src_ip = m_fail["user"], m_fail["ip"]
+            if m_fail["auth_disconnect"] and user.endswith(" from"):
+                user = user[:-5]
             reason = next(k for k in ("password_fail", "pubkey_fail", "invalid_user", "auth_disconnect") if m_fail[k])
             bucket = ssh_fail_agg.get(src_ip)
             if bucket is None:
@@ -993,8 +1019,11 @@ def parse_ssh_auth_lines(
                     truncated_stats = True
             continue
 
-        sudo_prefix = re.split(r"\b(?:COMMAND|TTY|PWD|USER|TSID|ENV)=", line, maxsplit=1)[0]
-        m_sudo_pam = RE_SUDO_PAM_FAIL.search(sudo_prefix)
+        m_sudo_pam = m_sudo = None
+        if ident == "sudo":
+            sudo_prefix = re.split(r"\b(?:COMMAND|TTY|PWD|USER|TSID|ENV)=", message, maxsplit=1)[0]
+            m_sudo_pam = RE_SUDO_PAM_FAIL.match(sudo_prefix)
+            m_sudo = RE_SUDO.match(message)
         if m_sudo_pam:
             pam_body = m_sudo_pam.group(1) or ""
             pam = dict(RE_SUDO_PAM_USER.findall(pam_body))
@@ -1025,7 +1054,6 @@ def parse_ssh_auth_lines(
             })
             continue
 
-        m_sudo = RE_SUDO.search(line)
         if m_sudo:
             actor = m_sudo.group(1)
             body = m_sudo.group(2) or ""
@@ -1071,7 +1099,7 @@ def parse_ssh_auth_lines(
                 })
                 continue
 
-        m_su = RE_SU_FAIL.search(line)
+        m_su = RE_SU_FAIL.match(message) if ident == "su" else None
         if m_su:
             target_u = m_su.group(1) or m_su.group(2) or "root"
             events.append({
@@ -1088,9 +1116,8 @@ def parse_ssh_auth_lines(
             })
             continue
 
-        m_acct = RE_ACCT.search(line)
-        if m_acct:
-            operation, message = m_acct.groups()
+        if ident in ACCOUNT_TOOLS and message:
+            operation = ident
             match = RE_ACCOUNT_USER.search(message) if operation != "groupadd" else None
             account = match.group(1) if match else ""
             events.append({
@@ -1291,7 +1318,7 @@ def _trusted_auth_line(item: Dict[str, Any]) -> Optional[str]:
     if item.get("_UID") != "0" and not (ident in {"ssh", "sshd", "sshd-session"} and ssh_unit) and not trusted_sudo:
         return None
     pid = item.get("_PID")
-    # The existing text parser expects a PID for su/account-management records.
+    # Keep the PID in su/account-management evidence.
     if ident == "su" or ident in ACCOUNT_TOOLS:
         ident = f"{ident}[{pid if isinstance(pid, str) and pid.isdigit() else '0'}]"
     return f"{ident}: {msg}"
