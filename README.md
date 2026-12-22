@@ -22,6 +22,7 @@
 
 <p align="center">
   <a href="#features">Features</a>　·　
+  <a href="#security-by-design">Security</a>　·　
   <a href="#quick-start">Quick Start</a>　·　
   <a href="#updates-and-operations">Updates &amp; Operations</a>　·　
   <a href="docs/manual-deployment.md">Manual Deployment</a>　·　
@@ -50,6 +51,19 @@ SecWatch is a self-hosted security dashboard for Debian / Ubuntu servers. Each m
 | **Collection health** | Node heartbeats, collector status, missing permissions or logs, so that "no alerts" is never confused with "not collecting" |
 
 When a login looks suspicious, open the event to trace earlier failed attempts, use the cross-node IP view to see what the same address did on other servers, then copy the suggested commands and verify on the host. SecWatch only records your review. It never blocks IPs automatically or runs dashboard commands on your nodes.
+
+## Security by Design
+
+A monitoring tool should not become a new way in. SecWatch limits its own risk in these ways:
+
+- **Report-only Agents**: Agents connect out to the Hub. They listen on no ports, and never receive or run commands from the dashboard.
+- **No central store of server credentials**: The dashboard needs no SSH keys. Each node has its own token, and the Hub stores only its hash.
+- **Sign-in protection**: Administrator passwords are stored as salted hashes. Two-factor authentication is supported, and repeated failed sign-ins are limited.
+- **Hardened Hub container**: Runs as a non-root user with a read-only root file system, all Linux capabilities dropped and privilege escalation disabled.
+- **Open to review**: The Hub and Agent are fully open source, and the Agent uses only the Python standard library.
+
+> [!IMPORTANT]
+> The Agent runs as root so that it can read system logs. On standard systems, systemd limits it to writing only to its own state directory. You run updates manually on each node, and both the update files and their SHA-256 checksums come from the Hub, with no separate offline signature yet. Protect the Hub carefully: use HTTPS and two-factor authentication, and restrict access to its host.
 
 ## Quick Start
 
@@ -133,9 +147,9 @@ Debian / Ubuntu                         Docker Compose
 └──────────────────┘                    └──────────────────┘
 ```
 
-- **Collection**: The Agent uses only the Python standard library and is normally limited to `CPUQuota=10%` and `MemoryMax=80M`. While offline, it stores events in a 5 MiB local queue and sends them after reconnecting. The Hub removes duplicates.
+- **Collection**: The Agent is normally limited to `CPUQuota=10%` and `MemoryMax=80M`. While offline, it stores events in a 5 MiB local queue and sends them after reconnecting. The Hub removes duplicates.
 - **Storage**: The Hub uses SQLite in WAL mode. The front end does not depend on any external CDN.
-- **Update trust**: Agents download updates from an authenticated Hub endpoint, verify the SHA-256 checksum and syntax before replacing files, and attempt to roll back if startup fails. The checksum and the files come from the same Hub. There is no separate offline signature yet.
+- **Updates**: The updater downloads files from an authenticated Hub endpoint, verifies the SHA-256 checksum and syntax before replacing them, and attempts to roll back if startup fails.
 
 ## Security and Contributing
 
