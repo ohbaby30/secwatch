@@ -36,8 +36,8 @@ INSTALL_CMD = (
 )
 
 INSTALLER_VERSION = "1.1.0"
-HUB_VERSION = "4.6.0"
-HUB_IMAGE = "ghcr.io/ohbaby30/secwatch-hub:v4.6.0"
+HUB_VERSION = "4.6.1"
+HUB_IMAGE = "ghcr.io/ohbaby30/secwatch-hub:v4.6.1"
 CADDY_IMAGE = "caddy:2.11.9-alpine"
 DEFAULT_DIR = "/opt/secwatch-hub"
 DEFAULT_PROJECT = "secwatch-hub"
