@@ -1618,18 +1618,39 @@
       }
     }
     const sessionVersion = state.sessionVersion;
-    const controller = method === "GET" && typeof AbortController !== "undefined" ? new AbortController() : null;
+    const isGet = method === "GET";
     const activeGets = api._active ||= new Set();
-    const reqEntry = controller ? { controller, startedAt: Date.now(), tag: opts._tag || "" } : null;
-    if (reqEntry) activeGets.add(reqEntry);
-    const timer = controller && setTimeout(() => controller.abort(), 10000);
+    const reqEntry = { controller: null, startedAt: Date.now(), tag: opts._tag || "" };
+    let timer = null, timedOut = false;
+    const arm = (limit) => {
+      clearTimeout(timer);
+      timer = setTimeout(() => { timedOut = true; reqEntry.controller.abort(); }, limit);
+    };
+    const send = (init, limit) => {
+      reqEntry.controller = new AbortController();
+      arm(limit);
+      return fetch(url, Object.assign({}, init, { signal: reqEntry.controller.signal }));
+    };
     let resp, data;
     try {
       const fetchOpts = Object.assign({}, opts);
       delete fetchOpts._tag;
       const init = Object.assign(fetchOpts, { headers, credentials: "same-origin", cache: "no-store" });
-      if (controller) init.signal = controller.signal;
-      resp = await fetch(url, init);
+      if (typeof AbortController === "undefined") resp = await fetch(url, init);
+      else if (!isGet) resp = await send(init, 20000);
+      else {
+        activeGets.add(reqEntry);
+        try {
+          resp = await send(init, 4000);
+        } catch (err) {
+          // After sleep or a network change the browser may reuse a dead connection.
+          // Aborting drops it, so one retry gets a new one. Writes are never repeated.
+          if (!timedOut || sessionVersion !== state.sessionVersion) throw err;
+          timedOut = false;
+          resp = await send(init, 10000);
+        }
+        arm(10000);
+      }
       if (resp.status === 401 && url !== "/api/auth/login" && sessionVersion === state.sessionVersion) {
         let errData = null;
         try { errData = await resp.json(); } catch {}
@@ -1644,9 +1665,17 @@
       }
       data = await resp.json();
       if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("数据格式异常");
+    } catch (err) {
+      if (timedOut) throw new Error(isGet ? "网络无响应，请稍后重试" : "请求超时，操作可能已生效，请刷新后确认");
+      if (err && err.name === "AbortError") {
+        const error = new Error("读取已中断，请重试");
+        error.name = "AbortError";
+        throw error;
+      }
+      throw err;
     } finally {
-      if (timer) clearTimeout(timer);
-      if (reqEntry) activeGets.delete(reqEntry);
+      clearTimeout(timer);
+      activeGets.delete(reqEntry);
     }
     if (sessionVersion !== state.sessionVersion) throw new Error("会话已变更");
     if (!resp.ok) {
@@ -1863,13 +1892,48 @@
     }, 250);
   }
 
+  // Over HTTP/1.1 a browser allows six connections per site, shared by all tabs. Hidden tabs
+  // give up their stream, except one tab that keeps sound or desktop alerts working.
+  const ALERT_TAB_KEY = "secwatch_alert_tab";
+  const alertTabId = Math.random().toString(36).slice(2);
+
+  function alertTab(value) {
+    try {
+      if (value === null) localStorage.removeItem(ALERT_TAB_KEY);
+      else if (value) localStorage.setItem(ALERT_TAB_KEY, value);
+      return localStorage.getItem(ALERT_TAB_KEY);
+    } catch (_) { return alertTabId; }
+  }
+
+  function releaseHiddenStream() {
+    if (!document.hidden || !state.sse) return;
+    if ((state.sound || state.notifyPerm) && alertTab() === alertTabId) return;
+    state.sse.close();
+    state.sse = null;
+  }
+
+  function onAlertTabChange(event) {
+    if (event.key !== ALERT_TAB_KEY || !state.appActive || !document.hidden) return;
+    if (event.newValue) { releaseHiddenStream(); return; }
+    // The alerting tab was closed. Another hidden tab with alerts on takes over.
+    if (!state.sound && !state.notifyPerm) return;
+    alertTab(alertTabId);
+    if (!state.sse) connectSSE();
+  }
+  window.addEventListener("storage", onAlertTabChange);
+
   function syncVisibility(event) {
     if (!state.appActive) return;
     const wasHidden = state.suspended;
     state.suspended = document.hidden || event.type === "pagehide";
+    clearTimeout(state.hideTimer);
     if (state.suspended) {
       cancelRefreshes();
-      if (event.type === "pagehide") {
+      if (event.type !== "pagehide") {
+        if (state.sound || state.notifyPerm) alertTab(alertTabId);
+        state.hideTimer = setTimeout(releaseHiddenStream, 20000);
+      } else {
+        if (alertTab() === alertTabId) alertTab(null);
         if (state.sse) { state.sse.close(); state.sse = null; }
         if (typeof abortStaleGets === "function") abortStaleGets(0);
       }
@@ -3085,7 +3149,8 @@
         if (!state.appActive || state.suspended || document.hidden || state.refreshTimer !== null) return;
         const now = Date.now();
         const sseBroken = !state.sse || state.sse.readyState === 2 ||
-          (state.sse.readyState === 0 && now - (state.sseReconnectAt || 0) >= 15000);
+          (state.sse.readyState === 0 && now - (state.sseReconnectAt || 0) >= 15000) ||
+          now - (state.sseLastAt || 0) > 90000;  // Open but silent: the connection may be dead.
         if (sseBroken && now - (state.sseReconnectAt || 0) >= 3000) {
           connectSSE();
           state.wakeGraceUntil = Math.max(state.wakeGraceUntil || 0, now + 10000);
