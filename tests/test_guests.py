@@ -68,7 +68,7 @@ class GuestTests(unittest.TestCase):
                    "v1/agent/script v1/agent/updater v1/agent/install v1/agent/service-tmpl v1/agent/other",
             "POST": "guests auth/login auth/change-password auth/2fa/setup auth/2fa/enable auth/2fa/disable "
                     "auth/2fa/recovery-codes/regenerate auth/2fa/recovery-rebind/start auth/2fa/recovery-rebind/confirm "
-                    "collector-issues/view events/batch-status events/1/whitelist nodes nodes/node-12345678/rotate-token "
+                    "collector-issues/view events/batch-status events/resolve-stale events/1/whitelist nodes nodes/node-12345678/rotate-token "
                     "nodes/node-12345678/collectors/docker/retire whitelist settings/notifications/test "
                     "v1/ingest v2/ingest v3/ingest",
             "PATCH": "events/1 nodes/node-12345678",

@@ -184,7 +184,34 @@
   .dot-ok { background: var(--ok); box-shadow: 0 0 8px var(--ok); }
   .dot-warn { background: var(--medium); }
   .dot-bad { background: var(--critical); box-shadow: 0 0 8px var(--critical); }
-  .top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .top-actions { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+  .topbar .sse-pill { padding: 0; border: 0; background: none; font-weight: 400; }
+  .topbar .tag { font-weight: 400; }
+  .tb-btn, .tb-item {
+    display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px;
+    border: 0; border-radius: 8px; background: transparent; cursor: pointer; white-space: nowrap;
+  }
+  .tb-btn svg, .tb-item svg { flex: none; }
+  .tb-btn:hover, .tb-item:hover, .tb-btn[aria-expanded="true"], .tb-btn[aria-current="page"] { background: var(--bg-hover); }
+  .tb-btn:focus-visible, .tb-item:focus-visible, .tb-seg button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .tb-icon { width: 32px; padding: 0; justify-content: center; }
+  .tb-primary, .tb-primary:hover { margin-left: 6px; background: var(--text); color: var(--bg-elev); }
+  .tb-primary:hover { opacity: .88; }
+  .tb-wrap { position: relative; }
+  .tb-menu {
+    position: absolute; right: 0; top: 38px; z-index: 31; width: 232px; padding: 6px;
+    background: var(--bg-elev); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow);
+  }
+  .tb-item { width: 100%; justify-content: space-between; }
+  .tb-label { padding: 6px 10px 4px; font-size: 12px; color: var(--text-muted); }
+  .tb-seg { display: flex; margin: 0 6px 6px; padding: 2px; border-radius: 8px; background: var(--bg); }
+  .tb-seg button { flex: 1; height: 28px; padding: 0; border: 0; border-radius: 6px; background: transparent; color: var(--text-muted); cursor: pointer; }
+  .tb-seg button[aria-pressed="true"] { background: var(--bg-elev); color: var(--text); font-weight: 500; box-shadow: 0 0 0 1px var(--border); }
+  .tb-switch { position: relative; width: 30px; height: 18px; border-radius: 9px; background: var(--border); }
+  .tb-switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; }
+  [aria-checked="true"] > .tb-switch { background: var(--accent); }
+  [aria-checked="true"] > .tb-switch::after { left: 14px; }
+  .tb-exit { margin-top: 4px; border-top: 1px solid var(--border); border-radius: 0 0 8px 8px; }
 
   .container { max-width: 1520px; margin: 0 auto; padding: 16px 20px 36px; }
 
@@ -582,8 +609,17 @@
   .day-tip {position:absolute;top:24px;background:var(--bg-elev);border:1px solid var(--border);
     padding:10px;border-radius:8px;box-shadow:var(--shadow);pointer-events:none;white-space:pre-line;line-height:1.8;max-width:95%}
   @media(max-width:680px){
-    #btn-today span,.day-list thead {display:none}
+    .day-list thead {display:none}
     .topbar {position:static;padding:10px}
+    .top-actions {position:relative;width:100%}
+    #guest-clock {width:100%}
+    .tb-wrap {position:static}
+    .tb-menu {right:auto;left:0;width:min(280px,100%)}
+    .tb-btn,.tb-item {height:40px}
+    .tb-icon {width:40px}
+    .tb-menu {top:46px}
+    #btn-today {padding-left:0}
+    .tb-primary {margin-left:auto}
     .brand {flex-wrap:wrap}
     #traffic-view {padding:10px}
     .day-cards {grid-template-columns:1fr}
@@ -675,23 +711,31 @@
   <header class="topbar">
     <div class="brand">
       <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
-      <span>SecWatch 服务器安全看板</span>
+      <span>SecWatch</span>
       <span id="hub-ver-tag" class="tag hidden"></span>
       <span id="sse-pill" class="sse-pill"><span id="sse-dot" class="dot dot-warn"></span><span id="sse-text">连接中</span></span>
     </div>
     <div class="top-actions">
-      <button id="btn-today" class="btn btn-sm" type="button"><span>今日</span>流量</button>
-      <button id="btn-notify-perm" class="btn btn-sm" type="button" title="高危事件浏览器桌面提醒">桌面提醒: 关</button>
-      <button id="btn-sound" class="btn btn-sm" type="button">提示音: 关</button>
-      <select id="layout-select" class="select" style="width:auto;padding:4px 8px" aria-label="看板布局"><option value="classic">原版</option><option value="focus">极简版</option></select>
-      <select id="theme-select" class="select" style="width:auto;padding:4px 8px;font-size:12px" title="界面主题">
-        <option value="auto">主题: 跟随系统</option>
-        <option value="dark">主题: 深色</option>
-        <option value="light">主题: 浅色</option>
-      </select>
       <span id="guest-clock" class="muted"></span>
-      <button id="btn-manage" class="btn btn-sm btn-primary" type="button">节点与系统设置</button>
-      <button id="btn-logout" class="btn btn-sm" type="button">退出</button>
+      <button id="btn-today" class="tb-btn" type="button"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg><span>今日流量</span></button>
+      <div class="tb-wrap">
+        <button class="tb-btn tb-icon" type="button" data-menu="menu-alerts" aria-expanded="false" aria-controls="menu-alerts" aria-label="提醒" title="提醒"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9a6 6 0 0 1 12 0c0 6 2.5 7.5 2.5 7.5h-17S6 15 6 9M10 20.5a2.2 2.2 0 0 0 4 0"/></svg></button>
+        <div id="menu-alerts" class="tb-menu hidden">
+          <button id="btn-notify-perm" class="tb-item" type="button" role="switch" aria-checked="false" title="高危事件浏览器桌面提醒"><span>桌面提醒</span><i class="tb-switch"></i></button>
+          <button id="btn-sound" class="tb-item" type="button" role="switch" aria-checked="false"><span>提示音</span><i class="tb-switch"></i></button>
+        </div>
+      </div>
+      <div class="tb-wrap">
+        <button class="tb-btn tb-icon" type="button" data-menu="menu-view" aria-expanded="false" aria-controls="menu-view" aria-label="外观与账号" title="外观与账号"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7h10M19 7h2M3 17h2M11 17h10"/><circle cx="16" cy="7" r="2.6"/><circle cx="8" cy="17" r="2.6"/></svg></button>
+        <div id="menu-view" class="tb-menu hidden">
+          <div class="tb-label">布局</div>
+          <div id="layout-select" class="tb-seg" role="group" aria-label="看板布局"><button type="button" data-value="classic">原版</button><button type="button" data-value="focus">极简</button></div>
+          <div class="tb-label">主题</div>
+          <div id="theme-select" class="tb-seg" role="group" aria-label="界面主题"><button type="button" data-value="auto">跟随系统</button><button type="button" data-value="light">浅色</button><button type="button" data-value="dark">深色</button></div>
+          <button id="btn-logout" class="tb-item tb-exit" type="button"><span>退出登录</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4H5v16h5M15 8l4 4-4 4M19 12H9"/></svg></button>
+        </div>
+      </div>
+      <button id="btn-manage" class="tb-btn tb-primary" type="button" title="节点与系统设置"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M10.3 4.3c.4-1.7 3-1.7 3.4 0a1.7 1.7 0 0 0 2.6 1.1c1.5-1 3.3.8 2.4 2.4a1.7 1.7 0 0 0 1 2.5c1.8.5 1.8 3 0 3.4a1.7 1.7 0 0 0-1 2.6c.9 1.5-.9 3.3-2.4 2.4a1.7 1.7 0 0 0-2.6 1c-.4 1.8-3 1.8-3.4 0a1.7 1.7 0 0 0-2.6-1c-1.5.9-3.3-.9-2.4-2.4a1.7 1.7 0 0 0-1-2.6c-1.8-.4-1.8-2.9 0-3.4a1.7 1.7 0 0 0 1-2.5c-.9-1.6.9-3.4 2.4-2.4 1 .6 2.3.1 2.6-1.1z"/></svg><span id="btn-manage-text">设置</span></button>
     </div>
   </header>
 
@@ -707,6 +751,7 @@
     <!-- KPI Row -->
     <div id="coverage-banner" role="status" style="margin-bottom:10px;color:var(--high)">正在读取监控状态…</div>
     <button id="btn-gap-entry" class="gap-entry hidden" type="button"></button>
+    <button id="btn-backlog" class="gap-entry admin-only hidden" type="button"></button>
     <section class="kpi-grid">
       <div class="kpi-card">
         <div class="kpi-label">受控服务器</div>
@@ -1244,10 +1289,14 @@
 
   const darkMq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
 
+  function setSegment(id, value) {
+    $(id)?.querySelectorAll?.("button").forEach(b => b.setAttribute("aria-pressed", String(b.dataset.value === value)));
+  }
+
   function applyThemeMode(mode) {
     state.themeMode = ["auto", "dark", "light"].includes(mode) ? mode : "auto";
     localStorage.setItem("secwatch_theme_mode", state.themeMode);
-    if ($("theme-select")) $("theme-select").value = state.themeMode;
+    setSegment("theme-select", state.themeMode);
     const resolved = state.themeMode === "auto"
       ? (darkMq && !darkMq.matches ? "light" : "dark")
       : state.themeMode;
@@ -1635,7 +1684,7 @@
   function startGuest(me) {
     state.isGuest = true;
     document.documentElement.setAttribute("data-guest", "");
-    $("settings-title").textContent = $("btn-manage").textContent = "系统诊断";
+    $("settings-title").textContent = $("btn-manage-text").textContent = $("btn-manage").title = "系统诊断";
     let deadline, checking = false;
     function sync(info) {
       deadline = Date.now() + 1000 * (Math.min(info.expires_at, info.session_end) - info.now);
@@ -2046,6 +2095,20 @@
 
   const loadSummary = createRefresher(summaryUrl, renderSummary, () => state.nodeOrderVersion, "summary");
 
+  function renderBacklog(info) {
+    state.backlog = info || null;
+    const entry = $("btn-backlog");
+    entry.classList.toggle("hidden", !info);
+    if (!info) return;
+    const parts = [];
+    if (info.db_mb) parts.push(`数据库 ${info.db_mb} MB`);
+    parts.push(info.stale
+      ? `${info.stale} 条高危告警超过 ${info.days} 天未处理，不会自动清理 · 点击批量处理 ›`
+      : "可调低 SECWATCH_RETENTION_* 保留天数");
+    entry.textContent = parts.join(" · ");
+    entry.disabled = !info.stale;
+  }
+
   function renderSummary(data) {
     if (data.hub_version) {
       $("hub-ver-tag").textContent = `Hub v${data.hub_version}`;
@@ -2060,6 +2123,7 @@
         !Number.isFinite(data.generated_at) || Math.abs(Date.now()/1000 - data.generated_at) > 60)
       throw new Error("监控摘要无效或已过期");
     state.kpi = k;
+    if (typeof renderBacklog === "function") renderBacklog(data.backlog);
     if (state.savingNodeOrder) return;
     state.nodes = data.nodes;
     if (state.pendingToken) {
@@ -2504,7 +2568,7 @@
       $("btn-sort-nodes").classList.remove("btn-primary");
     }
     $("app-screen").classList.toggle("focus", focus);
-    $("layout-select").value = focus ? "focus" : "classic";
+    setSegment("layout-select", focus ? "focus" : "classic");
     resetFocus();
     if (focus) {
       riskCard.tabIndex = 0;
@@ -2724,9 +2788,11 @@
   riskCard.onkeydown = e => {
     if (state.focus && ["Enter"," "].includes(e.key)) { e.preventDefault(); riskCard.click(); }
   };
-  $("layout-select").onchange = () => {
-    setLayout($("layout-select").value === "focus");
-    localStorage.setItem(focusKey, $("layout-select").value);
+  $("layout-select").onclick = e => {
+    const value = e.target.closest("button")?.dataset.value;
+    if (!value || (value === "focus") === state.focus) return;
+    setLayout(value === "focus");
+    localStorage.setItem(focusKey, value);
     state.offset = 0;
     clearEventSelection();
     refreshAll().catch(() => {});
@@ -2970,7 +3036,7 @@
       if (needsSync) scheduleRefresh();
       needsSync = true;
       $("sse-dot").className = "dot dot-ok";
-      $("sse-text").textContent = "实时流已连接";
+      $("sse-text").textContent = "实时";
     };
     es.onerror = () => {
       if (state.sse !== es) return;
@@ -3003,7 +3069,17 @@
       scheduleRefresh(data?.reordered || data?.traffic_updated ? "node" : "heartbeat");
     });
     es.addEventListener("node_update", () => { if (state.sse === es) { state.sseLastAt = Date.now(); scheduleRefresh("node"); } });
-    es.addEventListener("event_update", () => { if (state.sse === es) { state.sseLastAt = Date.now(); scheduleRefresh("event"); } });
+    es.addEventListener("event_update", (e) => {
+      if (state.sse !== es) return;
+      state.sseLastAt = Date.now();
+      scheduleRefresh("event");
+      // Telegram or another browser may have reviewed the event that is open here.
+      const open = state.currentEvent;
+      if (!open || drawerBusy || $("drawer-backdrop").classList.contains("hidden")) return;
+      let change = {};
+      try { change = JSON.parse(e.data); } catch (_) {}
+      if (!change.id || change.id === open.id) openDrawer(open.id).catch(() => {});
+    });
     if (!state.pollTimer) {
       state.pollTimer = setInterval(() => {
         if (!state.appActive || state.suspended || document.hidden || state.refreshTimer !== null) return;
@@ -3462,15 +3538,38 @@
     }
   });
 
+  function closeMenus(except = null) {
+    document.querySelectorAll("[data-menu]").forEach(b => {
+      if (b === except) return;
+      b.setAttribute("aria-expanded", "false");
+      $(b.dataset.menu).classList.add("hidden");
+    });
+  }
+  document.querySelectorAll("[data-menu]").forEach(b => b.addEventListener("click", () => {
+    closeMenus(b);
+    const closed = $(b.dataset.menu).classList.toggle("hidden");
+    b.setAttribute("aria-expanded", String(!closed));
+  }));
+  document.addEventListener("click", e => { if (!e.target.closest(".tb-wrap")) closeMenus(); });
+  document.addEventListener("keydown", e => {
+    if (e.key !== "Escape") return;
+    const open = document.querySelector('[data-menu][aria-expanded="true"]');
+    if (open) { closeMenus(); open.focus(); }
+  });
+
   $("btn-logout").addEventListener("click", async () => {
+    closeMenus();
     await api("/api/auth/logout", { method: "POST" }).catch(() => {});
     showLogin();
   });
 
-  $("theme-select").addEventListener("change", () => applyThemeMode($("theme-select").value));
+  $("theme-select").addEventListener("click", e => {
+    const value = e.target.closest("button")?.dataset.value;
+    if (value) applyThemeMode(value);
+  });
   $("btn-sound").addEventListener("click", () => {
     state.sound = !state.sound;
-    $("btn-sound").textContent = `提示音: ${state.sound ? "开" : "关"}`;
+    $("btn-sound").setAttribute("aria-checked", String(Boolean(state.sound)));
   });
   $("btn-notify-perm").addEventListener("click", async () => {
     if (!("Notification" in window)) { showToast("当前浏览器不支持桌面通知"); return; }
@@ -3478,7 +3577,7 @@
       await Notification.requestPermission();
     }
     state.notifyPerm = Notification.permission === "granted" && !state.notifyPerm;
-    $("btn-notify-perm").textContent = `桌面提醒: ${state.notifyPerm ? "开" : "关"}`;
+    $("btn-notify-perm").setAttribute("aria-checked", String(state.notifyPerm));
   });
 
   $("btn-sort-nodes").addEventListener("click", () => {
@@ -3707,9 +3806,7 @@
     btn.disabled = true;
     try {
       await api(`/api/events/${ev.id}/whitelist`, { method: "POST" });
-      if (state.currentEvent && state.currentEvent.id === ev.id) {
-        $("drawer-backdrop").classList.add("hidden");
-      }
+      if (state.currentEvent && state.currentEvent.id === ev.id) closeDrawer();
       showToast(`已为 ${scopeName} (${ev.rule_id}) 加白 ${ev.src_ip}`);
       await refreshAll();
     } catch (err) {
@@ -3724,6 +3821,21 @@
   });
   $("btn-gap-entry").addEventListener("click", () => {
     openManageModal("diag", state.unviewedGapKeys.slice()).catch((err) => showToast(err.message));
+  });
+  $("btn-backlog").addEventListener("click", async () => {
+    const info = state.backlog;
+    if (!info || !info.stale) return;
+    if (!window.confirm(`确认将 ${info.stale} 条超过 ${info.days} 天的未处理高危告警标记为已处理？\n\n标记后约 1 小时内会被自动删除，无法恢复。仍在持续的异常不受影响。`)) return;
+    $("btn-backlog").disabled = true;
+    try {
+      const res = await api("/api/events/resolve-stale", { method: "POST" });
+      showToast(`已标记 ${Number(res.updated || 0)} 条为已处理`);
+    } catch (err) {
+      showToast(err.message || "操作失败");
+    } finally {
+      $("btn-backlog").disabled = false;
+      scheduleRefresh();
+    }
   });
   $("btn-close-modal").addEventListener("click", () => {
     notifyFormDirty = false;
