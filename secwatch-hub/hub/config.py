@@ -9,7 +9,7 @@ import os
 import re
 
 
-HUB_VERSION = "4.4.1"
+HUB_VERSION = "4.5.0"
 TELEGRAM_TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]{20,}")
 
 
