@@ -16,6 +16,7 @@ import os
 import queue
 import re
 import secrets
+import selectors
 import signal
 import socket
 import sqlite3
@@ -100,8 +101,12 @@ HTTP_HEADER_SECONDS = 10.0
 HTTP_BODY_SECONDS = 10.0
 INGEST_BODY_SECONDS = 120.0
 MAX_HTTP_CONNECTIONS = 64
-MAX_PENDING_HEADERS = 8
+MAX_PENDING_HEADERS = 32
 MAX_HEADER_PARSERS = 8
+MAX_QUEUED_REQUESTS = 32
+REQUEST_QUEUE_SECONDS = 2.0
+REQUEST_QUEUE_POLL = 0.005
+MAX_SHARED_REQUESTS = 42
 MAX_HEADER_BYTES = 64 * 1024
 MAX_UNAUTHENTICATED = 8
 MAX_GUEST_REQUESTS = 16
@@ -2701,17 +2706,51 @@ def create_server(config: Optional[HubConfig] = None) -> Tuple[ThreadingHTTPServ
     class ReusableThreadingHTTPServer(ThreadingHTTPServer):
         daemon_threads = True
         allow_reuse_address = True
+        request_queue_size = 64
 
         def __init__(self, address, handler):
             self._slots = threading.BoundedSemaphore(MAX_HTTP_CONNECTIONS)
             self._pending = {}
+            self._queued = {}
+            self._selector = None
+            self._stop_loop = False
+            self._loop_done = threading.Event()
             self._requests = {}
             self._network_only = set()
             self._changed = threading.Condition()
             super().__init__(address, handler)
 
         def serve_forever(self, poll_interval=0.05):
-            super().serve_forever(poll_interval)
+            # The stock loop only watches the listening socket, so a header that arrives just
+            # after its connection would sit until the next poll. Watch those sockets as well.
+            self._loop_done.clear()
+            try:
+                with selectors.DefaultSelector() as selector:
+                    self._selector = selector
+                    selector.register(self, selectors.EVENT_READ)
+                    while not self._stop_loop:
+                        timeout = min(poll_interval, REQUEST_QUEUE_POLL) if self._queued else poll_interval
+                        ready = selector.select(timeout)
+                        if self._stop_loop:
+                            break
+                        if any(key.fileobj is self for key, _ in ready):
+                            self._handle_request_noblock()
+                        self.service_actions()
+            finally:
+                self._selector = None
+                self._stop_loop = False
+                self._loop_done.set()
+
+        def shutdown(self):
+            self._stop_loop = True
+            self._loop_done.wait()
+
+        def _unwatch(self, conn):
+            if self._selector is not None:
+                try:
+                    self._selector.unregister(conn)
+                except (KeyError, ValueError):
+                    pass
 
         def _reject(self, conn, status=b"503 Service Unavailable"):
             try:
@@ -2732,16 +2771,21 @@ def create_server(config: Optional[HubConfig] = None) -> Tuple[ThreadingHTTPServ
                 if len(self._pending) >= MAX_PENDING_HEADERS:
                     oldest = next(iter(self._pending))
                     self._pending.pop(oldest)
+                    self._unwatch(oldest)
                     self._reject(oldest)
                 request.setblocking(False)
                 self._pending[request] = (client_address, time.monotonic() + HTTP_HEADER_SECONDS)
+                if self._selector is not None:
+                    self._selector.register(request, selectors.EVENT_READ)
 
         def service_actions(self):
             with self._changed:
+                self._start_queued()
                 for conn, (addr, deadline) in list(reversed(self._pending.items())):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         self._pending.pop(conn)
+                        self._unwatch(conn)
                         self._reject(conn, b"408 Request Timeout")
                         continue
                     try:
@@ -2750,6 +2794,9 @@ def create_server(config: Optional[HubConfig] = None) -> Tuple[ThreadingHTTPServ
                         continue
                     except OSError:
                         head = b""
+                    # Peeked bytes stay readable, so watching a partial header would spin.
+                    # The regular poll picks up the rest.
+                    self._unwatch(conn)
                     end = HEADER_END.search(head)
                     if not head or (not end and len(head) > MAX_HEADER_BYTES):
                         self._pending.pop(conn)
@@ -2759,25 +2806,43 @@ def create_server(config: Optional[HubConfig] = None) -> Tuple[ThreadingHTTPServ
                         counts = tuple(self._requests.values())
                         health_probe = (HEALTH_REQUEST_LINE.match(head)
                                         and counts.count("health_headers") + counts.count("health") < HEALTH_RESERVED)
-                        if ((not health_probe and counts.count("headers") >= MAX_HEADER_PARSERS)
-                                or not self._slots.acquire(blocking=False)):
+                        if health_probe:
+                            self._start_request(conn, addr, deadline, "health_headers")
+                        elif len(self._queued) < MAX_QUEUED_REQUESTS:
+                            wait_until = min(deadline, time.monotonic() + REQUEST_QUEUE_SECONDS)
+                            self._queued[conn] = (addr, deadline, wait_until)
+                        else:
                             self._reject(conn)
-                            continue
-                        conn.settimeout(remaining)
-                        self._requests[conn] = "health_headers" if health_probe else "headers"
-                        try:
-                            super().process_request(conn, addr)
-                        except BaseException:
-                            self._requests.pop(conn)
-                            self._slots.release()
-                            raise
+                self._start_queued()
+
+        def _start_queued(self):
+            """Start complete requests in arrival order as parser slots free up."""
+            for conn, (addr, deadline, wait_until) in list(self._queued.items()):
+                if time.monotonic() >= wait_until:
+                    self._queued.pop(conn)
+                    self._reject(conn)
+                elif tuple(self._requests.values()).count("headers") < MAX_HEADER_PARSERS:
+                    self._queued.pop(conn)
+                    self._start_request(conn, addr, deadline, "headers")
+
+        def _start_request(self, conn, addr, deadline, kind):
+            if not self._slots.acquire(blocking=False):
+                self._reject(conn)
+                return
+            conn.settimeout(max(0.001, deadline - time.monotonic()))
+            self._requests[conn] = kind
+            try:
+                super().process_request(conn, addr)
+            except BaseException:
+                self._requests.pop(conn)
+                self._slots.release()
+                raise
 
         def admit(self, conn, kind):
             with self._changed:
                 if runtime._stop.is_set():
                     return False
                 counts = tuple(self._requests.values())
-                common_limit = MAX_HTTP_CONNECTIONS - MAX_PENDING_HEADERS - MAX_HEADER_PARSERS - INGEST_RESERVED - HEALTH_RESERVED
                 if kind == "health":
                     admitted = (
                         self._requests[conn] == "health_headers"
@@ -2786,7 +2851,7 @@ def create_server(config: Optional[HubConfig] = None) -> Tuple[ThreadingHTTPServ
                 elif kind == "ingest" and counts.count("ingest") < INGEST_RESERVED:
                     admitted = True
                 else:
-                    admitted = counts.count("session") + counts.count("ordinary") + counts.count("guest") < common_limit
+                    admitted = counts.count("session") + counts.count("ordinary") + counts.count("guest") < MAX_SHARED_REQUESTS
                     if kind == "ordinary":
                         admitted = admitted and counts.count("ordinary") < MAX_UNAUTHENTICATED
                     elif kind == "guest":
@@ -2815,9 +2880,10 @@ def create_server(config: Optional[HubConfig] = None) -> Tuple[ThreadingHTTPServ
 
         def stop_requests(self):
             with self._changed:
-                for conn in self._pending:
+                for conn in (*self._pending, *self._queued):
                     self.shutdown_request(conn)
                 self._pending.clear()
+                self._queued.clear()
                 for conn in self._requests:
                     try:
                         conn.shutdown(socket.SHUT_RDWR)
