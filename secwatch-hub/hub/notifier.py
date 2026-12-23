@@ -23,6 +23,7 @@ import urllib.request
 
 from hub.config import HubConfig
 from hub.db import Database, OUTBOX_MAX_AGE
+from hub.plain_text import render as render_plain_text
 from hub.redaction import redact_fields
 from hub.rules import HUB_ONLY_RULES, parse_ip
 
@@ -72,21 +73,7 @@ def build_event_inline_keyboard(event: dict) -> dict | None:
 
 
 def format_event_text(event: dict) -> str:
-    event = redact_fields(event)
-    sev = str(event.get("severity") or "").upper()
-    node = event.get("node_name") or event.get("node_id") or "-"
-    rule_id = event.get("rule_id") or "-"
-    title = event.get("title") or "-"
-    src_ip = event.get("src_ip") or "-"
-    summary = event.get("summary") or ""
-    header = f"[SecWatch RECOVERED] ✅ {title}" if is_recovery_event(event) else f"[SecWatch {sev}] {title}"
-    return (
-        f"{header}\n"
-        f"节点: {node}\n"
-        f"规则: {rule_id}\n"
-        f"来源IP: {src_ip}\n"
-        f"详情: {summary}"
-    )
+    return render_plain_text(redact_fields(event), recovered=is_recovery_event(event))
 
 
 def is_http_url(url: str) -> bool:
