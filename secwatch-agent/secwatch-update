@@ -40,8 +40,8 @@ SIGNATURE_NAMESPACE = "secwatch-agent"
 # Public keys only (primary, then backup). The private keys never touch the Hub, the repository or CI.
 # To replace a key, publish an update that lists the new one and is signed by a key listed here.
 RELEASE_KEYS: Tuple[str, ...] = (
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINp0IGVLFjZOVqBeBIZCizhUBLtmuir3pe6yVWbvR5xI",
-    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAPlHND62YSyAbswo4gPSuqyWhiptekZEb/2Hp+sIJfv",
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJWsVD+rk5bz9kY6iceyslJXg7HgDJNfJs5glEI4S+hL",
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICSiw7Ribwo0DGBsmT3uTWnU0eQcN5/nhoU/gdjTm+2i",
 )
 UNIT_DIR = "/etc/systemd/system"
 # Reads SMART data only. It has no network and never sees the node key, and the Agent keeps no device access.
