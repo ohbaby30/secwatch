@@ -66,7 +66,19 @@ These conditions send a notification. Each incident is sent once.
 | Container exited abnormally | Non-zero exit code or killed for lack of memory; 130, 137 and 143, common after a manual stop, are only recorded | No |
 | Container restart loop | At least 3 automatic restarts in 10 minutes; at most one notification per container every 6 hours | No |
 
-A resource counts as recovered once it has dropped a set margin below the threshold and stayed there for 5 minutes. Adjust the thresholds in `.env` with `SECWATCH_DISK_ALERT_PCT`, `SECWATCH_MEMORY_ALERT_PCT` and `SECWATCH_LOAD_ALERT_PCT`, or set one to `0` to turn it off, then recreate the Hub container. Only the root partition is checked for disk space.
+Adjust the resource thresholds in the Hub's `.env`. They apply to all nodes:
+
+| Variable | Default | Recovery at the default threshold |
+| :--- | :--- | :--- |
+| `SECWATCH_DISK_ALERT_PCT` | `90` | Below 87% for 5 minutes |
+| `SECWATCH_MEMORY_ALERT_PCT` | `95` | Below 90% for 5 minutes |
+| `SECWATCH_LOAD_ALERT_PCT` | `100` | Below 80% for 5 minutes |
+
+- Values range from 0 to 100; `0` turns the alert off. Variables missing from `.env` use the default, so add a line only to change one.
+- Run `docker compose up -d` in the Compose directory to apply changes.
+- The recovery level follows the threshold: 3 points below it for disk, 5 for memory and 20 for load.
+- A load of 100% means the 1-minute load average equals the number of CPU cores, for example 2 on a 2-core server.
+- Only the root partition is checked for disk space. The durations and the 97% critical level for disk are fixed.
 
 ## Notifications and data retention
 
