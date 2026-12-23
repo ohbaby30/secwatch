@@ -47,6 +47,16 @@ Run the Agent commands below in a root session.
 
 After a rollback, check the service status and logs with the [commands in the README](../README.md#updates-and-operations), and confirm the version and node reports in the dashboard.
 
+### Update signatures
+
+`secwatch-update` checks the offline signature of the Agent and the updater against built-in public keys. It refuses to install when the signature is missing, a file does not match, or the version goes backwards. The running Agent is not affected.
+
+- **Requirement**: The node needs `ssh-keygen` from OpenSSH 8.1 or later. If it is missing, run `sudo apt-get install -y openssh-client`.
+- **First update**: When upgrading from an Agent older than v4.3.0, the old updater cannot check signatures yet, so this one update still relies on trusting the Hub. Make sure the Hub is healthy first.
+- **Scope**: A first installation, or running the install command again, takes files directly from the Hub without checking a signature. Do not add or reinstall nodes if you suspect the Hub is compromised.
+- **"签名验证失败" (signature check failed) or "文件与签名清单不一致" (file does not match the signed list)**: Do not update. If the Hub was being upgraded, try once more when it is done. If the message remains, treat the Hub as possibly compromised.
+- **Downgrade**: To install an older signed version on purpose, run `sudo secwatch-update --allow-downgrade`. The updater cannot downgrade to a Hub version that ships no signature.
+
 ## Temporary read-only access
 
 Administrators can open 节点与系统设置 → 账号安全 → 体验账号管理 (Nodes & System Settings → Account Security → Guest Accounts) and create a guest account with an expiry date. Set a password yourself, or leave it empty to generate one. A generated password is shown only once. Guests sign in at the same dashboard address, with no environment changes or restarts needed.

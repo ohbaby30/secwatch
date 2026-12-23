@@ -295,4 +295,7 @@ fi
 rm -f "$STATE_DIR/update-pending.json"
 systemctl status secwatch-agent.service --no-pager -l || true
 python3 "$UPDATER_PATH" --sync-disk-health || true
+if ! command -v ssh-keygen >/dev/null 2>&1; then
+  echo "[提示] 未找到 ssh-keygen，后续更新需要用它验证签名，请执行: apt-get install -y openssh-client"
+fi
 echo "SecWatch Agent 安装完成并已启动。"

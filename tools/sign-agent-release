@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Sign the hosted Agent files with an offline key. Run on the maintainer's computer, never on the Hub or in CI."""
+
+import argparse
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+AGENT_DIR = ROOT / "secwatch-agent"
+STATIC_DIR = ROOT / "secwatch-hub" / "hub" / "static"
+
+
+def load_updater():
+    sys.dont_write_bytecode = True
+    loader = importlib.machinery.SourceFileLoader("secwatch_update", str(AGENT_DIR / "secwatch-update"))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+def build_manifest(updater) -> bytes:
+    files = {}
+    for name in (updater.AGENT_FILE, updater.UPDATER_FILE):
+        raw = (AGENT_DIR / name).read_bytes()
+        if raw != (STATIC_DIR / name).read_bytes():
+            raise SystemExit(f"{name} 与 Hub 托管副本不一致，请先同步")
+        files[name] = hashlib.sha256(raw).hexdigest()
+    version = updater._agent_version((AGENT_DIR / updater.AGENT_FILE).read_bytes())
+    return json.dumps({"schema": 1, "version": version, "files": files}, sort_keys=True).encode()
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="为 Agent 更新文件生成离线签名")
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument("--key", help="签名私钥路径")
+    action.add_argument("--check", action="store_true", help="只检查现有签名是否与当前文件一致")
+    args = parser.parse_args()
+
+    updater = load_updater()
+    manifest = build_manifest(updater)
+    output = STATIC_DIR / "agent-release.json"
+    if args.check:
+        if not output.is_file() or updater.verify_signature(output.read_bytes()) != json.loads(manifest):
+            raise SystemExit("签名缺失或已过期，请重新签名")
+        print("签名有效。")
+        return
+
+    with tempfile.TemporaryDirectory(prefix="secwatch-sign-") as tmp:
+        path = Path(tmp) / "manifest"
+        path.write_bytes(manifest)
+        # ssh-keygen asks for the passphrase itself; this script never sees it.
+        subprocess.run(["ssh-keygen", "-Y", "sign", "-f", os.path.expanduser(args.key),
+                        "-n", updater.SIGNATURE_NAMESPACE, str(path)], check=True)
+        signature = (Path(tmp) / "manifest.sig").read_text(encoding="utf-8")
+    bundle = json.dumps({"manifest": manifest.decode(), "signature": signature}, indent=2) + "\n"
+    updater.verify_signature(bundle.encode())  # Fails if this key is not one the updater trusts.
+    output.write_text(bundle, encoding="utf-8")
+    print(f"已签名 Agent {json.loads(manifest)['version']}: {output.relative_to(ROOT)}")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, subprocess.CalledProcessError) as exc:
+        raise SystemExit(f"签名失败: {exc}")
