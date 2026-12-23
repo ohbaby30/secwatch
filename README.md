@@ -49,6 +49,7 @@ SecWatch is a self-hosted security dashboard for Debian / Ubuntu servers. Each m
 | **Container diagnostics** | Abnormal exits, `OOMKilled`, restart count changes; privileged containers and host root mounts |
 | **Proxy service visitors** | Active connection sources for Xray, sing-box, v2ray, frps and similar services; FRP log anomalies; monthly traffic quota warnings |
 | **Resource usage** | Alerts for a nearly full root partition, or sustained high memory or load, and their recovery |
+| **Storage arrays** | Detects software RAID, ZFS and Btrfs automatically; alerts on degraded or failed arrays and I/O errors, and on recovery; hardware RAID cards are listed as unreadable |
 | **Collection health** | Node heartbeats, collector status, missing permissions or logs, so that "no alerts" is never confused with "not collecting" |
 
 When a login looks suspicious, open the event to trace earlier failed attempts, use the cross-node IP view to see what the same address did on other servers, then copy the suggested commands and verify on the host. SecWatch only records your review. It never blocks IPs automatically or runs dashboard commands on your nodes.

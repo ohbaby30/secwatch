@@ -13,7 +13,7 @@ from hub.rules import RULE_CATALOG  # noqa: E402
 # Rules that can reach a push channel: high or critical, plus paired recoveries.
 PUSHED = ("SSH-102", "PRIV-103", "ACCT-104", "FIM-201", "PROC-301", "PROC-302", "NET-304", "NET-305",
           "DOCK-501", "WEB-402", "FRP-601", "FRP-603", "TRAF-701", "TRAF-702", "HUB-900", "HUB-901", "NODE-902",
-          "AGENT-802", "RES-711", "RES-712", "RES-713", "DOCK-502")
+          "AGENT-802", "RES-711", "RES-712", "RES-713", "RES-714", "DOCK-502")
 
 
 def event(rule_id, **fields):

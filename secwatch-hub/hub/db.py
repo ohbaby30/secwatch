@@ -548,6 +548,8 @@ class Database:
             self._conn.execute("ALTER TABLE nodes ADD COLUMN agent_version TEXT NOT NULL DEFAULT ''")
         if "sort_order" not in node_cols:
             self._conn.execute("ALTER TABLE nodes ADD COLUMN sort_order INTEGER NOT NULL DEFAULT 0")
+        if "raid_json" not in node_cols:
+            self._conn.execute("ALTER TABLE nodes ADD COLUMN raid_json TEXT NOT NULL DEFAULT '[]'")
         if "collector_health_json" not in node_cols:
             self._conn.execute("ALTER TABLE nodes ADD COLUMN collector_health_json TEXT NOT NULL DEFAULT '{}'")
         event_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(events)")}
@@ -2045,6 +2047,12 @@ class Database:
             conn.execute("UPDATE nodes SET collector_health_json=? WHERE id=?", (json.dumps(records), node_id))
             return collector_health.describe(records, now, now, self.offline_seconds)["collector_health"]
 
+    def record_raid(self, node_id: str, raid: Optional[List[Dict[str, Any]]]) -> None:
+        """Keep the latest arrays. An Agent that stops reporting them leaves none behind."""
+        with self.tx() as conn:
+            value = json.dumps(raid or [], ensure_ascii=False)
+            conn.execute("UPDATE nodes SET raid_json=? WHERE id=? AND raid_json IS NOT ?", (value, node_id, value))
+
     @staticmethod
     def _load_collector_issue_views(conn: sqlite3.Connection, now: int):
         row = conn.execute(
@@ -2188,6 +2196,7 @@ class Database:
             "metrics": metrics,
             "collectors": collectors,
             **health,
+            "raid": _safe_json_loads(row["raid_json"], []) if "raid_json" in keys else [],
             "listening_ports": listening_ports,
             "service_clients": service_clients,
             "traffic": {

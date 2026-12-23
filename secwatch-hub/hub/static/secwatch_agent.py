@@ -35,7 +35,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "4.0.3"
+AGENT_VERSION = "4.1.0"
 CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
@@ -2912,6 +2912,143 @@ def collect_frp(
     return events, sorted(roles_found)
 
 
+# --- Storage Arrays ---
+
+RAID_LIMIT = 32
+RAID_CARD_VENDORS = {
+    "0x1000": "Broadcom/LSI", "0x103c": "HP/HPE", "0x1590": "HP/HPE", "0x9005": "Adaptec",
+    "0x17d3": "Areca", "0x13c1": "3ware", "0x1103": "HighPoint", "0x1b4b": "Marvell",
+}
+RE_BTRFS_UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+def _read_word(path: str) -> str:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read(512).strip()
+    except OSError:
+        return ""
+
+
+def _leading_int(text: str) -> Optional[int]:
+    # raid_disks reads "4 (3)" while an array is being reshaped.
+    first = text.split()[0] if text.split() else ""
+    return int(first) if first.isdigit() else None
+
+
+def _in_container(root: str = "") -> bool:
+    """Containers see the arrays of their host, which reports them itself."""
+    if os.path.exists(f"{root}/run/systemd/container"):
+        return True
+    try:
+        with open(f"{root}/proc/1/environ", "rb") as fh:
+            return any(item.startswith(b"container=") for item in fh.read(65536).split(b"\0"))
+    except OSError:
+        return False
+
+
+def _md_arrays(root: str) -> List[Dict[str, Any]]:
+    arrays: List[Dict[str, Any]] = []
+    for path in sorted(glob.glob(f"{root}/sys/block/md*/md")):
+        array_state = _read_word(f"{path}/array_state")
+        level = _read_word(f"{path}/level")
+        metadata = _read_word(f"{path}/metadata_version")
+        # A firmware metadata container is always inactive. Its volumes are separate arrays.
+        holder = metadata.startswith("external:") and metadata[9:10] not in ("/", "-")
+        if array_state == "clear" or level == "container" or (holder and array_state == "inactive"):
+            continue
+        total = _leading_int(_read_word(f"{path}/raid_disks"))
+        lost = _leading_int(_read_word(f"{path}/degraded"))
+        item: Dict[str, Any] = {"kind": "md", "name": os.path.basename(os.path.dirname(path)), "level": level}
+        if total:
+            item["total"] = total
+            if lost is not None:
+                item["active"] = max(0, total - lost)
+        faulty = sorted(os.path.basename(member)[4:] for member in glob.glob(f"{path}/dev-*")
+                        if "faulty" in _read_word(f"{member}/state").split(","))
+        if faulty:
+            item["faulty"] = faulty[:16]
+        spare = {"raid1": (total or 1) - 1, "raid4": 1, "raid5": 1, "raid6": 2}.get(level)
+        if not array_state:
+            item["state"] = "unknown"
+        elif array_state in ("inactive", "broken") or (lost and spare is not None and lost > spare):
+            item["state"] = "failed"
+        elif lost and _read_word(f"{path}/sync_action") == "recover":
+            item["state"] = "rebuilding"
+            done = re.match(r"(\d+) / (\d+)$", _read_word(f"{path}/sync_completed"))
+            if done and int(done[2]):
+                item["progress"] = round(min(100.0, int(done[1]) * 100 / int(done[2])), 1)
+        else:
+            item["state"] = "degraded" if lost else "ok"
+        arrays.append(item)
+    return arrays
+
+
+def _zfs_pools(root: str) -> List[Dict[str, Any]]:
+    states = {"ONLINE": "ok", "DEGRADED": "degraded", "FAULTED": "failed", "SUSPENDED": "failed",
+              "UNAVAIL": "failed", "OFFLINE": "failed", "REMOVED": "failed"}
+    return [{"kind": "zfs", "name": os.path.basename(path), "level": "zfs",
+             "state": states.get(_read_word(f"{path}/state").upper(), "unknown")}
+            for path in sorted(glob.glob(f"{root}/proc/spl/kstat/zfs/*")) if os.path.isdir(path)]
+
+
+def _btrfs_volumes(root: str) -> List[Dict[str, Any]]:
+    volumes: List[Dict[str, Any]] = []
+    for path in sorted(glob.glob(f"{root}/sys/fs/btrfs/*")):
+        uuid = os.path.basename(path)
+        if not RE_BTRFS_UUID.fullmatch(uuid):
+            continue
+        members = sorted(glob.glob(f"{path}/devinfo/*"))
+        total = len(members) or len(glob.glob(f"{path}/devices/*"))
+        if total < 2:
+            continue
+        missing = errors = 0
+        known = bool(members)
+        for member in members:
+            flag = _read_word(f"{member}/missing")
+            known = known and flag in ("0", "1")
+            missing += flag == "1"
+            # A disk that dies while mounted is not flagged missing. Only its error counters grow.
+            for line in _read_word(f"{member}/error_stats").splitlines():
+                key, _, value = line.partition(" ")
+                if key in ("write_errs", "read_errs", "flush_errs") and value.isdigit():
+                    errors += int(value)
+        profile = [name for name in map(os.path.basename, glob.glob(f"{path}/allocation/data/*"))
+                   if re.fullmatch(r"raid\w+|single|dup", name)]
+        item = {"kind": "btrfs", "name": _read_word(f"{path}/label") or uuid[:8],
+                "level": profile[0] if len(profile) == 1 else "btrfs", "total": total,
+                "state": "degraded" if missing else "errors" if errors else "ok" if known else "unknown"}
+        if known:
+            item["active"] = total - missing
+        if errors:
+            item["errors"] = min(errors, 2 ** 53 - 1)
+        volumes.append(item)
+    return volumes
+
+
+def collect_raid(root: str = "") -> List[Dict[str, Any]]:
+    """Read array state from the kernel. Needs no tools, device access or configuration.
+
+    Arrays whose state needs a vendor tool are listed as unsupported, never as healthy.
+    """
+    if _in_container(root):
+        return []
+    arrays = _md_arrays(root) + _zfs_pools(root) + _btrfs_volumes(root)
+    mirrors = {name.split("_rimage_")[0] for name in map(_read_word, glob.glob(f"{root}/sys/block/dm-*/dm/name"))
+               if "_rimage_" in name}
+    arrays.extend({"kind": "lvm", "name": name, "level": "lvm", "state": "unsupported"} for name in sorted(mirrors))
+    cards = set()
+    for path in glob.glob(f"{root}/sys/bus/pci/devices/*"):
+        # Intel and AMD use this class for chipset RAID, which md already covers.
+        vendor = _read_word(f"{path}/vendor")
+        if _read_word(f"{path}/class").startswith("0x0104") and vendor in RAID_CARD_VENDORS:
+            cards.add(RAID_CARD_VENDORS[vendor])
+    arrays.extend({"kind": "card", "name": name, "level": "", "state": "unsupported"} for name in sorted(cards))
+    for item in arrays:
+        item["name"] = " ".join(_safe_utf8(item["name"]).split())[:64] or "unnamed"
+    return arrays[:RAID_LIMIT]
+
+
 # --- Host Metrics & Offline Queue ---
 
 
@@ -3485,6 +3622,7 @@ class SecWatchAgent:
         self._active_findings: Optional[Dict[str, List[str]]] = None
         self._active_collectors: List[str] = ["ssh", "fim", "proc"]
         self._active_keys: Dict[str, List[str]] = {}
+        self._raid: Optional[List[Dict[str, Any]]] = None
         self._boot_id = read_boot_id()
         self._last_net_sample: Optional[Tuple[float, str, int, int]] = None
         self._last_net_peak_sample: Optional[Tuple[float, str, int, int]] = None
@@ -3684,6 +3822,12 @@ class SecWatchAgent:
                     scan_tags.append(name)
             scan_tags.extend("docker:" + name for name in sorted(bridge_names))
 
+            try:
+                self._raid = collect_raid()
+            except Exception as exc:
+                self._raid = None
+                print(f"[SecWatch Agent] raid failed ({type(exc).__name__})", file=sys.stderr, flush=True)
+
             self._docker_frp_containers = containers
             self._scan_tags = scan_tags
             self._active_findings = {}
@@ -3746,6 +3890,9 @@ class SecWatchAgent:
         }
         if self._active_findings is not None:
             payload["active_findings"] = self._active_findings
+        # Always sent in full: older Hubs reject unknown names in the delta field list.
+        if self._raid is not None:
+            payload["raid"] = self._raid
         sent = False
         while True:
             batch, head = self.queue.peek()

@@ -49,6 +49,7 @@ RULE_CATALOG: Dict[str, RuleMeta] = {
     "RES-711": RuleMeta("RES-711", "磁盘空间不足", "high", "system", "根分区使用率持续达到阈值"),
     "RES-712": RuleMeta("RES-712", "内存不足", "high", "system", "内存使用率持续达到阈值"),
     "RES-713": RuleMeta("RES-713", "系统负载过高", "high", "system", "1 分钟平均负载持续达到 CPU 核心数对应的阈值"),
+    "RES-714": RuleMeta("RES-714", "存储阵列异常", "critical", "system", "RAID、ZFS 或 Btrfs 阵列降级、失效或出现读写错误"),
     "HUB-900": RuleMeta("HUB-900", "看板管理员登录", "high", "hub", "监控看板管理员登录记录（陌生新 IP 登录将触发高危告警）"),
     "HUB-901": RuleMeta("HUB-901", "看板登录爆破锁定", "high", "hub", "监控来源 IP、账号或全局验证失败达到限制"),
     "NODE-902": RuleMeta("NODE-902", "节点失联或恢复", "high", "hub", "被控服务器心跳过期失联或恢复上线"),
@@ -59,7 +60,7 @@ VALID_STATUSES = {"open", "resolved", "ignored"}
 AUTO_RESOLVED_PERIMETER_RULES = frozenset({"SSH-101", "FW-401", "FW-402", "WEB-401", "WEB-403"})
 
 # The Hub tracks these from start to recovery and sends paired notifications.
-NODE_STATE_RULES = frozenset({"NODE-902", "AGENT-802", "RES-711", "RES-712", "RES-713"})
+NODE_STATE_RULES = frozenset({"NODE-902", "AGENT-802", "RES-711", "RES-712", "RES-713", "RES-714"})
 HUB_ONLY_RULES = NODE_STATE_RULES | {"HUB-900", "HUB-901", "TRAF-701", "TRAF-702"}
 TARGET_GONE_HINT = "（最新扫描目标已消失，请复核）"
 
@@ -110,6 +111,41 @@ def is_valid_metric(key: str, value: Any) -> bool:
     if key in ("net_rx_bytes", "net_tx_bytes", "net_rx_peak_bps", "net_tx_peak_bps"):
         return type(value) is int and 0 <= value <= MAX_SAFE_INTEGER
     return is_safe_number(value)
+
+
+RAID_KINDS = ("md", "zfs", "btrfs", "lvm", "card")
+RAID_STATES = ("ok", "degraded", "failed", "rebuilding", "errors", "unknown", "unsupported")
+
+
+def normalize_raid(value: Any) -> Optional[List[Dict[str, Any]]]:
+    """Return the reported arrays with known fields only, or None when the report is unusable."""
+    if not isinstance(value, list) or len(value) > 32:
+        return None
+    result: List[Dict[str, Any]] = []
+    seen = set()
+    for item in value:
+        if not isinstance(item, dict) or item.get("kind") not in RAID_KINDS or item.get("state") not in RAID_STATES:
+            return None
+        name, level = item.get("name"), item.get("level", "")
+        if not isinstance(name, str) or not name.strip() or not isinstance(level, str):
+            return None
+        clean = {"kind": item["kind"], "name": " ".join(name.split())[:64], "state": item["state"],
+                 "level": level if re.fullmatch(r"[a-z0-9]{0,16}", level) else ""}
+        if (clean["kind"], clean["name"]) in seen:
+            continue
+        seen.add((clean["kind"], clean["name"]))
+        for key in ("total", "active", "errors"):
+            if type(item.get(key)) is int and 0 <= item[key] <= MAX_SAFE_INTEGER:
+                clean[key] = item[key]
+        progress = item.get("progress")
+        if type(progress) in (int, float) and 0 <= progress <= 100:
+            clean["progress"] = progress
+        faulty = item.get("faulty")
+        if isinstance(faulty, list):
+            clean["faulty"] = [disk[:32] for disk in faulty[:16]
+                               if isinstance(disk, str) and re.fullmatch(r"[\w.:!-]+", disk)]
+        result.append(clean)
+    return result
 
 
 def is_valid_service_client(client: Any) -> bool:
@@ -561,6 +597,16 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
             steps = ["查看占用内存最多的进程，确认是否为预期负载。", "检查是否有服务被系统因内存不足终止。"]
         else:
             steps = ["查看占用 CPU 最多的进程，留意不认识的程序，可能是挖矿。", "检查磁盘读写是否拥堵。"]
+    elif rule == "RES-714":
+        if raw.get("recovered") is True or gone:
+            steps = ["确认阵列成员数量和数据备份均正常。"]
+        elif raw.get("state") == "rebuilding":
+            steps = ["等待重建完成，期间避免重启和大量读写。", "重建完成前数据仍缺少保护，先确认备份可用。"]
+        elif raw.get("state") == "errors":
+            steps = ["确认备份可用，再检查硬盘、线缆和供电，错误持续增长时更换硬盘。",
+                     "处理完成后清零错误计数，告警会自动恢复。"]
+        else:
+            steps = ["先确认重要数据的备份可用。", "找出掉线或故障的硬盘并尽快更换，更换前核对序列号，避免拔错盘。"]
     elif rule == "HUB-900":
         action = _text(raw.get("action"))
         if action == "unlock_global":
@@ -710,6 +756,18 @@ def build_remediation_commands(event: Dict[str, Any], *, include_mutations: bool
         check("查看内存与占用最多的进程", "free -h; ps aux --sort=-%mem | head -n 15")
     elif rule_id == "RES-713":
         check("查看负载与占用最多的进程", "uptime; ps aux --sort=-%cpu | head -n 15")
+    elif rule_id == "RES-714":
+        kind, name = raw.get("kind"), _safe_name(event.get("target"))
+        if kind == "zfs":
+            check("查看 ZFS 存储池状态", "sudo zpool status -v" + (f" {name}" if name else ""))
+        elif kind == "btrfs":
+            check("查看 Btrfs 成员盘", "sudo btrfs filesystem show")
+            check("查看 Btrfs 错误计数", "findmnt -no TARGET -t btrfs | sort -u | xargs -rd '\\n' -n1 sudo btrfs device stats")
+        else:
+            check("查看软 RAID 状态", "cat /proc/mdstat")
+            if name:
+                check("查看阵列成员盘", f"sudo mdadm --detail /dev/{name}")
+        check("核对硬盘型号与序列号", "lsblk -d -o NAME,SIZE,MODEL,SERIAL")
     elif rule_id == "NODE-902":
         check("核对 Agent 服务", "systemctl status secwatch-agent --no-pager")
 

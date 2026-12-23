@@ -56,6 +56,24 @@ class Transfer(unittest.TestCase):
         self.assertNotIn("port", rows[0])
         self.assertNotIn("51232", hub_app._visitor_service("port-51232"))
 
+    def test_arrays_reach_the_dashboard_and_clear_with_a_downgraded_agent(self):
+        node, cfg = self.node()
+        array = dict(kind="md", name="md0", level="raid1", state="degraded", total=2, active=1)
+
+        def shown():
+            _, _, raw = self.h.request("GET", "/api/dashboard/summary", cookie=self.cookie)
+            return next(n for n in json.loads(raw)["nodes"] if n["id"] == node)["raid"]
+
+        report = dict(os_info="Debian", events=[], collectors=["ssh"], raid=[array])
+        for state in ("degraded", "ok"):  # The second report travels as a delta.
+            array["state"] = state
+            self.assertTrue(agent.post_ingest(cfg, report))
+            self.assertEqual(shown(), [array])
+        self.assertNotIn("raid", cfg._report_base[3])
+        report["raid"] = "bad"
+        self.assertTrue(agent.post_ingest(cfg, report))
+        self.assertEqual(shown(), [])
+
     def test_agent_negotiation_reuse_clear_and_recovery(self):
         node, cfg = self.node()
         paths = []

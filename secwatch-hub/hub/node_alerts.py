@@ -6,7 +6,7 @@ short spikes and flapping values stay quiet. One episode creates one alert.
 
 from __future__ import annotations
 
-from typing import Any, Dict, List, NamedTuple, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 # A longer silence breaks the evidence that a condition was continuous.
 MAX_GAP_SECONDS = 180
@@ -29,6 +29,11 @@ RESOURCES = (
     Resource("memory", "RES-712", "mem_pct", "内存使用率", 600, 5.0),
     Resource("load", "RES-713", "cpu_pct", "系统负载", 900, 20.0),
 )
+RAID_RULE = "RES-714"
+RAID_HOLD_SECONDS = 60
+RAID_SEVERITY = {"failed": "critical", "degraded": "critical", "rebuilding": "high", "errors": "high"}
+RAID_TITLES = {"failed": "存储阵列失效", "degraded": "存储阵列降级", "rebuilding": "存储阵列正在重建",
+               "errors": "存储阵列读写错误"}
 COLLECTOR_RULE = "AGENT-802"
 COLLECTOR_LABELS = {"ssh": "SSH 与提权日志", "fim": "关键文件", "proc": "进程", "network": "端口与连接",
                     "docker": "Docker", "web": "网站日志", "firewall": "防火墙日志", "frp": "FRP 日志"}
@@ -47,6 +52,22 @@ def _advance(row: Dict[str, Any], bad: bool, clear: bool, now: int) -> Dict[str,
     return row
 
 
+def raid_detail(item: Dict[str, Any]) -> str:
+    """State the facts of one array in a single line."""
+    level = item["level"]
+    label = {"zfs": "ZFS 存储池", "btrfs": "Btrfs 卷"}.get(item["kind"], "阵列")
+    parts = [(level.upper() + " " if level.startswith("raid") else "") + f"{label} {item['name']}"]
+    if "active" in item and "total" in item:
+        parts.append(f"{item['total']} 块成员盘中 {item['active']} 块在线")
+    if item.get("faulty"):
+        parts.append("故障盘 " + "、".join(item["faulty"]))
+    if item.get("errors"):
+        parts.append(f"累计读写错误 {item['errors']} 次")
+    if "progress" in item:
+        parts.append(f"重建进度 {item['progress']:g}%")
+    return "，".join(parts)
+
+
 def _collector_fault(record: Dict[str, Any]) -> str:
     """Return the reason code of a real coverage loss, or an empty string."""
     if not record.get("degraded") or record.get("can_retire"):
@@ -59,7 +80,7 @@ def _collector_fault(record: Dict[str, Any]) -> str:
 
 
 def evaluate(db, node_id: str, node_name: str, metrics: Dict[str, Any], health: Dict[str, Any],
-             limits: Dict[str, float], now: int) -> List[Tuple[Dict[str, Any], bool]]:
+             limits: Dict[str, float], now: int, raid: Optional[List[Dict[str, Any]]] = None) -> List[Tuple[Dict[str, Any], bool]]:
     """Runs inside the heartbeat transaction. Returns events to publish and push."""
     published: List[Tuple[Dict[str, Any], bool]] = []
     with db.tx() as conn:
@@ -122,6 +143,45 @@ def evaluate(db, node_id: str, node_name: str, metrics: Dict[str, Any], health: 
                     item.rule_id, severity, "system", f"{item.label}过高: {value:g}%",
                     f"{item.label} {value:g}%，达到告警阈值 {limit:g}%", item.kind, raw))
             save(row)
+
+        present = set()
+        for item in raid or ():
+            kind = f"raid:{item['kind']}:{item['name']}"
+            present.add(kind)
+            if item["state"] in ("unknown", "unsupported"):
+                continue  # Unreadable is neither a fault nor a recovery.
+            severity = RAID_SEVERITY.get(item["state"], "")
+            row = _advance(state(kind), bool(severity), not severity, now)
+            if not row["event_id"]:
+                if not severity:
+                    if kind in rows:
+                        drop(kind)
+                    continue
+                fire = now - row["since"] >= RAID_HOLD_SECONDS
+            else:
+                if row["clear_since"] and now - row["clear_since"] >= CLEAR_SECONDS:
+                    db.close_state_event(row["event_id"])
+                    emit(RAID_RULE, "info", "system", f"存储阵列已恢复: {item['name']}", raid_detail(item),
+                         item["name"], {**item, "recovered": True, "source_event_id": row["event_id"]})
+                    drop(kind)
+                    continue
+                fire = row["severity"] == "high" and severity == "critical"
+            if fire:
+                if row["event_id"]:
+                    db.close_state_event(row["event_id"])
+                row.update(severity=severity, event_id=emit(
+                    RAID_RULE, severity, "system", f"{RAID_TITLES[item['state']]}: {item['name']}",
+                    raid_detail(item), item["name"], dict(item)))
+            save(row)
+        if raid is not None:
+            for kind in [kind for kind in rows if kind.startswith("raid:") and kind not in present]:
+                row = _advance(rows[kind], False, True, now)
+                if row["event_id"] and now - row["clear_since"] < CLEAR_SECONDS:
+                    save(row)
+                    continue
+                # A failed array can vanish entirely. That is no recovery, so the alert stays open.
+                conn.execute("UPDATE events SET presence_state='gone' WHERE id=?", (row["event_id"],))
+                drop(kind)
 
         due, closing = [], {}
         for name, record in health.items():

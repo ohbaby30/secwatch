@@ -72,6 +72,17 @@ def describe(event: dict, *, recovered: bool = False) -> Notice:
         return Notice(name, f"{'根分区' if rule == 'RES-711' else '当前'} {value:g}%，阈值 {limit:g}%"
                       + (f"，已持续 {minutes} 分钟。" if minutes else "。") if known
                       else _clean(event.get("summary"), 200), action)
+    if rule == "RES-714":
+        detail = f"{_clean(event.get('summary'), 300)}。"
+        if recovered:
+            return Notice("存储阵列已恢复", detail)
+        name, action = {
+            "failed": ("存储阵列失效", "数据可能无法访问，请立即检查硬盘。"),
+            "rebuilding": ("存储阵列正在重建", "完成前缺少冗余保护，请先确认备份可用。"),
+            "errors": ("存储阵列读写错误", "可能有硬盘故障，请确认备份并检查硬盘。"),
+        }.get(raw.get("state") if isinstance(raw.get("state"), str) else "",
+              ("存储阵列降级", "再坏一块盘可能丢数据，请确认备份并尽快换盘。"))
+        return Notice(name, detail, action)
     if rule == "DOCK-502":
         if raw.get("event_kind") == "auto_restart":
             return Notice("容器反复重启", f"容器 {target}，累计重启 {_int(raw.get('restart_count')) or count} 次。",
