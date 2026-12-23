@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from contextlib import contextmanager, nullcontext
 import calendar
+import copy
 import hashlib
 import json
 import logging
@@ -32,6 +33,7 @@ OUTBOX_HISTORY_DAYS = 7
 REPLAY_WINDOW_DAYS = 30
 RECEIPT_DAYS = REPLAY_WINDOW_DAYS + 1
 COLLECTOR_ISSUE_VIEWS_KEY = "collector_issue_views"
+SUMMARY_CACHE_SECONDS = 2
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -449,6 +451,7 @@ class Database:
         self._cache_generation = 0
         self._invalidate_pending = False
         self._after_commit = []
+        self._summary_cache: Dict[tuple, Tuple[int, int, Dict[str, Any]]] = {}
         # Only valid recovery codes use this lane. Never wait for it inside tx().
         self.recovery_verify_lock = threading.Lock()
         self._analytics_cache: OrderedDict[tuple, Tuple[float, Dict[str, Any]]] = OrderedDict()
@@ -3026,6 +3029,23 @@ class Database:
     # --- Dashboard & Retention ---
 
     def get_dashboard_summary(self, node_id: str = "", mask_node_ip: bool = False, *, guest: bool = False) -> Dict[str, Any]:
+        """Share one result between viewers. Any write through this connection makes it stale."""
+        key = (node_id, mask_node_ip, guest)
+        with self._lock:
+            now = int(time.time())
+            cached = self._summary_cache.get(key)
+            if not (cached and not self._conn.in_transaction and cached[0] == self._conn.total_changes
+                    and 0 <= now - cached[1] < SUMMARY_CACHE_SECONDS):
+                data = self._build_dashboard_summary(node_id, mask_node_ip, guest=guest)
+                cached = (self._conn.total_changes, now, data)
+                if not self._conn.in_transaction:
+                    if len(self._summary_cache) >= 32:
+                        self._summary_cache.clear()
+                    self._summary_cache[key] = cached
+        # Callers trim and annotate the result.
+        return copy.deepcopy(cached[2])
+
+    def _build_dashboard_summary(self, node_id: str = "", mask_node_ip: bool = False, *, guest: bool = False) -> Dict[str, Any]:
         now = int(time.time())
         since_24h = now - 24 * 3600
         latest_ts = now + 300

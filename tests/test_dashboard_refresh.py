@@ -44,6 +44,9 @@ for(const name of ["queueFeed","cancelRefreshes","stopPolling","scheduleRefresh"
 for (const name of ["summary","events"]) {
   ctx[name==="events"?"loadEvents":"loadSummary"]=ctx.createRefresher(()=>name,()=>{state[name+"At"]=now;},undefined,name);
 }
+ctx.localStorage={v:null,getItem(){return this.v;},setItem(k,v){this.v=v;},removeItem(){this.v=null;}};
+vm.runInContext(js.match(/^  const ALERT_TAB_KEY[\s\S]*?^  window\.addEventListener\("storage"/m)[0]
+  .replace(/window\.addEventListener\("storage"$/,""),ctx);
 const emit=(type,obj={})=>handlers[type]({data:JSON.stringify(obj)});
 const count=k=>requests.filter(r=>r[0]===k).length;
 (async()=>{
@@ -258,3 +261,67 @@ const loadSummary = ctx2.createRefresher(() => target, d => rendered.push(d.node
         result = subprocess.run(["node", "-e", script, str(page)], text=True,
                                 capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def run_node(self, script):
+        page = Path(__file__).resolve().parents[1] / "secwatch-hub/hub/static/index.html"
+        result = subprocess.run(["node", "-e", script, str(page)], text=True, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_dead_connection_retries_reads_once_and_never_repeats_writes(self):
+        self.run_node(r"""
+const fs=require("node:fs"), vm=require("node:vm"), assert=require("node:assert/strict");
+const src=fs.readFileSync(process.argv[1],"utf8").split("<script>")[1].split("</script>")[0];
+const state={sessionVersion:1}, limits=[]; let calls=0, dead=0, status=200;
+const ctx=vm.createContext({state,FormData,AbortController,showLogin(){},clearTimeout,
+  setTimeout:(fn,ms)=>{limits.push(ms);return setTimeout(fn,ms/200);},
+  fetch:(url,o)=>{calls++;
+    if(calls<=dead) return new Promise((_,no)=>o.signal.addEventListener("abort",()=>no(Object.assign(new Error("signal"),{name:"AbortError"}))));
+    return Promise.resolve({status,ok:true,json:async()=>({ok:1})});}});
+for(const n of ["api","abortStaleGets"]) vm.runInContext(src.match(new RegExp("^  (?:async )?function "+n+"\\([\\s\\S]*?^  }$","m"))[0],ctx);
+const reset=n=>{calls=0;dead=n;limits.length=0;};
+(async()=>{
+  reset(1); assert.equal((await ctx.api("/r")).ok,1); assert.equal(calls,2); assert.deepEqual(limits,[4000,10000,10000]);
+  reset(9); await assert.rejects(ctx.api("/r"),/网络无响应/); assert.equal(calls,2);
+  reset(9); await assert.rejects(ctx.api("/w",{method:"POST",body:"{}"}),/可能已生效/); assert.equal(calls,1);
+  // A deliberate abort is not a timeout: no retry, and callers can still recognise it.
+  reset(9); const p=ctx.api("/r"); ctx.abortStaleGets(0);
+  await assert.rejects(p,e=>e.name==="AbortError"&&/重试/.test(e.message)); assert.equal(calls,1);
+  // Do not resend for a session that has ended.
+  reset(9); const q=ctx.api("/r"); state.sessionVersion++; await assert.rejects(q); assert.equal(calls,1);
+  assert.equal(ctx.api._active.size,0);
+})().catch(e=>{console.error(e);process.exitCode=1});
+""")
+
+    def test_hidden_tabs_release_streams_but_one_keeps_alerts(self):
+        self.run_node(r"""
+const fs=require("node:fs"), vm=require("node:vm"), assert=require("node:assert/strict");
+const src=fs.readFileSync(process.argv[1],"utf8").split("<script>")[1].split("</script>")[0];
+const block=src.match(/^  const ALERT_TAB_KEY[\s\S]*?^  window\.addEventListener\("storage"/m)[0].replace(/window\.addEventListener\("storage"$/,"");
+let stored=null; const tabs=[];
+function write(from,v){ if(v===stored) return; stored=v; for(const t of tabs) if(t!==from) t.ctx.onAlertTabChange({key:"secwatch_alert_tab",newValue:v}); }
+function tab(sound){
+  const t={pending:[],opened:0};
+  t.state={appActive:true,suspended:false,sound,sse:{readyState:1,close(){}},sseLastAt:Date.now(),summaryAt:Date.now()};
+  t.ctx=vm.createContext({state:t.state,document:{hidden:false},Date,Math,cancelRefreshes(){},scheduleRefresh(){},abortStaleGets(){},
+    $:()=>null,setTimeout:(f,ms)=>{t.pending.push([f,ms]);return 1;},clearTimeout:()=>{t.pending.length=0;},
+    connectSSE(){t.opened++;t.state.sse={readyState:1,close(){}};},
+    localStorage:{getItem:()=>stored,setItem:(k,v)=>write(t,v),removeItem:()=>write(t,null)}});
+  vm.runInContext(block,t.ctx);
+  vm.runInContext(src.match(/^  function syncVisibility\([\s\S]*?^  }$/m)[0],t.ctx);
+  t.hide=()=>{t.ctx.document.hidden=true;t.ctx.syncVisibility({type:"visibilitychange"});};
+  t.show=()=>{t.ctx.document.hidden=false;t.ctx.syncVisibility({type:"visibilitychange"});};
+  t.leave=()=>{t.ctx.document.hidden=true;t.ctx.syncVisibility({type:"pagehide"});};
+  t.fire=()=>{for(const [f] of t.pending.splice(0)) f();};
+  tabs.push(t); return t;
+}
+const quiet=tab(false);
+quiet.hide(); assert.ok(quiet.state.sse); assert.equal(quiet.pending[0][1],20000);
+quiet.show(); assert.equal(quiet.pending.length,0); assert.ok(quiet.state.sse); assert.equal(quiet.opened,0);
+quiet.hide(); quiet.fire(); assert.equal(quiet.state.sse,null);
+quiet.show(); assert.equal(quiet.opened,1);
+const a=tab(true), b=tab(true);
+a.hide(); a.fire(); assert.ok(a.state.sse);
+b.hide(); b.fire(); assert.ok(b.state.sse); assert.equal(a.state.sse,null);
+b.leave(); tabs.splice(tabs.indexOf(b),1);
+assert.equal(a.opened,1); assert.ok(a.state.sse);
+""")
