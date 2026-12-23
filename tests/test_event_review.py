@@ -183,7 +183,7 @@ class PresentationTests(unittest.TestCase):
         return rules.event_presentation(dict(rule_id=rule, raw=raw, target="demo", status="open"))["display_summary"]
 
     def test_catalog_and_variants(self):
-        self.assertEqual(len(rules.RULE_CATALOG), 27)
+        self.assertEqual(len(rules.RULE_CATALOG), 31)
         for rule in rules.RULE_CATALOG:
             e = dict(rule_id=rule, raw={}, status="open", title="历史标题", summary="历史摘要")
             result = rules.event_presentation(e)

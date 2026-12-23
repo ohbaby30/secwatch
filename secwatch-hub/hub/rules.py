@@ -45,6 +45,10 @@ RULE_CATALOG: Dict[str, RuleMeta] = {
     "TRAF-701": RuleMeta("TRAF-701", "月流量配额预警", "high", "network", "节点当前计费周期已用流量达到或超过设定配额阈值（85% / 95% / 100%）"),
     "TRAF-702": RuleMeta("TRAF-702", "单日流量超限预警", "high", "network", "节点当日主网卡双向总流量超过设定单日阈值（默认 100 GB）"),
     "AGENT-801": RuleMeta("AGENT-801", "日志采集缺口", "medium", "system", "日志读取达到上限或日志游标恢复，部分记录可能缺失"),
+    "AGENT-802": RuleMeta("AGENT-802", "监控采集失效", "high", "system", "采集器持续 10 分钟异常，对应的安全事件可能漏报"),
+    "RES-711": RuleMeta("RES-711", "磁盘空间不足", "high", "system", "根分区使用率持续达到阈值"),
+    "RES-712": RuleMeta("RES-712", "内存不足", "high", "system", "内存使用率持续达到阈值"),
+    "RES-713": RuleMeta("RES-713", "系统负载过高", "high", "system", "1 分钟平均负载持续达到 CPU 核心数对应的阈值"),
     "HUB-900": RuleMeta("HUB-900", "看板管理员登录", "high", "hub", "监控看板管理员登录记录（陌生新 IP 登录将触发高危告警）"),
     "HUB-901": RuleMeta("HUB-901", "看板登录爆破锁定", "high", "hub", "监控来源 IP、账号或全局验证失败达到限制"),
     "NODE-902": RuleMeta("NODE-902", "节点失联或恢复", "high", "hub", "被控服务器心跳过期失联或恢复上线"),
@@ -54,7 +58,9 @@ VALID_SEVERITIES = {"critical", "high", "medium", "info"}
 VALID_STATUSES = {"open", "resolved", "ignored"}
 AUTO_RESOLVED_PERIMETER_RULES = frozenset({"SSH-101", "FW-401", "FW-402", "WEB-401", "WEB-403"})
 
-HUB_ONLY_RULES = frozenset({"HUB-900", "HUB-901", "NODE-902", "TRAF-701", "TRAF-702"})
+# The Hub tracks these from start to recovery and sends paired notifications.
+NODE_STATE_RULES = frozenset({"NODE-902", "AGENT-802", "RES-711", "RES-712", "RES-713"})
+HUB_ONLY_RULES = NODE_STATE_RULES | {"HUB-900", "HUB-901", "TRAF-701", "TRAF-702"}
 TARGET_GONE_HINT = "（最新扫描目标已消失，请复核）"
 
 
@@ -540,6 +546,21 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
         source, path = gap_source(event, raw)
         summary = f"{source} 日志可能不完整（{path or '路径未知'}）。" + event.get("summary", "")
         steps = ["查原始日志，补查该时段的活动。", "检查采集权限、日志量和采集器恢复情况。"]
+    elif rule == "AGENT-802":
+        if raw.get("recovered") is True or gone:
+            steps = ["回顾失效期间的服务器日志，这段时间的事件可能不完整。"]
+        else:
+            summary = "以下采集项持续异常，对应的安全事件可能漏报：" + event.get("summary", "")
+            steps = ["查看 Agent 日志，按提示的原因修复权限、依赖或日志来源。", "在看板的采集状态中确认各项已恢复。"]
+    elif rule in ("RES-711", "RES-712", "RES-713"):
+        if raw.get("recovered") is True or gone:
+            steps = ["确认服务运行正常。"]
+        elif rule == "RES-711":
+            steps = ["找出占用空间最多的目录，清理前确认内容不再需要。", "检查日志、备份和 Docker 镜像是否持续增长。"]
+        elif rule == "RES-712":
+            steps = ["查看占用内存最多的进程，确认是否为预期负载。", "检查是否有服务被系统因内存不足终止。"]
+        else:
+            steps = ["查看占用 CPU 最多的进程，留意不认识的程序，可能是挖矿。", "检查磁盘读写是否拥堵。"]
     elif rule == "HUB-900":
         action = _text(raw.get("action"))
         if action == "unlock_global":
@@ -680,6 +701,15 @@ def build_remediation_commands(event: Dict[str, Any], *, include_mutations: bool
             check("复核认证日志", "sudo journalctl -t sshd -t sshd-session -t sudo -n 100 --no-pager")
         else:
             check("复核采集服务日志", "sudo journalctl -u secwatch-agent -n 100 --no-pager")
+    elif rule_id == "AGENT-802":
+        check("复核采集服务日志", "sudo journalctl -u secwatch-agent -n 100 --no-pager")
+    elif rule_id == "RES-711":
+        check("查看各分区用量", "df -h")
+        check("列出占用最多的目录", "sudo du -xhd2 / 2>/dev/null | sort -rh | head -n 20")
+    elif rule_id == "RES-712":
+        check("查看内存与占用最多的进程", "free -h; ps aux --sort=-%mem | head -n 15")
+    elif rule_id == "RES-713":
+        check("查看负载与占用最多的进程", "uptime; ps aux --sort=-%cpu | head -n 15")
     elif rule_id == "NODE-902":
         check("核对 Agent 服务", "systemctl status secwatch-agent --no-pager")
 

@@ -53,6 +53,21 @@ Administrators can open 节点与系统设置 → 账号安全 → 体验账号�
 
 Guest accounts see the full dashboard in read-only mode, including node names, event details, today's traffic, system diagnostics and the rule library. They can also analyze and export suspicious IPs seen across nodes. Alert events for successful and failed dashboard sign-ins are not shown to them. Node IPs are hidden and the IPs of active service visitors are partly masked. Attack source IPs, logs and host information in events may still be sensitive, so give access only to people you trust. Administrators can extend, disable, enable or delete an account at any time, and view its sign-in sources and management records. When an account expires or is disabled, its existing sessions end, and extending it does not restore them.
 
+## Resource, container and collection alerts
+
+These conditions send a notification. Each incident is sent once.
+
+| Alert | Trigger | Recovery notice |
+| :--- | :--- | :--- |
+| Low disk space | Root partition at 90% for 5 minutes; raised to critical at 97% | Yes |
+| Low memory | 95% for 10 minutes | Yes |
+| High load | 1-minute load average at or above the number of CPU cores for 15 minutes | Yes |
+| Collection failure | Any collector failing for 10 minutes, except optional ones that are not configured or installed | Yes |
+| Container exited abnormally | Non-zero exit code or killed for lack of memory; 130, 137 and 143, common after a manual stop, are only recorded | No |
+| Container restart loop | At least 3 automatic restarts in 10 minutes; at most one notification per container every 6 hours | No |
+
+A resource counts as recovered once it has dropped a set margin below the threshold and stayed there for 5 minutes. Adjust the thresholds in `.env` with `SECWATCH_DISK_ALERT_PCT`, `SECWATCH_MEMORY_ALERT_PCT` and `SECWATCH_LOAD_ALERT_PCT`, or set one to `0` to turn it off, then recreate the Hub container. Only the root partition is checked for disk space.
+
 ## Notifications and data retention
 
 - **Telegram**: Uses outbound long polling and supports `/status` and `/pending` to check the running status and open events. In group chats only queries are allowed by default. Before allowing actions there, you must configure the permitted user IDs.

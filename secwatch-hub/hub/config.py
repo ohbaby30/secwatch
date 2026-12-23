@@ -96,6 +96,9 @@ class HubConfig:
     telegram_allowed_user_ids: tuple[int, ...] = ()
     allow_private_webhook: bool = False
     daily_traffic_alert_gb: float = 100.0
+    disk_alert_pct: float = 90.0
+    memory_alert_pct: float = 95.0
+    load_alert_pct: float = 100.0
     notify_recovery: bool = True
 
 
@@ -139,6 +142,9 @@ def load_config() -> HubConfig:
         notify_cooldown_seconds=_env_int("SECWATCH_NOTIFY_COOLDOWN_SECONDS", 300, minimum=0),
         notify_recovery=_env_bool("SECWATCH_NOTIFY_RECOVERY", True),
         daily_traffic_alert_gb=_env_float("SECWATCH_DAILY_TRAFFIC_ALERT_GB", 100.0, minimum=0.0),
+        disk_alert_pct=_env_float("SECWATCH_DISK_ALERT_PCT", 90.0, maximum=100.0),
+        memory_alert_pct=_env_float("SECWATCH_MEMORY_ALERT_PCT", 95.0, maximum=100.0),
+        load_alert_pct=_env_float("SECWATCH_LOAD_ALERT_PCT", 100.0, maximum=100.0),
         mask_node_ip=_env_bool("SECWATCH_MASK_NODE_IP", True),
         login_username_max_failures=_env_int("SECWATCH_LOGIN_USERNAME_MAX_FAILURES", 10, minimum=0),
         login_username_lock_seconds=_env_int("SECWATCH_LOGIN_USERNAME_LOCK_SECONDS", 60, minimum=1),

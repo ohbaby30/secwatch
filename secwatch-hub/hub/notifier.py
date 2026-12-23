@@ -25,7 +25,7 @@ from hub.config import HubConfig
 from hub.db import Database, OUTBOX_MAX_AGE
 from hub.plain_text import render as render_plain_text
 from hub.redaction import redact_fields
-from hub.rules import HUB_ONLY_RULES, parse_ip
+from hub.rules import HUB_ONLY_RULES, NODE_STATE_RULES, parse_ip
 
 LOG = logging.getLogger(__name__)
 RETRY_DELAYS = (10, 60, 300, 1800, 7200, 21600)
@@ -53,7 +53,7 @@ def whitelist_source_ip(value: Any) -> ipaddress.IPv4Address | ipaddress.IPv6Add
 def is_recovery_event(event: dict) -> bool:
     rule_id = str(event.get("rule_id") or "")
     raw = event.get("raw") if isinstance(event.get("raw"), dict) else {}
-    return (rule_id == "NODE-902" and raw.get("recovered") is True) or rule_id == "NET-305"
+    return (rule_id in NODE_STATE_RULES and raw.get("recovered") is True) or rule_id == "NET-305"
 
 
 def build_event_inline_keyboard(event: dict) -> dict | None:
@@ -406,8 +406,12 @@ class Notifier:
         elif is_recovery_event(event):
             if rule_id == "NODE-902":
                 key = (node_id, "NODE-902", "recovered")
+            elif rule_id in NODE_STATE_RULES:
+                key = (node_id, rule_id, "recovered", str(event.get("target") or ""))
             else:
                 key = (node_id, "NET-305", "recovered", str(event.get("target") or ""))
+        elif rule_id == "DOCK-502" or rule_id in NODE_STATE_RULES and rule_id != "NODE-902":
+            key = (node_id, rule_id, str(event.get("target") or ""), str(event.get("severity") or ""))
         elif event.get("reappeared"):
             key = (node_id, rule_id, event["id"])
         elif rule_id in {"PROC-301", "PROC-302", "FIM-201", "DOCK-501", "NET-304"} or raw.get("target_gone_at_ingest") is True:
@@ -575,13 +579,13 @@ class Notifier:
         return True
 
     def _source_event_recovered(self, task: dict, event: dict) -> bool:
-        # Only NODE-902 offline snapshots are cancelled after recovery; other rules keep their semantics.
-        if event.get("rule_id") != "NODE-902" or is_recovery_event(event):
+        # Only node-state snapshots are cancelled after recovery; other rules keep their semantics.
+        if event.get("rule_id") not in NODE_STATE_RULES or is_recovery_event(event):
             return False
         current = self.db.get_event(int(task["event_id"]))
         if current is None:
             return False
-        return current.get("rule_id") == "NODE-902" and current.get("presence_state") == "gone"
+        return current.get("rule_id") in NODE_STATE_RULES and current.get("presence_state") == "gone"
 
     def _run(self) -> None:
         while not self._stop.is_set():

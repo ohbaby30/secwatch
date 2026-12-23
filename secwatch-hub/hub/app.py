@@ -45,6 +45,7 @@ from hub.auth import (
     record_auth_failure,
 )
 from hub.config import HUB_VERSION, TELEGRAM_TOKEN_PATTERN, HubConfig, load_config, parse_telegram_user_ids
+from hub import node_alerts
 from hub.collector_health import RULES as COLLECTOR_RULES
 from hub.db import TOTP_SETUP_TTL, Database, finding_key
 from hub.geoip import GeoIPWorker
@@ -2018,6 +2019,12 @@ def make_handler(runtime: HubRuntime):
                     )
                     published.append((rec_ev, True))
 
+                published.extend(node_alerts.evaluate(
+                    runtime.db, node_id, node_name, metrics, health,
+                    {"disk": runtime.config.disk_alert_pct, "memory": runtime.config.memory_alert_pct,
+                     "load": runtime.config.load_alert_pct}, int(time.time()),
+                ))
+
                 if events:
                     whitelist_rules = runtime.db.list_whitelist()
                     now = int(time.time())
@@ -2062,6 +2069,8 @@ def make_handler(runtime: HubRuntime):
                         rule_id = norm["rule_id"]
                         raw = dict(norm["raw"])
                         raw.pop("target_gone_at_ingest", None)
+                        if rule_id == "DOCK-502" and status == "open" and wl_flag == 0:
+                            sev = node_alerts.container_severity(runtime.db, norm, node_id, ev_ts)
                         # Correlate SSH-102 with prior 15-minute SSH-101 explicit auth failures from same source.
                         if rule_id == "SSH-102" and status == "open" and wl_flag == 0 and norm["src_ip"]:
                             prior = runtime.db.count_prior_ssh_explicit_fails(

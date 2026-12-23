@@ -55,6 +55,30 @@ def describe(event: dict, *, recovered: bool = False) -> Notice:
             seconds = _int(raw.get("offline_seconds"))
             return Notice("节点已恢复", f"中断约 {_duration(seconds)}。" if seconds else "已重新上报心跳。")
         return Notice("节点失联", "未收到心跳，可能是关机、断网或 Agent 停止。", "非计划维护请检查服务器状态。")
+    if rule == "AGENT-802":
+        if recovered:
+            return Notice("监控采集已恢复", f"{_clean(event.get('summary'), 200)}。", "失效期间的事件可能不完整。")
+        return Notice("监控采集失效", f"{_clean(event.get('summary'), 200)}。", "对应事件可能漏报，请检查 Agent 日志。")
+    if rule in ("RES-711", "RES-712", "RES-713"):
+        value, limit = raw.get("value_pct"), raw.get("limit_pct")
+        known = type(value) in (int, float) and type(limit) in (int, float)
+        name, action = {"RES-711": ("磁盘空间不足", "写满后服务可能停止，请尽快清理。"),
+                        "RES-712": ("内存不足", "服务可能被系统终止，请检查占用进程。"),
+                        "RES-713": ("系统负载过高", "请检查占用 CPU 的进程，陌生程序可能是挖矿。")}[rule]
+        if recovered:
+            return Notice({"RES-711": "磁盘空间已恢复", "RES-712": "内存已恢复",
+                           "RES-713": "系统负载已恢复"}[rule], f"当前 {value:g}%。" if known else "已低于阈值。")
+        minutes = _int(raw.get("duration_sec")) // 60
+        return Notice(name, f"{'根分区' if rule == 'RES-711' else '当前'} {value:g}%，阈值 {limit:g}%"
+                      + (f"，已持续 {minutes} 分钟。" if minutes else "。") if known
+                      else _clean(event.get("summary"), 200), action)
+    if rule == "DOCK-502":
+        if raw.get("event_kind") == "auto_restart":
+            return Notice("容器反复重启", f"容器 {target}，累计重启 {_int(raw.get('restart_count')) or count} 次。",
+                          "请查看容器日志。")
+        code = raw.get("exit_code")
+        why = "内存不足被终止" if raw.get("oom_killed") is True else f"退出码 {code}" if type(code) is int else "原因未知"
+        return Notice("容器异常退出", f"容器 {target}，{why}。", "请查看容器日志。")
     if rule == "NET-305":
         return Notice("关键端口已恢复", f"端口 {target}")
     if rule == "NET-304":
