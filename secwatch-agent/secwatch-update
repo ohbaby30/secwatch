@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import ssl
 import stat
@@ -32,6 +33,47 @@ UPDATER_BACKUP = "secwatch-update.bak"
 MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024
 DOWNLOAD_TIMEOUT = 30
 READY_TIMEOUT = 90
+UNIT_DIR = "/etc/systemd/system"
+# Reads SMART data only. It has no network and never sees the node key, and the Agent keeps no device access.
+SMART_UNITS = {
+    "secwatch-smart.service": """[Unit]
+Description=SecWatch disk health check (read-only)
+ConditionVirtualization=!container
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/secwatch-agent/secwatch_agent.py --smart-scan
+TimeoutStartSec=15min
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+MemoryMax=80M
+RuntimeDirectory=secwatch-smart
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+CapabilityBoundingSet=CAP_SYS_RAWIO CAP_SYS_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateNetwork=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+""",
+    "secwatch-smart.timer": """[Unit]
+Description=SecWatch hourly disk health check
+ConditionVirtualization=!container
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=1h
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
+""",
+}
 
 
 def parse_env_file(path: str) -> Dict[str, str]:
@@ -424,15 +466,61 @@ def apply_update(
         os.close(lock_fd)
 
 
+def sync_disk_health(unit_dir: str = UNIT_DIR, target_path: str = TARGET_PATH) -> Optional[str]:
+    """Enable the disk check where smartctl is installed, and remove it where it is not."""
+    def systemctl(*args):
+        subprocess.run(["systemctl", *args], timeout=30, check=True, capture_output=True)
+
+    paths = {name: os.path.join(unit_dir, name) for name in SMART_UNITS}
+    wanted = (
+        shutil.which("smartctl", path="/usr/sbin:/usr/bin:/sbin:/usr/local/sbin") is not None
+        and subprocess.run(["systemd-detect-virt", "--container", "--quiet"], timeout=10, check=False).returncode != 0
+        and b'"--smart-scan"' in (_read_file(target_path) or b"")
+    )
+    if not wanted:
+        if not any(os.path.lexists(path) for path in paths.values()):
+            return None
+        subprocess.run(["systemctl", "disable", "--now", "secwatch-smart.timer"], timeout=30, check=False,
+                       capture_output=True)
+        for path in paths.values():
+            if os.path.lexists(path):
+                os.unlink(path)
+        systemctl("daemon-reload")
+        return "已停用硬盘健康检测（未找到 smartctl）。"
+    if all(_read_file(paths[name]) == text.encode() for name, text in SMART_UNITS.items()):
+        return None
+    for name, text in SMART_UNITS.items():
+        _replace_file(paths[name], text.encode(), 0o644)
+    systemctl("daemon-reload")
+    systemctl("enable", "secwatch-smart.timer")
+    systemctl("restart", "secwatch-smart.timer")
+    return "已启用硬盘健康检测，每小时只读检查一次。"
+
+
+def _report_disk_health() -> None:
+    try:
+        message = sync_disk_health()
+    except (OSError, subprocess.SubprocessError) as exc:
+        print(f"[SecWatch] 硬盘健康检测设置失败，不影响 Agent: {exc}", file=sys.stderr)
+    else:
+        if message:
+            print(f"[SecWatch] {message}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="更新 SecWatch Agent 或更新器")
     parser.add_argument("--update-self", action="store_true", help="仅更新 secwatch-update")
     parser.add_argument("--no-self-update", action="store_true", help="跳过自动检查并更新 secwatch-update")
     parser.add_argument("--allow-http", action="store_true", help="允许明文 HTTP，仅供本地测试")
+    parser.add_argument("--sync-disk-health", action="store_true",
+                        help="仅按是否装有 smartctl 启用或停用硬盘健康检测")
     args = parser.parse_args()
     if os.geteuid() != 0:
         print("请使用 root 或 sudo 运行: sudo secwatch-update", file=sys.stderr)
         sys.exit(1)
+    if args.sync_disk_health:
+        _report_disk_health()
+        return
     try:
         if (
             not args.update_self
@@ -451,6 +539,8 @@ def main() -> None:
                 )
         _, msg = apply_update(update_self=args.update_self, allow_http=args.allow_http)
         print(f"[SecWatch] {msg}")
+        if not args.update_self:
+            _report_disk_health()
     except Exception as exc:
         print(f"[SecWatch] 更新失败: {exc}", file=sys.stderr)
         sys.exit(1)

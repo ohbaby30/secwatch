@@ -183,7 +183,7 @@ class PresentationTests(unittest.TestCase):
         return rules.event_presentation(dict(rule_id=rule, raw=raw, target="demo", status="open"))["display_summary"]
 
     def test_catalog_and_variants(self):
-        self.assertEqual(len(rules.RULE_CATALOG), 32)
+        self.assertEqual(len(rules.RULE_CATALOG), 33)
         for rule in rules.RULE_CATALOG:
             e = dict(rule_id=rule, raw={}, status="open", title="历史标题", summary="历史摘要")
             result = rules.event_presentation(e)
@@ -584,7 +584,8 @@ class FocusStateTests(unittest.TestCase):
         import re
         import subprocess
         html = (ROOT / "secwatch-hub/hub/static/index.html").read_text()
-        names = ("updateFeed", "raidLines", "raidHtml", "renderNodes", "summaryUrl", "focusUrl", "eventsUrl",
+        names = ("updateFeed", "raidLines", "noteLine", "raidHtml", "diskFaults", "diskColor", "diskCardHtml",
+                 "diskDiagHtml", "renderNodes", "summaryUrl", "focusUrl", "eventsUrl",
                  "focusSummary", "resetFocus", "renderFocusVisitors", "updateList",
                  "changeFocusPage", "renderFocusPage")
         functions = [re.search(r"^  function " + name + r"\([\s\S]*?^  }$", html, re.M)[0]
@@ -615,6 +616,27 @@ renderFocusPage({total:120,events:[]});
 updateFeed('events','ok');
 assert.ok($('fx-prev').disabled && !$('fx-next').disabled);
 assert.match($('fx-total').textContent,/第 1 页/);
+""")
+
+    def test_disk_lines(self):
+        self.run_ui("""
+const ok = {id:'a',name:'sda',model:'WD40EFRX',tail:'1234',type:'hdd',size:4000787030016,temp:38,hours:28032,reasons:[],state:'ok',passed:true};
+const node = (disks,status='on',online='online') => ({status:online,smart:{status,disks}});
+const strip = html => html.split('</div>').filter(Boolean).map(l=>l.replace(/<[^>]*>/g,''));
+assert.equal(diskCardHtml({status:'online'}),'');
+assert.equal(diskCardHtml({status:'online',smart:{}}),'');
+assert.equal(diskCardHtml(node([],'off')),'');
+assert.equal(diskCardHtml(node([ok],'on','offline')),'');
+assert.deepEqual(strip(diskCardHtml(node([ok,{...ok,name:'sdb',state:'unknown'}]))),['硬盘健康 1 块正常 · 1 块无法读取']);
+const failing = {...ok,name:'sdc',state:'failing',reasons:['self_check'],passed:false};
+const bad = {...ok,name:'sdb',state:'warning',reasons:['sectors','hot'],pending:8,temp:61};
+assert.deepEqual(strip(diskCardHtml(node([ok,bad,failing]))),
+  ['硬盘即将故障 sdc · 自检未通过','硬盘异常 sdb · 待处理扇区 8 · 温度过高 61°C','硬盘健康 1 块正常']);
+assert.match(diskCardHtml(node([failing])),/--critical/);
+assert.match(strip(diskDiagHtml(node([],'off')))[0],/smartmontools/);
+assert.equal(diskDiagHtml({status:'online'}),'');
+assert.deepEqual(strip(diskDiagHtml(node([ok,{...ok,state:'unknown',asleep:true}]))),
+  ['sda · WD40EFRX · 尾号 1234 · 4 TB · 正常 · 38°C · 通电 3.2 年','sda · WD40EFRX · 尾号 1234 · 4 TB · 休眠中，暂无数据']);
 """)
 
     def test_array_lines(self):
@@ -854,7 +876,7 @@ assert.equal($('kpi-high').textContent, '0');
         import subprocess
         html = (ROOT / "secwatch-hub/hub/static/index.html").read_text()
         diag_fn = "\n".join(re.search(r"^  (?:async )?function " + name + r"\([\s\S]*?^  }$", html, re.M)[0]
-                            for name in ("raidLines", "raidHtml", "loadDiagnostics"))
+                            for name in ("raidLines", "noteLine", "raidHtml", "diskFaults", "diskColor", "diskDiagHtml", "loadDiagnostics"))
         script = diag_fn + r"""
 const assert = require('node:assert/strict'), elements = {};
 const $ = id => elements[id] ||= {textContent:'',innerHTML:''};
@@ -1106,7 +1128,7 @@ assert.equal(
         import subprocess
         html = (ROOT / "secwatch-hub/hub/static/index.html").read_text()
         diag_fn = "\n".join(re.search(r"^  (?:async )?function " + name + r"\([\s\S]*?^  }$", html, re.M)[0]
-                            for name in ("raidLines", "raidHtml", "loadDiagnostics"))
+                            for name in ("raidLines", "noteLine", "raidHtml", "diskFaults", "diskColor", "diskDiagHtml", "loadDiagnostics"))
         script = diag_fn + """
 const assert = require('node:assert/strict'), elements = {}, toasts = [], marked = [];
 const document = {hidden:false}, requestAnimationFrame = fn => fn();

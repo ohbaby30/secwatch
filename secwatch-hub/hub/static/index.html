@@ -2336,9 +2336,68 @@
     return lines;
   }
 
+  function noteLine(cls, text, color) {
+    return `<div class="${cls}"${color ? ` style="color:var(${color});white-space:normal"` : ""} title="${esc(text)}">${esc(text)}</div>`;
+  }
+
   function raidHtml(n, cls) {
-    return raidLines(n).map(({ text, color }) =>
-      `<div class="${cls}"${color ? ` style="color:var(${color});white-space:normal"` : ""} title="${esc(text)}">${esc(text)}</div>`).join("");
+    return raidLines(n).map(({ text, color }) => noteLine(cls, text, color)).join("");
+  }
+
+  function diskFaults(d) {
+    const reasons = d.reasons || [], parts = [];
+    if (reasons.includes("self_check")) parts.push("自检未通过");
+    if (d.failed && d.failed.length) parts.push("异常指标 " + d.failed.join("、"));
+    if (reasons.includes("sectors")) {
+      for (const [key, label] of [["reallocated","已重映射扇区"], ["pending","待处理扇区"], ["uncorrectable","无法修复的错误"], ["media_errors","介质错误"]])
+        if (d[key]) parts.push(`${label} ${d[key]}`);
+    }
+    if (reasons.includes("wear")) parts.push(`寿命已用 ${d.wear}%`);
+    if (reasons.includes("hot")) parts.push(d.temp ? `温度过高 ${d.temp}°C` : "温度过高");
+    return parts;
+  }
+
+  function diskColor(d) {
+    return d.state === "failing" ? "--critical" : d.state === "warning" ? "--high" : "";
+  }
+
+  // Cards list only disks that need attention. Diagnostics lists every disk.
+  function diskCardHtml(n) {
+    const disks = n.status === "online" && n.smart && n.smart.disks || [];
+    const bad = disks.filter(diskColor).sort((a, b) => (b.state === "failing") - (a.state === "failing"));
+    const lines = bad.map(d => noteLine("node-meta",
+      [`${d.state === "failing" ? "硬盘即将故障" : "硬盘异常"} ${d.name}`, ...diskFaults(d)].join(" · "), diskColor(d)));
+    const count = (state) => disks.filter(d => d.state === state).length;
+    const rest = [];
+    if (count("ok")) rest.push(`${count("ok")} 块正常`);
+    if (count("unknown")) rest.push(`${count("unknown")} 块无法读取`);
+    if (rest.length) lines.push(noteLine("node-meta", "硬盘健康 " + rest.join(" · ")));
+    return lines.join("");
+  }
+
+  function diskDiagHtml(n) {
+    const smart = n.smart || {};
+    if (n.status !== "online" || !smart.status) return "";
+    const hint = {
+      off:"未启用。在该服务器安装 smartmontools 后运行 sudo secwatch-update 即可启用",
+      old:"smartctl 版本过旧，需要 7.0 或更高版本",
+      waiting:"等待首次检测结果，开机约 2 分钟后显示",
+    }[smart.status];
+    if (hint) return noteLine("muted", hint);
+    return (smart.disks || []).map(d => {
+      const parts = [d.name, d.model, d.tail && "尾号 " + d.tail, d.size && (d.size / 1e12 >= 1 ? +(d.size / 1e12).toFixed(1) + " TB" : Math.round(d.size / 1e9) + " GB")];
+      if (d.state === "unknown") parts.push(d.asleep ? "休眠中，暂无数据" : "无法读取健康状态");
+      else {
+        parts.push(...(diskColor(d) ? diskFaults(d) : ["正常"]));
+        if (d.temp && !d.reasons.includes("hot")) parts.push(d.temp + "°C");
+        if (d.hours >= 0) parts.push(d.hours >= 8760 ? `通电 ${(d.hours / 8760).toFixed(1)} 年` : `通电 ${Math.floor(d.hours / 24)} 天`);
+        if (d.wear >= 0 && !d.reasons.includes("wear")) parts.push(`寿命已用 ${d.wear}%`);
+        if (d.reallocated && !d.reasons.includes("sectors")) parts.push(`已重映射 ${d.reallocated}`);
+        if (d.crc) parts.push(`传输错误 ${d.crc}，多为线缆问题`);
+        if (d.asleep) parts.push("休眠中，为上次数据");
+      }
+      return noteLine("muted", parts.filter(Boolean).join(" · "), diskColor(d));
+    }).join("");
   }
 
   function renderNodes(nodes) {
@@ -2461,6 +2520,7 @@
           <div class="node-meta">${esc(n.os_info || "等待首次心跳")}${n.ip ? ` · ${esc(n.ip)}` : ""}</div>
           ${coverageHtml}
           ${raidHtml(n, "node-meta")}
+          ${diskCardHtml(n)}
           <div class="bars">
             <div class="bar-item">CPU ${cpu}%<div class="bar-track"><div class="bar-fill" style="width:${cpu}%"></div></div></div>
             <div class="bar-item">内存 ${mem}%<div class="bar-track"><div class="bar-fill" style="width:${mem}%"></div></div></div>
@@ -4376,8 +4436,8 @@
         return m ? h + " 小时 " + m + " 分钟" : h + " 小时";
       };
       const raidBox = (n) => {
-        const lines = raidHtml(n, "muted");
-        return lines && `<div class="diag-services"><div class="muted">存储阵列</div>${lines}</div>`;
+        const box = (title, lines) => lines && `<div class="diag-services"><div class="muted">${title}</div>${lines}</div>`;
+        return box("存储阵列", raidHtml(n, "muted")) + box("硬盘健康", diskDiagHtml(n));
       };
       const nowSec = Date.now() / 1000;
       const daySec = 86400;

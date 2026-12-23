@@ -3049,6 +3049,181 @@ def collect_raid(root: str = "") -> List[Dict[str, Any]]:
     return arrays[:RAID_LIMIT]
 
 
+# --- Disk Health (SMART) ---
+
+# The Agent has no device access. A separate hourly task reads the disks and leaves its result here.
+SMART_FILE = "/run/secwatch-smart/disks.json"
+SMART_TIMER = "/etc/systemd/system/secwatch-smart.timer"
+SMART_MAX_AGE_SECONDS = 3 * 3600
+SMART_COMMAND_TIMEOUT = 60
+SMART_ASLEEP_EXIT = 3
+DISK_LIMIT = 64
+RE_VIRTUAL_DISK = re.compile(
+    r"qemu|vbox|vmware|virtual|virtio|xen|msft|blockvolume|persistentdisk|elastic block|"
+    r"^(?:do|hc) +volume|^(?:nutanix|openstack|lio-org|synology|google|amazon|alibaba|oracle)\b", re.I)
+
+
+def _smartctl(tool: str, *args: str) -> Tuple[int, Dict[str, Any]]:
+    """Run one read-only query. A disk that hangs must not hold up the others."""
+    proc = subprocess.Popen([tool, "-j", *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, env={"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C"})
+    try:
+        output, _ = proc.communicate(timeout=SMART_COMMAND_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        proc.kill()  # Do not wait: a process stuck in a dead disk ignores the signal.
+        return -1, {}
+    try:
+        data = json.loads(output.decode("utf-8", errors="replace"))
+    except ValueError:
+        data = None
+    return proc.returncode, data if isinstance(data, dict) else {}
+
+
+def _count(value: Any) -> Optional[int]:
+    return value if type(value) is int and 0 <= value <= 2 ** 53 - 1 else None
+
+
+def _parse_smart(name: str, data: Dict[str, Any]) -> Dict[str, Any]:
+    """Keep the few fields that predict a failure. The Hub decides what they mean."""
+    def section(key: str) -> Dict[str, Any]:
+        value = data.get(key)
+        return value if isinstance(value, dict) else {}
+
+    def text(value: Any) -> str:
+        return " ".join(_safe_utf8(value).split()) if isinstance(value, str) else ""
+
+    model = text(data.get("model_name")) or text(data.get("scsi_model_name"))
+    serial = text(data.get("serial_number"))
+    rotation = data.get("rotation_rate")
+    nvme = section("nvme_smart_health_information_log")
+    kind = "nvme" if nvme or section("device").get("type") == "nvme" else ""
+    if not kind and type(rotation) is int:
+        kind = "hdd" if rotation else "ssd"
+    item: Dict[str, Any] = {
+        # sdX names move between boots. The full serial number stays on this server.
+        "id": hashlib.sha256(f"{model}|{serial or name}".encode("utf-8")).hexdigest()[:12],
+        "name": name, "model": model[:64], "tail": serial[-4:] if len(serial) >= 8 else "", "type": kind,
+    }
+    passed = section("smart_status").get("passed")
+    if type(passed) is bool:
+        item["passed"] = passed
+    values: Dict[str, Any] = {
+        "size": _count(section("user_capacity").get("bytes")),
+        "temp": _count(section("temperature").get("current")),
+        "hours": _count(section("power_on_time").get("hours")),
+        "wear": _count(section("endurance_used").get("current_percent")),
+        "reallocated": _count(data.get("scsi_grown_defect_list")),
+    }
+    if nvme:
+        values.update(warning=_count(nvme.get("critical_warning")), media_errors=_count(nvme.get("media_errors")),
+                      spare=_count(nvme.get("available_spare")), wear=_count(nvme.get("percentage_used")))
+    failed = []
+    table = section("ata_smart_attributes").get("table")
+    for row in table if isinstance(table, list) else ():
+        if not isinstance(row, dict) or not isinstance(row.get("name"), str):
+            continue
+        label, raw = row["name"], row.get("raw")
+        if row.get("when_failed") == "now" and row.get("id") not in (190, 194):  # Temperature is judged separately.
+            failed.append(label[:40])
+        # The raw number may pack several counters. smartctl prints the relevant one first.
+        count = _leading_int(raw["string"]) if isinstance(raw, dict) and isinstance(raw.get("string"), str) else None
+        # Vendors reuse the numeric ids, so the name has to agree as well.
+        for number, word, key in ((5, "Reallocated", "reallocated"), (197, "Pending", "pending"),
+                                  (187, "Uncorrect", "uncorrectable"), (198, "Uncorrect", "uncorrectable"),
+                                  (199, "CRC", "crc")):
+            if row.get("id") == number and word in label and _count(count) is not None:
+                values[key] = max(count or 0, values.get(key) or 0)
+    if failed:
+        values["failed"] = failed[:8]
+    item.update({key: value for key, value in values.items() if value is not None})
+    if not 0 < item.get("temp", 0) < 150:
+        item.pop("temp", None)
+    return item
+
+
+def scan_disks(tool: str, previous: Sequence[Dict[str, Any]] = (), root: str = "") -> Optional[List[Dict[str, Any]]]:
+    """Read every physical disk without waking sleeping ones. None means smartctl is too old."""
+    code, listing = _smartctl(tool, "--scan")
+    devices = listing.get("devices")
+    if not isinstance(devices, list):
+        # Without disks the list is absent, but any JSON at all proves the version.
+        return [] if listing else None
+    last = {item.get("name"): item for item in previous}
+    disks: Dict[str, Dict[str, Any]] = {}
+    behind_card = any("," in str(dev.get("type")) for dev in devices if isinstance(dev, dict))
+    for dev in devices:
+        if not isinstance(dev, dict) or not isinstance(dev.get("name"), str) or not dev["name"].startswith("/dev/"):
+            continue
+        path, access = dev["name"], str(dev.get("type") or "")
+        name = path[5:]
+        args = ["-i", "-H", "-A", "-n", f"standby,{SMART_ASLEEP_EXIT}"]
+        # A plain scan calls SATA disks "scsi". Only addresses behind a card need the type.
+        if "," in access:
+            args += ["-d", access]
+            name = access
+        code, data = _smartctl(tool, *args, path)
+        if code == SMART_ASLEEP_EXIT and "smart_status" not in data:
+            item = {**last.get(name, {"id": name, "name": name, "model": "", "tail": "", "type": ""}), "asleep": True}
+        else:
+            item = _parse_smart(name, data)
+            if RE_VIRTUAL_DISK.search(item["model"]):
+                continue
+            if "passed" not in item and ((behind_card and "," not in access) or
+                                         "/usb" in os.path.realpath(f"{root}/sys/block/{name}")):
+                continue  # Card volumes and USB sticks have no health data of their own.
+        disks.setdefault(item["id"], item)
+        if len(disks) >= DISK_LIMIT:
+            break
+    return list(disks.values())
+
+
+def _read_smart_file(path: str) -> Dict[str, Any]:
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.loads(fh.read(256 * 1024))
+        return data if isinstance(data, dict) and isinstance(data.get("disks"), list) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def run_smart_scan(path: str = SMART_FILE) -> None:
+    """Entry point of secwatch-smart.service. Needs neither the Hub address nor the node key."""
+    tool = shutil.which("smartctl", path="/usr/sbin:/usr/bin:/sbin:/usr/local/sbin")
+    result: Dict[str, Any] = {"ts": time.time(), "status": "off", "disks": []}
+    if tool:
+        disks = scan_disks(tool, _read_smart_file(path).get("disks", []))
+        result.update(status="old" if disks is None else "on", disks=disks or [])
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as fh:
+        json.dump(result, fh, ensure_ascii=False)
+    os.replace(temporary, path)
+
+
+def _has_physical_disk(root: str = "") -> bool:
+    for path in glob.glob(f"{root}/sys/block/sd*") + glob.glob(f"{root}/sys/block/nvme*"):
+        label = f"{_read_word(path + '/device/vendor')} {_read_word(path + '/device/model')}".strip()
+        if (label and _read_word(f"{path}/removable") != "1" and "/usb" not in os.path.realpath(path)
+                and not RE_VIRTUAL_DISK.search(label)):
+            return True
+    return False
+
+
+def collect_smart(root: str = "") -> Optional[Dict[str, Any]]:
+    """Return the latest scan, or why there is none. Servers without physical disks report nothing."""
+    if _in_container(root):
+        return None
+    data = _read_smart_file(root + SMART_FILE)
+    ts = data.get("ts")
+    if type(ts) in (int, float) and 0 <= time.time() - ts <= SMART_MAX_AGE_SECONDS and data.get("status") != "off":
+        if data["disks"] or data.get("status") == "old":
+            return {"status": data.get("status"), "disks": data["disks"]}
+        return None
+    if not _has_physical_disk(root):
+        return None
+    return {"status": "waiting" if os.path.exists(root + SMART_TIMER) and data.get("status") != "off" else "off",
+            "disks": []}
+
+
 # --- Host Metrics & Offline Queue ---
 
 
@@ -3623,6 +3798,7 @@ class SecWatchAgent:
         self._active_collectors: List[str] = ["ssh", "fim", "proc"]
         self._active_keys: Dict[str, List[str]] = {}
         self._raid: Optional[List[Dict[str, Any]]] = None
+        self._smart: Optional[Dict[str, Any]] = None
         self._boot_id = read_boot_id()
         self._last_net_sample: Optional[Tuple[float, str, int, int]] = None
         self._last_net_peak_sample: Optional[Tuple[float, str, int, int]] = None
@@ -3827,6 +4003,11 @@ class SecWatchAgent:
             except Exception as exc:
                 self._raid = None
                 print(f"[SecWatch Agent] raid failed ({type(exc).__name__})", file=sys.stderr, flush=True)
+            try:
+                self._smart = collect_smart()
+            except Exception as exc:
+                self._smart = None
+                print(f"[SecWatch Agent] smart failed ({type(exc).__name__})", file=sys.stderr, flush=True)
 
             self._docker_frp_containers = containers
             self._scan_tags = scan_tags
@@ -3893,6 +4074,8 @@ class SecWatchAgent:
         # Always sent in full: older Hubs reject unknown names in the delta field list.
         if self._raid is not None:
             payload["raid"] = self._raid
+        if self._smart is not None:
+            payload["smart"] = self._smart
         sent = False
         while True:
             batch, head = self.queue.peek()
@@ -3943,6 +4126,9 @@ class SecWatchAgent:
 
 
 def main() -> None:
+    if sys.argv[1:] == ["--smart-scan"]:
+        run_smart_scan()
+        return
     cfg = AgentConfig.from_env()
     if not cfg.hub_url or not cfg.token:
         print("Error: SECWATCH_HUB_URL and SECWATCH_TOKEN must be set.", file=sys.stderr)

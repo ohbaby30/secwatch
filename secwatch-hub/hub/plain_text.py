@@ -83,6 +83,20 @@ def describe(event: dict, *, recovered: bool = False) -> Notice:
         }.get(raw.get("state") if isinstance(raw.get("state"), str) else "",
               ("存储阵列降级", "再坏一块盘可能丢数据，请确认备份并尽快换盘。"))
         return Notice(name, detail, action)
+    if rule == "RES-715":
+        detail = f"{_clean(event.get('summary'), 300)}。"
+        reasons = raw.get("reasons") if isinstance(raw.get("reasons"), list) else []
+        if raw.get("check") == "temp":
+            return (Notice("硬盘温度已恢复", detail) if recovered
+                    else Notice("硬盘温度过高", detail, "请检查风扇与散热。"))
+        if recovered:
+            return Notice("硬盘健康已恢复", detail)
+        if "self_check" in reasons:
+            return Notice("硬盘即将故障", detail, "请立即备份并尽快换盘。")
+        if reasons and set(reasons) <= {"wear", "hot"}:
+            return Notice("固态硬盘寿命将尽", detail, "请确认备份并安排更换。")
+        return Notice("硬盘出现坏扇区" if "sectors" in reasons else "硬盘健康指标异常", detail,
+                      "请确认备份，数量继续增加时尽快换盘。")
     if rule == "DOCK-502":
         if raw.get("event_kind") == "auto_restart":
             return Notice("容器反复重启", f"容器 {target}，累计重启 {_int(raw.get('restart_count')) or count} 次。",

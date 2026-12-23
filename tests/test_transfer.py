@@ -74,6 +74,26 @@ class Transfer(unittest.TestCase):
         self.assertTrue(agent.post_ingest(cfg, report))
         self.assertEqual(shown(), [])
 
+    def test_disk_health_reaches_the_dashboard(self):
+        node, cfg = self.node()
+        disk = dict(id="ab12", name="sda", model="WDC WD40EFRX", tail="1234", type="hdd", passed=True, pending=8)
+        report = dict(os_info="Debian", events=[], collectors=["ssh"], smart=dict(status="on", disks=[disk]))
+
+        def shown():
+            _, _, raw = self.h.request("GET", "/api/dashboard/summary", cookie=self.cookie)
+            return next(n for n in json.loads(raw)["nodes"] if n["id"] == node)["smart"]
+
+        for pending, state in ((8, "warning"), (0, "ok")):
+            disk["pending"] = pending
+            self.assertTrue(agent.post_ingest(cfg, report))
+            self.assertEqual([(d["name"], d["state"], d["pending"]) for d in shown()["disks"]], [("sda", state, pending)])
+        report["smart"] = dict(status="off", disks=[])
+        self.assertTrue(agent.post_ingest(cfg, report))
+        self.assertEqual(shown(), report["smart"])
+        del report["smart"]
+        self.assertTrue(agent.post_ingest(cfg, report))
+        self.assertEqual(shown(), {})
+
     def test_agent_negotiation_reuse_clear_and_recovery(self):
         node, cfg = self.node()
         paths = []
