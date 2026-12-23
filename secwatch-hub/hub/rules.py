@@ -50,6 +50,7 @@ RULE_CATALOG: Dict[str, RuleMeta] = {
     "RES-712": RuleMeta("RES-712", "内存不足", "high", "system", "内存使用率持续达到阈值"),
     "RES-713": RuleMeta("RES-713", "系统负载过高", "high", "system", "1 分钟平均负载持续达到 CPU 核心数对应的阈值"),
     "RES-714": RuleMeta("RES-714", "存储阵列异常", "critical", "system", "RAID、ZFS 或 Btrfs 阵列降级、失效或出现读写错误"),
+    "RES-715": RuleMeta("RES-715", "硬盘健康异常", "high", "system", "硬盘自检未通过，或出现坏扇区、寿命将尽、温度过高"),
     "HUB-900": RuleMeta("HUB-900", "看板管理员登录", "high", "hub", "监控看板管理员登录记录（陌生新 IP 登录将触发高危告警）"),
     "HUB-901": RuleMeta("HUB-901", "看板登录爆破锁定", "high", "hub", "监控来源 IP、账号或全局验证失败达到限制"),
     "NODE-902": RuleMeta("NODE-902", "节点失联或恢复", "high", "hub", "被控服务器心跳过期失联或恢复上线"),
@@ -60,7 +61,7 @@ VALID_STATUSES = {"open", "resolved", "ignored"}
 AUTO_RESOLVED_PERIMETER_RULES = frozenset({"SSH-101", "FW-401", "FW-402", "WEB-401", "WEB-403"})
 
 # The Hub tracks these from start to recovery and sends paired notifications.
-NODE_STATE_RULES = frozenset({"NODE-902", "AGENT-802", "RES-711", "RES-712", "RES-713", "RES-714"})
+NODE_STATE_RULES = frozenset({"NODE-902", "AGENT-802", "RES-711", "RES-712", "RES-713", "RES-714", "RES-715"})
 HUB_ONLY_RULES = NODE_STATE_RULES | {"HUB-900", "HUB-901", "TRAF-701", "TRAF-702"}
 TARGET_GONE_HINT = "（最新扫描目标已消失，请复核）"
 
@@ -146,6 +147,67 @@ def normalize_raid(value: Any) -> Optional[List[Dict[str, Any]]]:
                                if isinstance(disk, str) and re.fullmatch(r"[\w.:!-]+", disk)]
         result.append(clean)
     return result
+
+
+DISK_COUNTERS = ("size", "temp", "hours", "wear", "spare", "warning", "media_errors",
+                 "reallocated", "pending", "uncorrectable", "crc")
+DISK_HOT = {"hdd": 60, "nvme": 80}
+DISK_WORN_PCT = 90
+
+
+def disk_reasons(disk: Dict[str, Any]) -> List[str]:
+    """Name what is wrong with one disk, worst first. An empty list means nothing was found."""
+    warning = disk.get("warning", 0)
+    reasons = []
+    # An NVMe disk also fails its self-check for heat alone, which bit 1 reports.
+    if (disk.get("passed") is False and not warning) or warning & ~0x02:
+        reasons.append("self_check")
+    if disk.get("failed"):
+        reasons.append("attributes")
+    # Remapped blocks are normal wear on an SSD, but not on a hard disk.
+    if (disk.get("pending") or disk.get("uncorrectable") or disk.get("media_errors")
+            or (disk.get("reallocated") and disk.get("type") != "ssd")):
+        reasons.append("sectors")
+    if disk.get("wear", 0) >= DISK_WORN_PCT:
+        reasons.append("wear")
+    if warning & 0x02 or disk.get("temp", 0) >= DISK_HOT.get(disk.get("type"), 70):
+        reasons.append("hot")
+    return reasons
+
+
+def normalize_smart(value: Any) -> Optional[Dict[str, Any]]:
+    """Return the disk health report with known fields and a verdict, or None when unusable."""
+    if not isinstance(value, dict) or value.get("status") not in ("on", "old", "off", "waiting"):
+        return None
+    disks = value.get("disks")
+    if not isinstance(disks, list) or len(disks) > 64:
+        return None
+    result: Dict[str, Dict[str, Any]] = {}
+    for item in disks:
+        if (not isinstance(item, dict) or not isinstance(item.get("id"), str)
+                or not re.fullmatch(r"[\w.,:/-]{1,64}", item["id"])
+                or not isinstance(item.get("name"), str) or not item["name"].strip()):
+            return None
+        clean: Dict[str, Any] = {"id": item["id"], "name": " ".join(item["name"].split())[:32]}
+        for key, size in (("model", 64), ("tail", 4)):
+            text = item.get(key)
+            clean[key] = " ".join(text.split())[:size] if isinstance(text, str) else ""
+        clean["type"] = item["type"] if item.get("type") in ("hdd", "ssd", "nvme") else ""
+        for key in DISK_COUNTERS:
+            if type(item.get(key)) is int and 0 <= item[key] <= MAX_SAFE_INTEGER:
+                clean[key] = item[key]
+        for key in ("passed", "asleep"):
+            if type(item.get(key)) is bool:
+                clean[key] = item[key]
+        failed = item.get("failed")
+        if isinstance(failed, list):
+            clean["failed"] = [name for name in failed[:8]
+                               if isinstance(name, str) and re.fullmatch(r"[\w./-]{1,40}", name)]
+        clean["reasons"] = disk_reasons(clean)
+        clean["state"] = ("failing" if "self_check" in clean["reasons"] else "warning" if clean["reasons"]
+                          else "ok" if "passed" in clean else "unknown")
+        result.setdefault(clean["id"], clean)
+    return {"status": value["status"], "disks": list(result.values())}
 
 
 def is_valid_service_client(client: Any) -> bool:
@@ -607,6 +669,18 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
                      "处理完成后清零错误计数，告警会自动恢复。"]
         else:
             steps = ["先确认重要数据的备份可用。", "找出掉线或故障的硬盘并尽快更换，更换前核对序列号，避免拔错盘。"]
+    elif rule == "RES-715":
+        reasons = raw.get("reasons") if isinstance(raw.get("reasons"), list) else []
+        if raw.get("recovered") is True or gone:
+            steps = ["确认硬盘仍在正常工作，备份可用。"]
+        elif raw.get("check") == "temp":
+            steps = ["检查风扇、风道和机房温度，留意硬盘是否贴得太近。", "温度降下来后告警会自动恢复。"]
+        elif "self_check" in reasons:
+            steps = ["立即备份这块硬盘上的重要数据。", "尽快更换，更换前核对型号与序列号，避免拔错盘。"]
+        elif reasons == ["wear"]:
+            steps = ["确认备份可用，安排更换这块固态硬盘。"]
+        else:
+            steps = ["先确认重要数据的备份可用。", "数量继续增加时尽快换盘；长期不变可以继续观察。"]
     elif rule == "HUB-900":
         action = _text(raw.get("action"))
         if action == "unlock_global":
@@ -767,6 +841,10 @@ def build_remediation_commands(event: Dict[str, Any], *, include_mutations: bool
             check("查看软 RAID 状态", "cat /proc/mdstat")
             if name:
                 check("查看阵列成员盘", f"sudo mdadm --detail /dev/{name}")
+        check("核对硬盘型号与序列号", "lsblk -d -o NAME,SIZE,MODEL,SERIAL")
+    elif rule_id == "RES-715":
+        name = _safe_name(event.get("target"))
+        check("查看硬盘健康详情", f"sudo smartctl -x /dev/{name}" if name else "sudo smartctl --scan")
         check("核对硬盘型号与序列号", "lsblk -d -o NAME,SIZE,MODEL,SERIAL")
     elif rule_id == "NODE-902":
         check("核对 Agent 服务", "systemctl status secwatch-agent --no-pager")

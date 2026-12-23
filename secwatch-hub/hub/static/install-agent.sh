@@ -6,6 +6,7 @@ CONF_DIR="/etc/secwatch-agent"
 STATE_DIR="/var/lib/secwatch-agent"
 SERVICE_FILE="/etc/systemd/system/secwatch-agent.service"
 UPDATER_PATH="/usr/local/bin/secwatch-update"
+SMART_UNIT="/etc/systemd/system/secwatch-smart"
 SCRIPT_DIR=""
 if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -106,7 +107,10 @@ if [[ "$UNINSTALL" == "1" ]]; then
     lock_update
   fi
   systemctl disable --now secwatch-agent.service 2>/dev/null || true
-  rm -f "$SERVICE_FILE" "$UPDATER_PATH" "$UPDATER_PATH.bak"
+  systemctl disable --now secwatch-smart.timer 2>/dev/null || true
+  systemctl stop secwatch-smart.service 2>/dev/null || true
+  rm -f "$SERVICE_FILE" "$UPDATER_PATH" "$UPDATER_PATH.bak" "$SMART_UNIT.service" "$SMART_UNIT.timer"
+  rm -rf /run/secwatch-smart
   rm -rf "$INSTALL_DIR" "$CONF_DIR" "$STATE_DIR"
   systemctl daemon-reload
   echo "SecWatch Agent 已卸载。"
@@ -290,4 +294,5 @@ else
 fi
 rm -f "$STATE_DIR/update-pending.json"
 systemctl status secwatch-agent.service --no-pager -l || true
+python3 "$UPDATER_PATH" --sync-disk-health || true
 echo "SecWatch Agent 安装完成并已启动。"

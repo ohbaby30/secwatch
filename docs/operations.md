@@ -63,11 +63,31 @@ These conditions send a notification. Each incident is sent once.
 | Low memory | 95% for 10 minutes | Yes |
 | High load | 1-minute load average at or above the number of CPU cores for 15 minutes | Yes |
 | Storage array fault | Software RAID, ZFS or Btrfs degraded or failed (critical), or rebuilding or reporting I/O errors (high), for 1 minute | After 5 healthy minutes |
+| Disk health fault | Failed self-check (critical); bad sectors, 90% of SSD life used, or an attribute below the vendor threshold (high). Alerts again when bad sectors grow markedly | After 5 healthy minutes |
+| Disk overheating | Hard disk 60°C, SATA SSD 70°C, NVMe 80°C, or heat reported by the disk itself, for 65 minutes | After 65 minutes at 5°C below the limit |
 | Collection failure | Any collector failing for 10 minutes, except optional ones that are not configured or installed | Yes |
 | Container exited abnormally | Non-zero exit code or killed for lack of memory; 130, 137 and 143, common after a manual stop, are only recorded | No |
 | Container restart loop | At least 3 automatic restarts in 10 minutes; at most one notification per container every 6 hours | No |
 
 The Agent detects arrays automatically, with nothing to configure. Hardware RAID cards and LVM RAID need dedicated tools, so the dashboard marks them as unreadable, never as healthy. Virtual machines and containers cannot see physical disks; install the Agent on the host. Btrfs keeps its error counters, so the alert only recovers after you clear them with `btrfs device stats -z <mount point>`.
+
+### Enable disk health checks
+
+For physical machines, and virtual machines with real disks passed through. An ordinary VPS uses virtual disks and does not need this. On each server to be checked, run:
+
+```bash
+sudo apt-get install -y smartmontools
+```
+
+```bash
+sudo secwatch-update
+```
+
+Once the updater finds `smartctl`, it enables `secwatch-smart.timer`, a read-only check every hour. It starts no self-tests and does not wake sleeping disks. The task runs as root but has no network access and does not read the node key; the Agent itself still has no access to disk devices. Only the last four characters of a serial number are reported. See the results under Settings → System Diagnostics, or check at once with `sudo systemctl start secwatch-smart.service`.
+
+To disable it, uninstall `smartmontools` and run `sudo secwatch-update` again. smartctl 7.0 or later is required. Some disks fail without any warning, so always keep backups.
+
+### Adjust resource thresholds
 
 Adjust the resource thresholds in the Hub's `.env`. They apply to all nodes:
 

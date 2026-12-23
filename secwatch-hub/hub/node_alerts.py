@@ -6,7 +6,10 @@ short spikes and flapping values stay quiet. One episode creates one alert.
 
 from __future__ import annotations
 
+import json
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple
+
+from .rules import DISK_HOT
 
 # A longer silence breaks the evidence that a condition was continuous.
 MAX_GAP_SECONDS = 180
@@ -34,6 +37,11 @@ RAID_HOLD_SECONDS = 60
 RAID_SEVERITY = {"failed": "critical", "degraded": "critical", "rebuilding": "high", "errors": "high"}
 RAID_TITLES = {"failed": "存储阵列失效", "degraded": "存储阵列降级", "rebuilding": "存储阵列正在重建",
                "errors": "存储阵列读写错误"}
+DISK_RULE = "RES-715"
+DISK_HOLD_SECONDS = 60
+# Disks are read hourly, so this spans two readings. One warm hour is no alert.
+DISK_HEAT_SECONDS = 3900
+DISK_HEAT_MARGIN = 5
 COLLECTOR_RULE = "AGENT-802"
 COLLECTOR_LABELS = {"ssh": "SSH 与提权日志", "fim": "关键文件", "proc": "进程", "network": "端口与连接",
                     "docker": "Docker", "web": "网站日志", "firewall": "防火墙日志", "frp": "FRP 日志"}
@@ -68,6 +76,30 @@ def raid_detail(item: Dict[str, Any]) -> str:
     return "，".join(parts)
 
 
+def bad_sectors(disk: Dict[str, Any]) -> int:
+    return sum(disk.get(key, 0) for key in ("reallocated", "pending", "uncorrectable", "media_errors"))
+
+
+def disk_detail(disk: Dict[str, Any]) -> str:
+    """State the facts of one disk in a single line."""
+    parts = [f"硬盘 {disk['name']}" + (f"（{disk['model']}）" if disk["model"] else "")]
+    if disk["tail"]:
+        parts.append(f"序列号尾号 {disk['tail']}")
+    if "self_check" in disk["reasons"]:
+        parts.append("自检未通过")
+    if disk.get("failed"):
+        parts.append("异常指标 " + "、".join(disk["failed"]))
+    for key, label in (("reallocated", "已重映射扇区"), ("pending", "待处理扇区"),
+                       ("uncorrectable", "无法修复的错误"), ("media_errors", "介质错误")):
+        if disk.get(key):
+            parts.append(f"{label} {disk[key]} 个")
+    if "wear" in disk["reasons"]:
+        parts.append(f"寿命已用 {disk['wear']}%")
+    if "hot" in disk["reasons"] and "temp" in disk:
+        parts.append(f"温度 {disk['temp']}°C")
+    return "，".join(parts)
+
+
 def _collector_fault(record: Dict[str, Any]) -> str:
     """Return the reason code of a real coverage loss, or an empty string."""
     if not record.get("degraded") or record.get("can_retire"):
@@ -80,7 +112,8 @@ def _collector_fault(record: Dict[str, Any]) -> str:
 
 
 def evaluate(db, node_id: str, node_name: str, metrics: Dict[str, Any], health: Dict[str, Any],
-             limits: Dict[str, float], now: int, raid: Optional[List[Dict[str, Any]]] = None) -> List[Tuple[Dict[str, Any], bool]]:
+             limits: Dict[str, float], now: int, raid: Optional[List[Dict[str, Any]]] = None,
+             disks: Optional[List[Dict[str, Any]]] = None) -> List[Tuple[Dict[str, Any], bool]]:
     """Runs inside the heartbeat transaction. Returns events to publish and push."""
     published: List[Tuple[Dict[str, Any], bool]] = []
     with db.tx() as conn:
@@ -145,41 +178,79 @@ def evaluate(db, node_id: str, node_name: str, metrics: Dict[str, Any], health: 
             save(row)
 
         present = set()
+
+        def track(kind, rule_id, severity, clear, hold, clear_hold, grown, fault, recovery):
+            """One alert per episode, repeated only when it gets worse, and one recovery."""
+            row = _advance(state(kind), bool(severity), clear, now)
+            if not row["event_id"]:
+                if not severity:
+                    if kind in rows:
+                        drop(kind)
+                    return
+                fire = now - row["since"] >= hold
+            else:
+                if row["clear_since"] and now - row["clear_since"] >= clear_hold:
+                    db.close_state_event(row["event_id"])
+                    title, summary, target, raw = recovery
+                    emit(rule_id, "info", "system", title, summary, target,
+                         {**raw, "recovered": True, "source_event_id": row["event_id"]})
+                    drop(kind)
+                    return
+                fire = bool(severity) and ((row["severity"] == "high" and severity == "critical")
+                                           or grown(row["event_id"]))
+            if fire:
+                if row["event_id"]:
+                    db.close_state_event(row["event_id"])
+                row.update(severity=severity, event_id=emit(rule_id, severity, "system", *fault))
+            save(row)
+
         for item in raid or ():
             kind = f"raid:{item['kind']}:{item['name']}"
             present.add(kind)
             if item["state"] in ("unknown", "unsupported"):
                 continue  # Unreadable is neither a fault nor a recovery.
             severity = RAID_SEVERITY.get(item["state"], "")
-            row = _advance(state(kind), bool(severity), not severity, now)
-            if not row["event_id"]:
-                if not severity:
-                    if kind in rows:
-                        drop(kind)
-                    continue
-                fire = now - row["since"] >= RAID_HOLD_SECONDS
-            else:
-                if row["clear_since"] and now - row["clear_since"] >= CLEAR_SECONDS:
-                    db.close_state_event(row["event_id"])
-                    emit(RAID_RULE, "info", "system", f"存储阵列已恢复: {item['name']}", raid_detail(item),
-                         item["name"], {**item, "recovered": True, "source_event_id": row["event_id"]})
-                    drop(kind)
-                    continue
-                fire = row["severity"] == "high" and severity == "critical"
-            if fire:
-                if row["event_id"]:
-                    db.close_state_event(row["event_id"])
-                row.update(severity=severity, event_id=emit(
-                    RAID_RULE, severity, "system", f"{RAID_TITLES[item['state']]}: {item['name']}",
-                    raid_detail(item), item["name"], dict(item)))
-            save(row)
-        if raid is not None:
-            for kind in [kind for kind in rows if kind.startswith("raid:") and kind not in present]:
+            detail, name = raid_detail(item), item["name"]
+            track(kind, RAID_RULE, severity, not severity, RAID_HOLD_SECONDS, CLEAR_SECONDS, lambda _: False,
+                  (f"{RAID_TITLES.get(item['state'], '')}: {name}", detail, name, dict(item)),
+                  (f"存储阵列已恢复: {name}", detail, name, item))
+
+        for disk in disks or ():
+            wellness, heat = f"disk:{disk['id']}:health", f"disk:{disk['id']}:temp"
+            present.update((wellness, heat))
+            if disk["state"] == "unknown" or disk.get("asleep"):
+                continue  # No fresh reading.
+            detail, name, count = disk_detail(disk), disk["name"], bad_sectors(disk)
+            faults = [reason for reason in disk["reasons"] if reason != "hot"]
+            severity = "critical" if "self_check" in faults else "high" if faults else ""
+
+            def grown(event_id):
+                row = conn.execute("SELECT raw_json FROM events WHERE id=?", (event_id,)).fetchone()
+                before = bad_sectors(json.loads(row["raw_json"])) if row else count
+                return count >= max(before * 2, before + 10)
+
+            title = ("硬盘即将故障" if severity == "critical" else "固态硬盘寿命将尽" if faults == ["wear"]
+                     else "硬盘出现坏扇区" if "sectors" in faults else "硬盘健康指标异常")
+            raw = {**disk, "check": "health"}
+            track(wellness, DISK_RULE, severity, not severity, DISK_HOLD_SECONDS, CLEAR_SECONDS, grown,
+                  (f"{title}: {name}", detail, name, raw), (f"硬盘健康已恢复: {name}", detail, name, raw))
+            hot, raw = "hot" in disk["reasons"], {**disk, "check": "temp"}
+            limit = DISK_HOT.get(disk["type"], 70)
+            cool = not hot and disk.get("temp", limit) <= limit - DISK_HEAT_MARGIN
+            now_at = f"硬盘 {name}，当前 {disk['temp']}°C" if "temp" in disk else f"硬盘 {name}"
+            track(heat, DISK_RULE, "high" if hot else "", cool, DISK_HEAT_SECONDS, DISK_HEAT_SECONDS,
+                  lambda _: False, (f"硬盘温度过高: {name}", now_at, name, raw),
+                  (f"硬盘温度已恢复: {name}", now_at, name, raw))
+
+        for prefix, report in (("raid:", raid), ("disk:", disks)):
+            if report is None:
+                continue
+            for kind in [kind for kind in rows if kind.startswith(prefix) and kind not in present]:
                 row = _advance(rows[kind], False, True, now)
                 if row["event_id"] and now - row["clear_since"] < CLEAR_SECONDS:
                     save(row)
                     continue
-                # A failed array can vanish entirely. That is no recovery, so the alert stays open.
+                # A failed array or disk can vanish entirely. That is no recovery, so the alert stays open.
                 conn.execute("UPDATE events SET presence_state='gone' WHERE id=?", (row["event_id"],))
                 drop(kind)
 

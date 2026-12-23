@@ -419,6 +419,9 @@ class Notifier:
             key = (node_id, rule_id, "recovery", event.get("id"))
         elif rule_id == "HUB-901":
             key = (node_id, rule_id, raw.get("scope", "ip"), event.get("src_ip", ""))
+        elif rule_id == "RES-715":  # Health and temperature of one disk alert separately.
+            key = (node_id, rule_id, str(raw.get("check") or ""), raw.get("recovered") is True,
+                   str(event.get("target") or ""), str(event.get("severity") or ""))
         elif rule_id == "SSH-102":
             key = (node_id, rule_id, str(event.get("src_ip") or ""), str(event.get("severity") or ""))
         elif is_recovery_event(event):
