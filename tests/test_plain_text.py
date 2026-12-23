@@ -1,4 +1,4 @@
-"""Plain-language push text: accurate, complete, and safe with malformed Agent data."""
+"""Push text: concise, accurate, and safe with malformed Agent data."""
 
 from pathlib import Path
 import sys
@@ -24,28 +24,31 @@ def event(rule_id, **fields):
 class PlainTextTests(unittest.TestCase):
     def test_every_pushed_rule_has_its_own_wording(self):
         fallback = describe(event("UNKNOWN-1")).headline
+        self.assertEqual(fallback, "原始标题")
         for rule_id in PUSHED:
             with self.subTest(rule_id):
                 self.assertIn(rule_id, RULE_CATALOG)
                 self.assertNotEqual(describe(event(rule_id)).headline, fallback)
                 text = format_event_text(event(rule_id))
-                for part in ("发生了什么：", "怎么办：", f"规则：{rule_id}", "原始标题", "原始摘要"):
+                body = text.split("\n\n—— 技术信息 ——")[0]
+                self.assertLessEqual(len(body.splitlines()), 3)
+                self.assertLessEqual(len(body), 90)
+                for part in ("服务器：jp-1", f"规则：{rule_id}", "原始标题", "原始摘要"):
                     self.assertIn(part, text)
 
     def test_login_after_failures_is_not_reported_as_an_ordinary_login(self):
         text = format_event_text(event(
             "SSH-102", severity="critical", src_ip="203.0.113.5", target="root",
             raw={"method": "publickey", "correlated_brute_force": {"prior_explicit_fails": 37}}))
-        self.assertTrue(text.startswith("🔴 严重｜jp-1 可能被人试出了登录方式"))
-        self.assertIn("先登录失败 37 次，随后用密钥成功登录了账号 root", text)
-        self.assertNotIn("密码", text.split("—— 技术信息 ——")[0])
+        self.assertTrue(text.startswith("🔴 疑似 SSH 爆破成功 · jp-1\n"))
+        self.assertIn("同一 IP 失败 37 次后登录成功，账号 root，公钥认证。", text)
         plain = format_event_text(event("SSH-102", src_ip="203.0.113.5", target="root", raw={"method": "password"}))
-        self.assertIn("有人登录了 jp-1", plain)
+        self.assertTrue(plain.startswith("🟠 SSH 登录成功 · jp-1\n账号 root，密码认证。\n"))
 
     def test_deleted_program_and_temporary_directory_differ(self):
-        deleted = describe(event("PROC-301", raw={"exe": "/usr/bin/python3 (deleted)"})).what
+        deleted = describe(event("PROC-301", raw={"exe": "/usr/bin/python3 (deleted)"})).action
         temporary = describe(event("PROC-301", raw={"exe": "/tmp/x (deleted)"})).what
-        self.assertIn("软件更新后没有重启", deleted)
+        self.assertIn("软件更新后未重启", deleted)
         self.assertIn("临时目录", temporary)
 
     def test_privilege_failure_is_not_reported_as_success(self):
@@ -53,18 +56,16 @@ class PlainTextTests(unittest.TestCase):
         self.assertIn("失败", describe(event("PRIV-103", raw={"outcome": "auth_failed", "command": "/bin/ls"})).headline)
         self.assertIn("/bin/ls", describe(event("PRIV-103", raw={"outcome": "command", "command": "/bin/ls"})).what)
 
-    def test_recovery_has_no_question_and_reports_duration(self):
+    def test_recovery_reports_duration(self):
         text = format_event_text(event("NODE-902", severity="info", raw={"recovered": True, "offline_seconds": 5400}))
-        self.assertTrue(text.startswith("🟢 已恢复｜jp-1 恢复联系"))
+        self.assertTrue(text.startswith("🟢 节点已恢复 · jp-1\n"))
         self.assertIn("中断约 1 小时 30 分钟", text)
-        self.assertNotIn("先确认：", text)
-        self.assertNotIn("标记已处理", text)
 
     def test_traffic_numbers(self):
         month = {"used_bytes": 96 * 1024 ** 3, "quota_gb": 100.0, "used_pct": 96.0}
-        self.assertIn("已用 96.0 GB，占套餐 100 GB 的 96%", describe(event("TRAF-701", raw=month)).what)
-        self.assertIn("快用完了", describe(event("TRAF-701", raw=month)).headline)
-        self.assertIn("已用完", describe(event("TRAF-701", raw={**month, "used_pct": 100.2})).headline)
+        self.assertIn("本期已用 96.0 GB / 100 GB（96%）", describe(event("TRAF-701", raw=month)).what)
+        self.assertIn("配额预警", describe(event("TRAF-701", raw=month)).headline)
+        self.assertIn("已用尽", describe(event("TRAF-701", raw={**month, "used_pct": 100.2})).headline)
 
     def test_malformed_and_hostile_fields(self):
         bad = {key: ["x"] for key in ("method", "outcome", "operation", "change", "exe", "cmdline", "scope", "username",
@@ -73,9 +74,9 @@ class PlainTextTests(unittest.TestCase):
         for rule_id in (*PUSHED, "UNKNOWN-1"):
             for raw in (bad, None, {"truncated": True}):
                 with self.subTest(rule_id=rule_id, raw=raw):
-                    self.assertIn("发生了什么：", format_event_text(event(rule_id, raw=raw)))
-        forged = format_event_text(event("SSH-102", target="root\n怎么办：不用处理", summary="a\n规则：X" + "长" * 5000))
-        self.assertEqual(sum(line.startswith("怎么办：") for line in forged.splitlines()), 1)
+                    self.assertIn("—— 技术信息 ——", format_event_text(event(rule_id, raw=raw)))
+        forged = format_event_text(event("SSH-102", target="root\n服务器：伪造", summary="a\n规则：X" + "长" * 5000))
+        self.assertEqual(sum(line.startswith("服务器：") for line in forged.splitlines()), 1)
         self.assertEqual(sum(line.startswith("规则：") for line in forged.splitlines()), 1)
         self.assertLess(len(forged), TELEGRAM_MESSAGE_LIMIT)
 
