@@ -38,7 +38,7 @@ SecWatch is a self-hosted security dashboard for Debian / Ubuntu servers. Each m
 | **Agent** | Every monitored Debian / Ubuntu server | Collects security events and reports them to the Hub over HTTPS |
 
 > [!NOTE]
-> The dashboard and installer interfaces are currently in Chinese only. The documentation is available in both English and Chinese.
+> The dashboard and notifications are currently in Chinese only. The installer and the documentation are available in both English and Chinese.
 
 ## Features
 
@@ -80,14 +80,14 @@ You need a Debian / Ubuntu server (AMD64 / ARM64) with:
 As root, enter an empty directory and run:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/install-hub -o install-hub && chmod +x ./install-hub && ./install-hub
+curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/install-hub -o install-hub && chmod +x ./install-hub && ./install-hub --lang en
 ```
 
-Enter your domain, choose the standalone **Caddy** mode (独立 Caddy), review the plan and type `yes`. The wizard installs Docker if needed, starts the Hub and requests an HTTPS certificate automatically. If it reports 待配置 (configuration pending), check your domain and certificate, then run `./install-hub --check`.
+Enter your domain, choose the **standalone Caddy** mode, review the plan and type `yes`. The wizard installs Docker if needed, starts the Hub and requests an HTTPS certificate automatically. If it reports `configuration pending`, check your domain and certificate, then run `./install-hub --lang en --check`.
 
 > [!NOTE]
-> - By default, the Hub sends the public IPs of logins, visitors and event sources to `ipwho.is` for geolocation. To turn this off, end the command with `./install-hub --no-geoip` instead.
-> - The one-line installer is in beta. Installing Docker on a clean system and issuing public certificates have not been tested on real hosts yet. See [what has been verified](docs/install-hub.md#testing-and-verification-scope).
+> - By default, the Hub sends the public IPs of logins, visitors and event sources to `ipwho.is` for geolocation. To turn this off, add `--no-geoip` to the end of the command.
+> - The one-line installer is in beta. It has been tested on clean systems in disposable containers, but issuing public certificates has not been tested on a real host yet. See [what has been verified](docs/install-hub.md#testing-and-verification-scope).
 
 If you already run Nginx, Caddy or Nginx Proxy Manager, or if the installation fails, see the [Hub installation guide](docs/install-hub.md). To manage Compose and the reverse proxy yourself, see [Manual Deployment](docs/manual-deployment.md).
 
