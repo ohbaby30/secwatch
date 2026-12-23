@@ -35,7 +35,7 @@ INSTALL_CMD = (
     else "./install-hub"
 )
 
-INSTALLER_VERSION = "1.0.0"
+INSTALLER_VERSION = "1.1.0"
 HUB_VERSION = "4.4.1"
 HUB_IMAGE = "ghcr.io/ohbaby30/secwatch-hub:v4.4.1"
 CADDY_IMAGE = "caddy:2.11.9-alpine"
@@ -49,6 +49,10 @@ HUB_UID = 10001
 HUB_GID = 10001
 LOCAL_DOCKER_HOST = "unix:///var/run/docker.sock"
 METADATA_FILE = "install-hub.json"
+DEFAULT_TIMEZONE = "Asia/Shanghai"
+ZONEINFO_DIR = "/usr/share/zoneinfo"
+LANGUAGES = ("zh", "en")
+_language = "zh"
 
 MODES = ("caddy", "nginx", "host-caddy", "npm-same", "npm-remote", "manual")
 MODE_LABELS = {
@@ -76,7 +80,40 @@ _PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
 _NETWORK_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 _CONTAINER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 _PATH_PART_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+_TIMEZONE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_+-]*(?:/[A-Za-z0-9][A-Za-z0-9_+-]*){0,2}$")
 _CODENAME_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}$")
+
+
+def set_language(value: str) -> None:
+    global _language
+    _language = value if value in LANGUAGES else "zh"
+
+
+def requested_language(argv: Sequence[str]) -> str:
+    """Find --lang before argparse runs, so --help and usage errors are localized too."""
+    value = "zh"
+    for index, arg in enumerate(argv):
+        if arg == "--lang" and index + 1 < len(argv):
+            value = argv[index + 1]
+        elif arg.startswith("--lang="):
+            value = arg.split("=", 1)[1]
+    return value
+
+
+def T(text: str) -> str:
+    """Translate display text. The Chinese source is the key and the fallback."""
+    return ENGLISH.get(text, text) if _language == "en" else text
+
+
+def localize(content: str) -> str:
+    """Translate whole comment lines only, so generated settings never differ by language."""
+    if _language != "en":
+        return content
+    result = []
+    for line in content.split("\n"):
+        body = line.lstrip()
+        result.append(line[:len(line) - len(body)] + T(body))
+    return "\n".join(result)
 
 
 class InstallerError(Exception):
@@ -89,10 +126,10 @@ class ValidationError(InstallerError):
 
 def validate_domain(value: str) -> str:
     if not isinstance(value, str) or not value or value != value.strip():
-        raise ValidationError("域名不能为空或包含首尾空白")
+        raise ValidationError(T("域名不能为空或包含首尾空白"))
     domain = value.lower()
     if not _DOMAIN_RE.fullmatch(domain):
-        raise ValidationError("域名格式无效，仅支持 ASCII 域名（如 sec.example.com），不支持协议、路径或端口")
+        raise ValidationError(T("域名格式无效，仅支持 ASCII 域名（如 sec.example.com），不支持协议、路径或端口"))
     return domain
 
 
@@ -100,19 +137,19 @@ def validate_email(value: str) -> str:
     if value is None or value == "":
         return ""
     if not isinstance(value, str) or value != value.strip() or len(value) > 254:
-        raise ValidationError("邮箱格式无效")
+        raise ValidationError(T("邮箱格式无效"))
     if "\r" in value or "\n" in value or not _EMAIL_RE.fullmatch(value):
-        raise ValidationError("邮箱格式无效")
+        raise ValidationError(T("邮箱格式无效"))
     return value
 
 
 def validate_ipv4(value: str, label: str = "IPv4 地址") -> str:
     if not isinstance(value, str) or not value or value != value.strip() or "%" in value:
-        raise ValidationError("%s 格式无效" % label)
+        raise ValidationError(T("%s 格式无效") % T(label))
     try:
         address = ipaddress.IPv4Address(value)
     except ValueError:
-        raise ValidationError("%s 必须是 IPv4 地址（不支持 IPv6）：%s" % (label, value)) from None
+        raise ValidationError(T("%s 必须是 IPv4 地址（不支持 IPv6）：%s") % (T(label), value)) from None
     return str(address)
 
 
@@ -136,26 +173,26 @@ def validate_single_private_ip(value: str, label: str, allow_loopback: bool) -> 
     text = validate_ipv4(value, label)
     address = ipaddress.IPv4Address(text)
     if not is_private_v4(address):
-        raise ValidationError("%s 必须是私网 IPv4，拒绝公网/未指定地址：%s" % (label, text))
+        raise ValidationError(T("%s 必须是私网 IPv4，拒绝公网/未指定地址：%s") % (label, text))
     if address.is_loopback and not allow_loopback:
-        raise ValidationError("%s 不能是回环地址：%s" % (label, text))
+        raise ValidationError(T("%s 不能是回环地址：%s") % (label, text))
     return text
 
 
 def validate_private_bind_ip(value: str, allow_loopback: bool) -> str:
-    return validate_single_private_ip(value, "Hub 监听地址", allow_loopback)
+    return validate_single_private_ip(value, T("Hub 监听地址"), allow_loopback)
 
 
 def validate_manual_bind_ip(value: str) -> str:
     hub_bind_ip = validate_private_bind_ip(value, allow_loopback=True)
     if ipaddress.IPv4Address(hub_bind_ip).is_loopback and hub_bind_ip != "127.0.0.1":
-        raise ValidationError("manual 模式仅支持 127.0.0.1 作为回环监听地址，拒绝其他回环地址：%s" % hub_bind_ip)
+        raise ValidationError(T("manual 模式仅支持 127.0.0.1 作为回环监听地址，拒绝其他回环地址：%s") % hub_bind_ip)
     return hub_bind_ip
 
 
 def validate_container_name(value: str) -> str:
     if not isinstance(value, str) or not _CONTAINER_RE.fullmatch(value):
-        raise ValidationError("容器名格式无效（仅允许字母、数字、点、下划线和连字符）")
+        raise ValidationError(T("容器名格式无效（仅允许字母、数字、点、下划线和连字符）"))
     return value
 
 
@@ -169,56 +206,56 @@ def ingress_network_name(project_name: str) -> str:
 
 def validate_trusted_proxies(value: str, allow_loopback: bool = True) -> str:
     if not isinstance(value, str) or not value.strip():
-        raise ValidationError("必须显式配置可信代理来源（逗号分隔的私网 IPv4 或 CIDR）")
+        raise ValidationError(T("必须显式配置可信代理来源（逗号分隔的私网 IPv4 或 CIDR）"))
     if value != value.strip() or "\n" in value or "\r" in value:
-        raise ValidationError("可信代理来源包含非法空白或换行")
+        raise ValidationError(T("可信代理来源包含非法空白或换行"))
     result: List[str] = []
     for raw in value.split(","):
         entry = raw.strip()
         if not entry or "%" in entry:
-            raise ValidationError("可信代理来源格式无效：%r" % raw)
+            raise ValidationError(T("可信代理来源格式无效：%r") % raw)
         try:
             network = ipaddress.ip_network(entry, strict=False)
         except ValueError:
-            raise ValidationError("可信代理来源格式无效：%s" % entry) from None
+            raise ValidationError(T("可信代理来源格式无效：%s") % entry) from None
         if network.version != 4:
-            raise ValidationError("可信代理来源仅支持 IPv4（DNS 仅使用 IPv4）：%s" % entry)
+            raise ValidationError(T("可信代理来源仅支持 IPv4（DNS 仅使用 IPv4）：%s") % entry)
         if not is_private_network_v4(network):
             raise ValidationError(
-                "可信代理来源必须是受限私网 IPv4/CIDR（禁止 0.0.0.0/0、公网或链路本地）：%s" % entry
+                T("可信代理来源必须是受限私网 IPv4/CIDR（禁止 0.0.0.0/0、公网或链路本地）：%s") % entry
             )
         if network.is_loopback and not allow_loopback:
-            raise ValidationError("该模式的可信代理来源不能是回环地址：%s" % entry)
+            raise ValidationError(T("该模式的可信代理来源不能是回环地址：%s") % entry)
         canonical = str(network)
         if canonical not in result:
             result.append(canonical)
     if not result:
-        raise ValidationError("可信代理来源不能为空")
+        raise ValidationError(T("可信代理来源不能为空"))
     return ",".join(result)
 
 
 def validate_project_name(value: str) -> str:
     if not isinstance(value, str) or not _PROJECT_RE.fullmatch(value):
-        raise ValidationError("项目名只能包含小写字母、数字、下划线和连字符，且以字母或数字开头")
+        raise ValidationError(T("项目名只能包含小写字母、数字、下划线和连字符，且以字母或数字开头"))
     return value
 
 
 def validate_network_name(value: str) -> str:
     if not isinstance(value, str) or not _NETWORK_RE.fullmatch(value):
-        raise ValidationError("Docker 网络名格式无效")
+        raise ValidationError(T("Docker 网络名格式无效"))
     if value.lower() in {"bridge", "host", "none", "default"}:
-        raise ValidationError("不能使用 Docker 内置网络（bridge/host/none/default），请使用独立网络名")
+        raise ValidationError(T("不能使用 Docker 内置网络（bridge/host/none/default），请使用独立网络名"))
     return value
 
 
 def validate_directory(value: str) -> str:
     if not isinstance(value, str) or not value or value != value.strip() or len(value) > 200:
-        raise ValidationError("安装目录格式无效（需要绝对路径，且不含空格或控制字符）")
+        raise ValidationError(T("安装目录格式无效（需要绝对路径，且不含空格或控制字符）"))
     if not value.startswith("/") or value == "/":
-        raise ValidationError("安装目录必须是绝对路径且不能是根目录")
+        raise ValidationError(T("安装目录必须是绝对路径且不能是根目录"))
     parts = value.split("/")[1:]
     if not parts or any(not part or part in (".", "..") or not _PATH_PART_RE.fullmatch(part) for part in parts):
-        raise ValidationError("安装目录包含非法路径片段：%s" % value)
+        raise ValidationError(T("安装目录包含非法路径片段：%s") % value)
     return "/" + "/".join(parts)
 
 
@@ -267,7 +304,7 @@ def run_command(
     cwd: Optional[str] = None,
 ) -> subprocess.CompletedProcess:
     if not isinstance(args, (list, tuple)) or not args or not all(isinstance(a, str) for a in args):
-        raise InstallerError("内部错误：命令必须以参数列表传递")
+        raise InstallerError(T("内部错误：命令必须以参数列表传递"))
     try:
         return subprocess.run(
             list(args),
@@ -281,9 +318,9 @@ def run_command(
             check=False,
         )
     except subprocess.TimeoutExpired:
-        raise InstallerError("命令执行超时：%s" % command_display(args[:4]))
+        raise InstallerError(T("命令执行超时：%s") % command_display(args[:4]))
     except OSError as exc:
-        raise InstallerError("无法执行命令 %s：%s" % (args[0], exc))
+        raise InstallerError(T("无法执行命令 %s：%s") % (args[0], exc))
 
 
 def run_checked(
@@ -296,9 +333,9 @@ def run_checked(
     proc = run_command(args, env=env, timeout=timeout, cwd=cwd)
     if proc.returncode != 0:
         detail = safe_text(proc.stderr or proc.stdout or "")
-        prefix = "%s失败" % (action or "命令执行")
-        raise InstallerError("%s（退出码 %s）：%s%s" % (
-            prefix, proc.returncode, command_display(args[:6]), ("；" + detail) if detail else ""
+        prefix = T("%s失败") % (action or T("命令执行"))
+        raise InstallerError(T("%s（退出码 %s）：%s%s") % (
+            prefix, proc.returncode, command_display(args[:6]), (T("；") + detail) if detail else ""
         ))
     return proc
 
@@ -345,7 +382,7 @@ SECWATCH_LOGIN_GLOBAL_MAX_FAILURES=60
 
 SECWATCH_MASK_NODE_IP=true
 SECWATCH_OFFLINE_SECONDS=90
-TZ=Asia/Shanghai
+TZ={timezone}
 SECWATCH_DAILY_TRAFFIC_ALERT_GB=100
 SECWATCH_RETENTION_HIGH_DAYS=30
 SECWATCH_RETENTION_MEDIUM_DAYS=14
@@ -364,12 +401,13 @@ SECWATCH_NOTIFY_COOLDOWN_SECONDS=300
 
 
 def render_env(spec: "DeploymentSpec") -> str:
-    text = ENV_TEMPLATE.format(
+    text = localize(ENV_TEMPLATE).format(
         admin_user="admin",
         bind_addr=spec.hub_bind_ip,
         bind_port=str(HUB_PORT),
         geoip_enabled="true" if spec.geoip_enabled else "false",
         trusted_proxies=spec.trusted_proxies,
+        timezone=spec.timezone,
     )
     if spec.mode == "caddy":
         # Caddy 与 Hub 共享网络命名空间，容器内只监听回环，避免依赖共享网段即可访问。
@@ -422,7 +460,7 @@ def render_compose(spec: "DeploymentSpec") -> str:
     env_file:
       - .env
     environment:
-      - TZ=${TZ:-Asia/Shanghai}
+      - TZ=${TZ:-%s}
 %s%s    read_only: true
     tmpfs:
       - /tmp:size=32m,noexec,nosuid,nodev
@@ -432,10 +470,10 @@ def render_compose(spec: "DeploymentSpec") -> str:
       - no-new-privileges:true
     volumes:
       - ./data:/data
-""" % (HUB_IMAGE, HUB_CONTAINER, ports_block, networks_block)
+""" % (HUB_IMAGE, HUB_CONTAINER, spec.timezone, ports_block, networks_block)
 
     if spec.mode != "caddy":
-        return "services:\n" + hub + top_networks
+        return localize("services:\n" + hub + top_networks)
 
     caddy = """  secwatch-caddy:
     image: %s
@@ -446,7 +484,7 @@ def render_compose(spec: "DeploymentSpec") -> str:
     depends_on:
       - secwatch-hub
     environment:
-      - TZ=${TZ:-Asia/Shanghai}
+      - TZ=${TZ:-%s}
     read_only: true
     tmpfs:
       - /tmp:size=32m,noexec,nosuid,nodev
@@ -462,8 +500,8 @@ def render_compose(spec: "DeploymentSpec") -> str:
       - caddy_data:/data
 volumes:
   caddy_data:
-""" % (CADDY_IMAGE, CADDY_CONTAINER)
-    return "services:\n" + hub + caddy
+""" % (CADDY_IMAGE, CADDY_CONTAINER, spec.timezone)
+    return localize("services:\n" + hub + caddy)
 
 
 def render_caddyfile(domain: str, email: str) -> str:
@@ -487,7 +525,7 @@ def render_caddyfile(domain: str, email: str) -> str:
         "}",
         "",
     ])
-    return "\n".join(lines)
+    return localize("\n".join(lines))
 
 
 def render_nginx_snippet(domain: str, upstream_host: str) -> str:
@@ -495,7 +533,7 @@ def render_nginx_snippet(domain: str, upstream_host: str) -> str:
         upstream = "http://127.0.0.1:8780"
     else:
         upstream = "http://%s:8780" % upstream_host
-    return """# Generated by SecWatch install-hub — 独立站点片段，不会自动修改/重载现有 Nginx。
+    return localize("""# Generated by SecWatch install-hub — 独立站点片段，不会自动修改/重载现有 Nginx。
 # 请自行放入 Nginx include 目录、准备域名证书并执行 nginx -t && systemctl reload nginx。
 server {
     listen 80;
@@ -524,7 +562,7 @@ server {
         proxy_read_timeout 3600s;
     }
 }
-""".replace("__DOMAIN__", domain).replace("__UPSTREAM__", upstream)
+""".replace("__DOMAIN__", domain).replace("__UPSTREAM__", upstream))
 
 
 def render_host_caddy_snippet(domain: str, upstream_host: str) -> str:
@@ -532,7 +570,7 @@ def render_host_caddy_snippet(domain: str, upstream_host: str) -> str:
         upstream = "127.0.0.1:8780"
     else:
         upstream = "%s:8780" % upstream_host
-    return """# Generated by SecWatch install-hub — 独立站点片段，不会自动修改/重载现有 Caddy。
+    return localize("""# Generated by SecWatch install-hub — 独立站点片段，不会自动修改/重载现有 Caddy。
 # 请在现有 Caddyfile 中 import 本文件后自行执行 caddy validate 并重载服务。
 __DOMAIN__ {
     encode zstd gzip
@@ -548,84 +586,84 @@ __DOMAIN__ {
         flush_interval -1
     }
 }
-""".replace("__DOMAIN__", domain).replace("__UPSTREAM__", upstream)
+""".replace("__DOMAIN__", domain).replace("__UPSTREAM__", upstream))
 
 
 def render_npm_advanced_snippet() -> str:
-    return """# Nginx Proxy Manager -> Edit Proxy Host -> Advanced 标签页粘贴以下内容
+    return localize("""# Nginx Proxy Manager -> Edit Proxy Host -> Advanced 标签页粘贴以下内容
 # 作用：关闭响应缓冲与缓存，保障 /api/stream SSE 实时事件流不断连、不延迟
 proxy_buffering off;
 proxy_cache off;
 proxy_read_timeout 3600s;
 proxy_http_version 1.1;
 proxy_set_header Connection "";
-"""
+""")
 
 
 def render_proxy_readme(spec: "DeploymentSpec", proxy_files: Sequence[str]) -> str:
     header = [
-        "SecWatch Hub 反向代理说明（由 install-hub 生成）",
-        "域名: %s" % spec.domain,
-        "模式: %s（%s）" % (spec.mode, MODE_LABELS[spec.mode]),
-        "Hub 地址（容器/主机侧）: %s:%s" % (spec.hub_bind_ip, HUB_PORT),
+        T("SecWatch Hub 反向代理说明（由 install-hub 生成）"),
+        T("域名: %s") % spec.domain,
+        T("模式: %s（%s）") % (spec.mode, T(MODE_LABELS[spec.mode])),
+        T("Hub 地址（容器/主机侧）: %s:%s") % (spec.hub_bind_ip, HUB_PORT),
         "SECWATCH_TRUSTED_PROXIES=%s" % spec.trusted_proxies,
-        "注意: 安装器不会自动修改或重载现有代理服务，以下步骤需你确认后手动执行。",
+        T("注意: 安装器不会自动修改或重载现有代理服务，以下步骤需你确认后手动执行。"),
         "",
     ]
     steps: List[str] = []
     if spec.mode == "nginx":
         steps = [
-            "1. 准备域名证书（如 /etc/letsencrypt/live/%s/fullchain.pem 与 privkey.pem），或修改片段中的证书路径。" % spec.domain,
-            "2. 将 %s/proxy/secwatch-hub.nginx.conf 复制到现有 Nginx 的 include 目录（如 /etc/nginx/conf.d/secwatch-hub.conf）。" % spec.directory,
-            "3. 先执行 nginx -t 验证，再自行重载 Nginx（如 systemctl reload nginx）。",
-            "4. 确认 DNS A 记录指向本机公网 IPv4，并且 80/443 仅由可信入口开放。",
-            "5. 本机回环映射的可信来源由独立 Docker bridge %s 的网关 /32 自动确定（%s）。" % (spec.ingress_network, spec.trusted_proxies),
-            "6. 完成后执行: %s --check --dir %s" % (INSTALL_CMD, spec.directory),
+            T("1. 准备域名证书（如 /etc/letsencrypt/live/%s/fullchain.pem 与 privkey.pem），或修改片段中的证书路径。") % spec.domain,
+            T("2. 将 %s/proxy/secwatch-hub.nginx.conf 复制到现有 Nginx 的 include 目录（如 /etc/nginx/conf.d/secwatch-hub.conf）。") % spec.directory,
+            T("3. 先执行 nginx -t 验证，再自行重载 Nginx（如 systemctl reload nginx）。"),
+            T("4. 确认 DNS A 记录指向本机公网 IPv4，并且 80/443 仅由可信入口开放。"),
+            T("5. 本机回环映射的可信来源由独立 Docker bridge %s 的网关 /32 自动确定（%s）。") % (spec.ingress_network, spec.trusted_proxies),
+            T("6. 完成后执行: %s --check --dir %s") % (INSTALL_CMD, spec.directory),
         ]
     elif spec.mode == "host-caddy":
         steps = [
-            "1. 将 %s/proxy/secwatch-hub.caddy 单独复制到 Caddy 进程可读的位置（如 /etc/caddy/secwatch-hub.caddy，按需设为 root:caddy 0640）。" % spec.directory,
-            "2. 在现有 Caddyfile 中 import 该副本（例如 import /etc/caddy/secwatch-hub.caddy），不要直接 import %s 下 0700 目录内的原文件。" % spec.directory,
-            "3. 禁止放宽 %s 及其 proxy 子目录的 0700/0700 权限；先执行 caddy validate，再自行重载 Caddy。" % spec.directory,
-            "4. 确认 DNS A 记录指向本机公网 IPv4，并且 80/443 可达。",
-            "5. 本机回环映射的可信来源由独立 Docker bridge %s 的网关 /32 自动确定（%s）。" % (spec.ingress_network, spec.trusted_proxies),
-            "6. 完成后执行: %s --check --dir %s" % (INSTALL_CMD, spec.directory),
+            T("1. 将 %s/proxy/secwatch-hub.caddy 单独复制到 Caddy 进程可读的位置（如 /etc/caddy/secwatch-hub.caddy，按需设为 root:caddy 0640）。") % spec.directory,
+            T("2. 在现有 Caddyfile 中 import 该副本（例如 import /etc/caddy/secwatch-hub.caddy），不要直接 import %s 下 0700 目录内的原文件。") % spec.directory,
+            T("3. 禁止放宽 %s 及其 proxy 子目录的 0700/0700 权限；先执行 caddy validate，再自行重载 Caddy。") % spec.directory,
+            T("4. 确认 DNS A 记录指向本机公网 IPv4，并且 80/443 可达。"),
+            T("5. 本机回环映射的可信来源由独立 Docker bridge %s 的网关 /32 自动确定（%s）。") % (spec.ingress_network, spec.trusted_proxies),
+            T("6. 完成后执行: %s --check --dir %s") % (INSTALL_CMD, spec.directory),
         ]
     elif spec.mode == "npm-same":
         steps = [
-            "1. 本部署未向宿主机发布 8780；Hub 加入现有 Docker 网络 %s，只信任 NPM 容器在该网络上的单个 IP: %s（容器 %s）。" % (
+            T("1. 本部署未向宿主机发布 8780；Hub 加入现有 Docker 网络 %s，只信任 NPM 容器在该网络上的单个 IP: %s（容器 %s）。") % (
                 spec.npm_network, spec.trusted_proxies, spec.npm_container or "auto"),
-            "2. 安装器不会创建空网并信任整段；若需调整来源，请先确保 NPM 已接入该网络，再用 --npm-container 或 --npm-ip 指定。",
-            "3. 在 NPM 新建 Proxy Host: 域名 %s -> 主机 secwatch-hub，端口 8780（两者需在同一 Docker 网络）。" % spec.domain,
-            "4. 启用 Websockets Support 与 Force SSL/证书；在 Advanced 粘贴复制后的 Proxy Host 配置内容（参考 %s/proxy/secwatch-hub.npm-advanced.conf）。" % spec.directory,
-            "5. 不要将 Hub 端口映射到 0.0.0.0，也不要把可信来源放宽为整个网段、0.0.0.0/0 或公网地址。",
-            "6. 完成后执行: %s --check --dir %s" % (INSTALL_CMD, spec.directory),
+            T("2. 安装器不会创建空网并信任整段；若需调整来源，请先确保 NPM 已接入该网络，再用 --npm-container 或 --npm-ip 指定。"),
+            T("3. 在 NPM 新建 Proxy Host: 域名 %s -> 主机 secwatch-hub，端口 8780（两者需在同一 Docker 网络）。") % spec.domain,
+            T("4. 启用 Websockets Support 与 Force SSL/证书；在 Advanced 粘贴复制后的 Proxy Host 配置内容（参考 %s/proxy/secwatch-hub.npm-advanced.conf）。") % spec.directory,
+            T("5. 不要将 Hub 端口映射到 0.0.0.0，也不要把可信来源放宽为整个网段、0.0.0.0/0 或公网地址。"),
+            T("6. 完成后执行: %s --check --dir %s") % (INSTALL_CMD, spec.directory),
         ]
     elif spec.mode == "npm-remote":
         steps = [
-            "1. 在 NPM（异机）新建 Proxy Host: 域名 %s -> 主机 %s，端口 8780。" % (spec.domain, spec.hub_bind_ip),
-            "2. 启用 Websockets Support 与 Force SSL/证书；在 Advanced 粘贴 proxy/secwatch-hub.npm-advanced.conf 的内容。",
-            "3. 云安全组/防火墙仅允许 NPM 可信来源（%s）访问本机 %s:8780，禁止对公网开放 8780。" % (spec.trusted_proxies, spec.hub_bind_ip),
-            "4. 域名 A 记录指向异机入口（NPM 主机）公网 IPv4，不是主控机；严格校验入口 IP 请安装时传 --expected-ip。",
-            "5. 完成后执行: %s --check --dir %s" % (INSTALL_CMD, spec.directory),
+            T("1. 在 NPM（异机）新建 Proxy Host: 域名 %s -> 主机 %s，端口 8780。") % (spec.domain, spec.hub_bind_ip),
+            T("2. 启用 Websockets Support 与 Force SSL/证书；在 Advanced 粘贴 proxy/secwatch-hub.npm-advanced.conf 的内容。"),
+            T("3. 云安全组/防火墙仅允许 NPM 可信来源（%s）访问本机 %s:8780，禁止对公网开放 8780。") % (spec.trusted_proxies, spec.hub_bind_ip),
+            T("4. 域名 A 记录指向异机入口（NPM 主机）公网 IPv4，不是主控机；严格校验入口 IP 请安装时传 --expected-ip。"),
+            T("5. 完成后执行: %s --check --dir %s") % (INSTALL_CMD, spec.directory),
         ]
     elif spec.mode == "manual":
         loop_note = (
-            "本机回环映射已由独立 Docker bridge %s 的网关 /32 自动确定可信来源: %s。" % (spec.ingress_network, spec.trusted_proxies)
+            T("本机回环映射已由独立 Docker bridge %s 的网关 /32 自动确定可信来源: %s。") % (spec.ingress_network, spec.trusted_proxies)
             if spec.ingress_network else
-            "可信代理来源限定为反代实际 IP/CIDR: %s；禁止 0.0.0.0/0 与外部公网网段。" % spec.trusted_proxies
+            T("可信代理来源限定为反代实际 IP/CIDR: %s；禁止 0.0.0.0/0 与外部公网网段。") % spec.trusted_proxies
         )
         steps = [
-            "1. 将 HTTPS 域名 %s 反向代理到 http://%s:8780。" % (spec.domain, spec.hub_bind_ip),
-            "2. 在反代上配置有效证书、HTTP->HTTPS 跳转，并传递 Host / X-Real-IP / X-Forwarded-For / X-Forwarded-Proto。",
-            "3. 关闭响应缓冲与缓存（SSE: proxy_buffering off; proxy_cache off; proxy_read_timeout 3600s;）。",
+            T("1. 将 HTTPS 域名 %s 反向代理到 http://%s:8780。") % (spec.domain, spec.hub_bind_ip),
+            T("2. 在反代上配置有效证书、HTTP->HTTPS 跳转，并传递 Host / X-Real-IP / X-Forwarded-For / X-Forwarded-Proto。"),
+            T("3. 关闭响应缓冲与缓存（SSE: proxy_buffering off; proxy_cache off; proxy_read_timeout 3600s;）。"),
             "4. %s" % loop_note,
-            "5. 如需复用同目录片段，请复制到反代进程可读位置；不要放宽 %s 的 0700 权限。防火墙仅允许可信反代访问 8780。" % spec.directory,
-            "6. 完成后执行: %s --check --dir %s" % (INSTALL_CMD, spec.directory),
+            T("5. 如需复用同目录片段，请复制到反代进程可读位置；不要放宽 %s 的 0700 权限。防火墙仅允许可信反代访问 8780。") % spec.directory,
+            T("6. 完成后执行: %s --check --dir %s") % (INSTALL_CMD, spec.directory),
         ]
     else:
-        steps = ["Caddy 独立容器自动处理 HTTPS 与证书，无需手动代理配置。"]
-    files = ["生成的文件:"] + ["  - proxy/%s" % name for name in proxy_files]
+        steps = [T("Caddy 独立容器自动处理 HTTPS 与证书，无需手动代理配置。")]
+    files = [T("生成的文件:")] + ["  - proxy/%s" % name for name in proxy_files]
     return "\n".join(header + steps + [""] + files + [""])
 
 
@@ -661,6 +699,8 @@ class DeploymentSpec:
     npm_ip: Optional[str] = None
     npm_container: Optional[str] = None
     geoip_enabled: bool = True
+    timezone: str = DEFAULT_TIMEZONE
+    timezone_detected: bool = True
 
 
 def read_os_release(path: str = "/etc/os-release") -> Dict[str, str]:
@@ -680,6 +720,24 @@ def read_os_release(path: str = "/etc/os-release") -> Dict[str, str]:
     except OSError:
         return {}
     return values
+
+
+def detect_timezone(localtime: str = "/etc/localtime", timezone_file: str = "/etc/timezone") -> Optional[str]:
+    """Return the server's IANA timezone, or None when no usable name can be read."""
+    root = os.path.realpath(ZONEINFO_DIR)
+    candidates = [localtime] if os.path.islink(localtime) else []
+    try:
+        with open(timezone_file, "r", encoding="ascii") as handle:
+            candidates.append(os.path.join(root, handle.read(100).strip()))
+    except (OSError, UnicodeDecodeError):
+        pass
+    for candidate in candidates:
+        # Resolve legacy aliases such as US/Pacific, which slim images may not ship.
+        path = os.path.realpath(candidate)
+        name = os.path.relpath(path, root)
+        if os.path.isfile(path) and _TIMEZONE_RE.fullmatch(name):
+            return name
+    return None
 
 
 def detect_arch() -> str:
@@ -716,7 +774,7 @@ def detect_primary_ipv4() -> Optional[str]:
         sock.settimeout(0.5)
         sock.connect(("1.1.1.1", 80))
         address = sock.getsockname()[0]
-        return validate_ipv4(address, "本机 IPv4")
+        return validate_ipv4(address, T("本机 IPv4"))
     except Exception:
         return None
     finally:
@@ -854,13 +912,13 @@ def _raw_network_inspect(network_name: str) -> Optional[Dict[str, Any]]:
         detail = (proc.stderr or proc.stdout or "").lower()
         if "no such" in detail or "not found" in detail:
             return None
-        raise InstallerError("读取 Docker 网络 %s 失败：%s" % (network_name, safe_text(proc.stderr or proc.stdout)))
+        raise InstallerError(T("读取 Docker 网络 %s 失败：%s") % (network_name, safe_text(proc.stderr or proc.stdout)))
     try:
         payload = json.loads(proc.stdout)
     except (TypeError, ValueError):
-        raise InstallerError("Docker 网络 %s 返回了无法解析的信息" % network_name) from None
+        raise InstallerError(T("Docker 网络 %s 返回了无法解析的信息") % network_name) from None
     if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
-        raise InstallerError("Docker 网络 %s 信息为空" % network_name)
+        raise InstallerError(T("Docker 网络 %s 信息为空") % network_name)
     return payload[0]
 
 
@@ -874,7 +932,7 @@ def inspect_network_details(network_name: str) -> Optional[Dict[str, Any]]:
         return None
     driver = str(entry.get("Driver") or "")
     if not driver or driver in ("host", "null", "none"):
-        raise InstallerError("Docker 网络 %s 使用 %s 驱动，不能作为受限代理网络" % (network_name, driver or "unknown"))
+        raise InstallerError(T("Docker 网络 %s 使用 %s 驱动，不能作为受限代理网络") % (network_name, driver or "unknown"))
     ipam = entry.get("IPAM") if isinstance(entry.get("IPAM"), dict) else {}
     configs = ipam.get("Config") if isinstance(ipam.get("Config"), list) else []
     subnets: List[str] = []
@@ -888,12 +946,12 @@ def inspect_network_details(network_name: str) -> Optional[Dict[str, Any]]:
             try:
                 network = ipaddress.ip_network(raw, strict=False)
             except ValueError:
-                raise InstallerError("Docker 网络 %s 的子网格式无效：%s" % (network_name, raw)) from None
+                raise InstallerError(T("Docker 网络 %s 的子网格式无效：%s") % (network_name, raw)) from None
             if network.version == 4:
                 try:
                     canonical = validate_trusted_proxies(str(network), allow_loopback=True)
                 except ValidationError as exc:
-                    raise InstallerError("Docker 网络 %s 的子网不可作为受限可信来源：%s" % (network_name, exc)) from None
+                    raise InstallerError(T("Docker 网络 %s 的子网不可作为受限可信来源：%s") % (network_name, exc)) from None
                 for item in canonical.split(","):
                     if item not in subnets:
                         subnets.append(item)
@@ -901,16 +959,16 @@ def inspect_network_details(network_name: str) -> Optional[Dict[str, Any]]:
         raw_gateway = config.get("Gateway")
         if raw_gateway and isinstance(raw_gateway, str):
             try:
-                gateway = validate_single_private_ip(raw_gateway, "Docker 网络网关", allow_loopback=False)
+                gateway = validate_single_private_ip(raw_gateway, T("Docker 网络网关"), allow_loopback=False)
             except ValidationError as exc:
-                raise InstallerError("Docker 网络 %s 的网关不可用：%s" % (network_name, exc)) from None
+                raise InstallerError(T("Docker 网络 %s 的网关不可用：%s") % (network_name, exc)) from None
             if gateway not in gateways:
                 gateways.append(gateway)
     if not subnets:
-        raise InstallerError("Docker 网络 %s 没有可用的私有 IPv4 子网" % network_name)
+        raise InstallerError(T("Docker 网络 %s 没有可用的私有 IPv4 子网") % network_name)
     for gateway in gateways:
         if not any(ipaddress.IPv4Address(gateway) in net for net in subnet_networks):
-            raise InstallerError("Docker 网络 %s 的网关 %s 不在其私有 IPv4 子网内" % (network_name, gateway))
+            raise InstallerError(T("Docker 网络 %s 的网关 %s 不在其私有 IPv4 子网内") % (network_name, gateway))
     endpoints: Dict[str, str] = {}
     containers_raw = entry.get("Containers") if isinstance(entry.get("Containers"), dict) else {}
     for container_id, raw_endpoint in containers_raw.items():
@@ -921,7 +979,7 @@ def inspect_network_details(network_name: str) -> Optional[Dict[str, Any]]:
             continue
         ip_text = raw_ip.split("/")[0]
         try:
-            ip = validate_single_private_ip(ip_text, "容器网络地址", allow_loopback=False)
+            ip = validate_single_private_ip(ip_text, T("容器网络地址"), allow_loopback=False)
         except ValidationError:
             continue
         if not any(ipaddress.IPv4Address(ip) in net for net in subnet_networks):
@@ -940,20 +998,20 @@ def inspect_container_network_ip(container_name: str, network_name: str) -> str:
     proc = docker_query(["inspect", container_name], timeout=20)
     if proc.returncode != 0:
         detail = safe_text(proc.stderr or proc.stdout or "")
-        raise ValidationError("无法读取容器 %s：%s" % (container_name, detail))
+        raise ValidationError(T("无法读取容器 %s：%s") % (container_name, detail))
     try:
         payload = json.loads(proc.stdout)
     except (TypeError, ValueError):
-        raise ValidationError("容器 %s 返回了无法解析的信息" % container_name) from None
+        raise ValidationError(T("容器 %s 返回了无法解析的信息") % container_name) from None
     if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
-        raise ValidationError("容器 %s 信息为空" % container_name)
+        raise ValidationError(T("容器 %s 信息为空") % container_name)
     entry = payload[0]
     network_settings = entry.get("NetworkSettings") if isinstance(entry.get("NetworkSettings"), dict) else {}
     networks = network_settings.get("Networks") if isinstance(network_settings.get("Networks"), dict) else {}
     endpoint = networks.get(network_name)
     if not isinstance(endpoint, dict) or not endpoint.get("IPAddress"):
-        raise ValidationError("容器 %s 未连接到 Docker 网络 %s" % (container_name, network_name))
-    return validate_single_private_ip(str(endpoint["IPAddress"]), "NPM 容器地址", allow_loopback=False)
+        raise ValidationError(T("容器 %s 未连接到 Docker 网络 %s") % (container_name, network_name))
+    return validate_single_private_ip(str(endpoint["IPAddress"]), T("NPM 容器地址"), allow_loopback=False)
 
 
 def resolve_npm_same_source(
@@ -965,54 +1023,54 @@ def resolve_npm_same_source(
     details = details if details is not None else inspect_network_details(network_name)
     if details is None:
         raise ValidationError(
-            "Docker 网络 %s 不存在；安装器不会创建空网后信任整段，请先让 NPM 接入现有网络再重试" % network_name
+            T("Docker 网络 %s 不存在；安装器不会创建空网后信任整段，请先让 NPM 接入现有网络再重试") % network_name
         )
     if details["driver"] not in ("bridge", "overlay"):
-        raise ValidationError("NPM 共享网络 %s 驱动为 %s，请使用隔离的 bridge 网络" % (network_name, details["driver"]))
+        raise ValidationError(T("NPM 共享网络 %s 驱动为 %s，请使用隔离的 bridge 网络") % (network_name, details["driver"]))
     subnet_networks = [ipaddress.IPv4Network(item) for item in details["subnets"]]
     endpoints = details["endpoints"]
     chosen_container = ""
     if npm_container:
         name = validate_container_name(npm_container)
         inspected_ip = inspect_container_network_ip(name, network_name)
-        if npm_ip and validate_single_private_ip(npm_ip, "NPM 来源 IP", allow_loopback=False) != inspected_ip:
-            raise ValidationError("--npm-ip 与 --npm-container 在网络 %s 上的地址不一致" % network_name)
+        if npm_ip and validate_single_private_ip(npm_ip, T("NPM 来源 IP"), allow_loopback=False) != inspected_ip:
+            raise ValidationError(T("--npm-ip 与 --npm-container 在网络 %s 上的地址不一致") % network_name)
         if inspected_ip not in endpoints.values():
-            raise ValidationError("容器 %s 的地址 %s 未出现在网络 %s 的连接列表中" % (name, inspected_ip, network_name))
+            raise ValidationError(T("容器 %s 的地址 %s 未出现在网络 %s 的连接列表中") % (name, inspected_ip, network_name))
         ip = inspected_ip
         chosen_container = name
     elif npm_ip:
-        ip = validate_single_private_ip(npm_ip, "NPM 来源 IP", allow_loopback=False)
+        ip = validate_single_private_ip(npm_ip, T("NPM 来源 IP"), allow_loopback=False)
         matches = sorted(name for name, value in endpoints.items() if value == ip)
         if not matches:
             raise ValidationError(
-                "--npm-ip %s 不是网络 %s 上已连接容器的地址；请先将 NPM 接入该网络" % (ip, network_name)
+                T("--npm-ip %s 不是网络 %s 上已连接容器的地址；请先将 NPM 接入该网络") % (ip, network_name)
             )
         chosen_container = matches[0]
     else:
         if not endpoints:
             raise ValidationError(
-                "Docker 网络 %s 中没有已连接的 NPM 容器；请先接入 NPM，并用 --npm-container 或 --npm-ip 指定来源"
+                T("Docker 网络 %s 中没有已连接的 NPM 容器；请先接入 NPM，并用 --npm-container 或 --npm-ip 指定来源")
                 % network_name
             )
         unique_ips = sorted(set(endpoints.values()))
         if len(unique_ips) != 1:
             raise ValidationError(
-                "Docker 网络 %s 连接了多个容器/地址（%s）；请用 --npm-container 或 --npm-ip 明确指定 NPM 单个来源"
+                T("Docker 网络 %s 连接了多个容器/地址（%s）；请用 --npm-container 或 --npm-ip 明确指定 NPM 单个来源")
                 % (network_name, ", ".join("%s=%s" % (name, endpoints[name]) for name in sorted(endpoints)))
             )
         ip = unique_ips[0]
         chosen_container = sorted(endpoints.keys())[0]
     address = ipaddress.IPv4Address(ip)
     if not any(address in net for net in subnet_networks):
-        raise ValidationError("NPM 来源 IP %s 不属于 Docker 网络 %s 的私有 IPv4 子网" % (ip, network_name))
-    validate_single_private_ip(ip, "NPM 来源 IP", allow_loopback=False)
+        raise ValidationError(T("NPM 来源 IP %s 不属于 Docker 网络 %s 的私有 IPv4 子网") % (ip, network_name))
+    validate_single_private_ip(ip, T("NPM 来源 IP"), allow_loopback=False)
     return "%s/32" % ip, ip, chosen_container
 
 
 def create_ingress_network(network_name: str) -> str:
     if docker_network_exists(network_name):
-        raise InstallerError("Docker 网络 %s 已存在，拒绝复用旧网络；请更换 --project-name 或人工确认后处理" % network_name)
+        raise InstallerError(T("Docker 网络 %s 已存在，拒绝复用旧网络；请更换 --project-name 或人工确认后处理") % network_name)
     run_docker(
         [
             "network", "create", "--driver", "bridge",
@@ -1021,16 +1079,16 @@ def create_ingress_network(network_name: str) -> str:
             network_name,
         ],
         timeout=60,
-        action="创建独立入口 Docker 网络",
+        action=T("创建独立入口 Docker 网络"),
     )
     details = inspect_network_details(network_name)
     if details is None:
-        raise InstallerError("独立 Docker 网络 %s 创建后仍无法读取，请手工检查" % network_name)
+        raise InstallerError(T("独立 Docker 网络 %s 创建后仍无法读取，请手工检查") % network_name)
     if details["driver"] != "bridge":
-        raise InstallerError("独立入口网络 %s 驱动不是 bridge，拒绝继续" % network_name)
+        raise InstallerError(T("独立入口网络 %s 驱动不是 bridge，拒绝继续") % network_name)
     gateways = details["gateways"]
     if not gateways:
-        raise InstallerError("独立 Docker 网络 %s 未返回网关地址，无法确定可信来源" % network_name)
+        raise InstallerError(T("独立 Docker 网络 %s 未返回网关地址，无法确定可信来源") % network_name)
     return validate_trusted_proxies(",".join("%s/32" % gateway for gateway in gateways), allow_loopback=False)
 
 
@@ -1052,12 +1110,12 @@ def default_mode(probe: Dict[str, Any]) -> Optional[str]:
 
 def build_spec(args: argparse.Namespace, mode: str, probe: Dict[str, Any]) -> DeploymentSpec:
     if mode not in MODES:
-        raise ValidationError("不支持的模式：%s" % mode)
+        raise ValidationError(T("不支持的模式：%s") % mode)
     domain = validate_domain(args.domain)
     directory = validate_directory(args.dir)
     project = validate_project_name(args.project_name)
     email = validate_email(args.email or "")
-    expected_ip = validate_ipv4(args.expected_ip, "预期公网 IP") if args.expected_ip else None
+    expected_ip = validate_ipv4(args.expected_ip, T("预期公网 IP")) if args.expected_ip else None
     npm_network: Optional[str] = None
     network_exists = False
     ingress_network: Optional[str] = None
@@ -1066,9 +1124,9 @@ def build_spec(args: argparse.Namespace, mode: str, probe: Dict[str, Any]) -> De
 
     if mode in ("caddy", "nginx", "host-caddy"):
         if args.trusted_proxies:
-            raise ValidationError("该模式自动推导可信代理来源，无需传入 --trusted-proxies")
+            raise ValidationError(T("该模式自动推导可信代理来源，无需传入 --trusted-proxies"))
         if args.hub_bind_ip and args.hub_bind_ip != "127.0.0.1":
-            raise ValidationError("该模式固定使用 127.0.0.1，不能指定其他 --hub-bind-ip")
+            raise ValidationError(T("该模式固定使用 127.0.0.1，不能指定其他 --hub-bind-ip"))
         hub_bind_ip = "127.0.0.1"
         if mode == "caddy":
             trusted_proxies = "127.0.0.1/32"
@@ -1080,7 +1138,7 @@ def build_spec(args: argparse.Namespace, mode: str, probe: Dict[str, Any]) -> De
         hub_bind_ip = "127.0.0.1"
         trusted_proxies = ""
         if args.npm_ip:
-            npm_ip = validate_single_private_ip(args.npm_ip, "NPM 来源 IP", allow_loopback=False)
+            npm_ip = validate_single_private_ip(args.npm_ip, T("NPM 来源 IP"), allow_loopback=False)
         if args.npm_container:
             npm_container = validate_container_name(args.npm_container)
         if probe["docker"]["daemon_ok"]:
@@ -1091,26 +1149,27 @@ def build_spec(args: argparse.Namespace, mode: str, probe: Dict[str, Any]) -> De
             network_exists = True
     elif mode == "npm-remote":
         if not args.hub_bind_ip:
-            raise ValidationError("npm-remote 模式必须指定 --hub-bind-ip（主控机私网 IPv4）")
+            raise ValidationError(T("npm-remote 模式必须指定 --hub-bind-ip（主控机私网 IPv4）"))
         hub_bind_ip = validate_private_bind_ip(args.hub_bind_ip, allow_loopback=False)
         if not args.trusted_proxies:
-            raise ValidationError("npm-remote 模式必须显式指定 --trusted-proxies（异机 NPM 的私网 IP/CIDR）")
+            raise ValidationError(T("npm-remote 模式必须显式指定 --trusted-proxies（异机 NPM 的私网 IP/CIDR）"))
         trusted_proxies = validate_trusted_proxies(args.trusted_proxies, allow_loopback=False)
     else:  # manual
         hub_bind_ip = validate_manual_bind_ip(args.hub_bind_ip or "127.0.0.1")
         if hub_bind_ip == "127.0.0.1":
             if args.trusted_proxies:
                 raise ValidationError(
-                    "manual 本机回环模式由安装器创建独立 Docker bridge 并自动信任网关 /32，"
-                    "不能手动指定 --trusted-proxies"
+                    T("manual 本机回环模式由安装器创建独立 Docker bridge 并自动信任网关 /32，"
+                    "不能手动指定 --trusted-proxies")
                 )
             ingress_network = ingress_network_name(project)
             trusted_proxies = ""
         else:
             if not args.trusted_proxies:
-                raise ValidationError("manual 模式绑定非回环地址时必须显式指定 --trusted-proxies")
+                raise ValidationError(T("manual 模式绑定非回环地址时必须显式指定 --trusted-proxies"))
             trusted_proxies = validate_trusted_proxies(args.trusted_proxies, allow_loopback=True)
 
+    server_timezone = detect_timezone() if _language == "en" else DEFAULT_TIMEZONE
     return DeploymentSpec(
         domain=domain,
         mode=mode,
@@ -1126,6 +1185,8 @@ def build_spec(args: argparse.Namespace, mode: str, probe: Dict[str, Any]) -> De
         npm_ip=npm_ip,
         npm_container=npm_container,
         geoip_enabled=not args.no_geoip,
+        timezone=server_timezone or "UTC",
+        timezone_detected=bool(server_timezone),
     )
 
 
@@ -1135,34 +1196,34 @@ def check_dns(domain: str, expected_ip: Optional[str], compare_local: bool = Tru
     warnings: List[str] = []
     addresses = resolve_ipv4(domain)
     if not addresses:
-        blockers.append("域名 %s 未解析到 IPv4 A 记录（仅检查 IPv4，请先配置 A 记录并等待生效）" % domain)
-        checks.append(("fail", "DNS", "无 IPv4 A 记录"))
+        blockers.append(T("域名 %s 未解析到 IPv4 A 记录（仅检查 IPv4，请先配置 A 记录并等待生效）") % domain)
+        checks.append(("fail", "DNS", T("无 IPv4 A 记录")))
         return {"checks": checks, "blockers": blockers, "warnings": warnings, "addresses": addresses}
     non_global = [addr for addr in addresses if not is_global_v4(addr)]
     if non_global:
-        blockers.append("域名 %s 的 A 记录包含非公网 IPv4：%s，自动 HTTPS 需要公网 IPv4" % (domain, ", ".join(non_global)))
-    target_note = "A 记录: %s" % ", ".join(addresses)
+        blockers.append(T("域名 %s 的 A 记录包含非公网 IPv4：%s，自动 HTTPS 需要公网 IPv4") % (domain, ", ".join(non_global)))
+    target_note = T("A 记录: %s") % ", ".join(addresses)
     if expected_ip:
         if expected_ip not in addresses:
-            blockers.append("域名 %s 的 A 记录（%s）与预期 IP %s 不一致" % (domain, ", ".join(addresses), expected_ip))
-        target_note += "；预期 IP: %s" % expected_ip
+            blockers.append(T("域名 %s 的 A 记录（%s）与预期 IP %s 不一致") % (domain, ", ".join(addresses), expected_ip))
+        target_note += T("；预期 IP: %s") % expected_ip
     elif not compare_local:
-        warnings.append("异机入口模式不默认比对本机 IPv4；如需校验入口公网 IP，请显式传入 --expected-ip 后复查")
-        target_note += "；未指定 --expected-ip（不比对主控机 IP）"
+        warnings.append(T("异机入口模式不默认比对本机 IPv4；如需校验入口公网 IP，请显式传入 --expected-ip 后复查"))
+        target_note += T("；未指定 --expected-ip（不比对主控机 IP）")
     else:
         detected = detect_primary_ipv4()
         if detected is None:
-            warnings.append("无法自动判断本机公网 IPv4；已确认存在 A 记录但未做目标 IP 比对，可用 --expected-ip 指定后复查")
+            warnings.append(T("无法自动判断本机公网 IPv4；已确认存在 A 记录但未做目标 IP 比对，可用 --expected-ip 指定后复查"))
         elif is_global_v4(detected):
             if detected not in addresses:
-                blockers.append("域名 %s 的 A 记录（%s）与本机公网 IPv4 %s 不一致" % (domain, ", ".join(addresses), detected))
-            target_note += "；本机 IP: %s" % detected
+                blockers.append(T("域名 %s 的 A 记录（%s）与本机公网 IPv4 %s 不一致") % (domain, ", ".join(addresses), detected))
+            target_note += T("；本机 IP: %s") % detected
         else:
             warnings.append(
-                "本机检测到非公网 IPv4（%s）；已确认存在公网 A 记录但未严格比对目标 IP，"
-                "NAT/代理环境下请用 --expected-ip 指定公网 IP" % detected
+                T("本机检测到非公网 IPv4（%s）；已确认存在公网 A 记录但未严格比对目标 IP，"
+                "NAT/代理环境下请用 --expected-ip 指定公网 IP") % detected
             )
-            target_note += "；本机检测: %s（非公网）" % detected
+            target_note += T("；本机检测: %s（非公网）") % detected
     level = "fail" if blockers else ("warn" if warnings else "ok")
     checks.append((level, "DNS", target_note))
     return {"checks": checks, "blockers": blockers, "warnings": warnings, "addresses": addresses}
@@ -1181,111 +1242,111 @@ def build_checks(args: argparse.Namespace, probe: Dict[str, Any], spec: Deployme
     supported_os = probe["distro"] in ("debian", "ubuntu") and bool(_CODENAME_RE.fullmatch(probe["codename"] or ""))
     supported_arch = probe["arch"] in ("amd64", "arm64")
     if supported_os and supported_arch:
-        add("ok", "系统", "%s (%s) / %s" % (probe["distro"], probe["codename"], probe["arch"]))
+        add("ok", T("系统"), "%s (%s) / %s" % (probe["distro"], probe["codename"], probe["arch"]))
     else:
-        detail = "仅支持 Debian/Ubuntu（amd64/arm64），当前: %s %s / %s" % (
+        detail = T("仅支持 Debian/Ubuntu（amd64/arm64），当前: %s %s / %s") % (
             probe["distro"] or "unknown", probe["codename"] or "unknown", probe["arch"]
         )
-        add("fail", "系统", detail, block=True)
+        add("fail", T("系统"), detail, block=True)
 
     if probe["root"]:
-        add("ok", "权限", "root 权限")
+        add("ok", T("权限"), T("root 权限"))
     else:
-        add("fail", "权限", "安装需要 root 权限（请在已具备 root 权限的会话中运行 %s）；只读预检也不会修改系统" % INSTALL_CMD, block=True)
+        add("fail", T("权限"), T("安装需要 root 权限（请在已具备 root 权限的会话中运行 %s）；只读预检也不会修改系统") % INSTALL_CMD, block=True)
 
     docker = probe["docker"]
     if not docker["binary"]:
-        detail = "未安装 Docker；同意后将按官方 apt 仓库安装缺失组件（apt 使用 --no-remove，不卸载/不移除任何已有软件包，不改防火墙）"
+        detail = T("未安装 Docker；同意后将按官方 apt 仓库安装缺失组件（apt 使用 --no-remove，不卸载/不移除任何已有软件包，不改防火墙）")
         if not probe["apt_get"]:
-            add("fail", "Docker", "未安装 Docker 且未找到 apt-get，无法自动安装（仅支持 Debian/Ubuntu）", block=True)
+            add("fail", "Docker", T("未安装 Docker 且未找到 apt-get，无法自动安装（仅支持 Debian/Ubuntu）"), block=True)
         elif not supported_os or not supported_arch:
-            add("fail", "Docker", "当前系统不在支持范围内，无法自动安装 Docker", block=True)
+            add("fail", "Docker", T("当前系统不在支持范围内，无法自动安装 Docker"), block=True)
         else:
             add("warn", "Docker", detail)
     elif docker["broken"]:
-        add("fail", "Docker", "检测到 docker 命令但无法正常执行（请检查本地 Docker 安装）", block=True)
+        add("fail", "Docker", T("检测到 docker 命令但无法正常执行（请检查本地 Docker 安装）"), block=True)
     elif not docker["daemon_ok"]:
-        add("fail", "Docker", "Docker 守护进程不可用；仅使用本地 %s，请先确认/启动 Docker 服务" % LOCAL_DOCKER_HOST, block=True)
+        add("fail", "Docker", T("Docker 守护进程不可用；仅使用本地 %s，请先确认/启动 Docker 服务") % LOCAL_DOCKER_HOST, block=True)
     elif not docker["compose_ok"]:
-        add("fail", "Docker", "已存在 Docker 引擎但缺少 Compose v2；为避免改动现有引擎，安装器不会自动安装/升级 Docker 软件包，请先手动补齐 docker compose v2 后重试", block=True)
+        add("fail", "Docker", T("已存在 Docker 引擎但缺少 Compose v2；为避免改动现有引擎，安装器不会自动安装/升级 Docker 软件包，请先手动补齐 docker compose v2 后重试"), block=True)
     else:
-        add("ok", "Docker", "Docker/Compose 可用（本地 socket）")
+        add("ok", "Docker", T("Docker/Compose 可用（本地 socket）"))
 
     if probe["target_exists"]:
-        add("fail", "目标目录", "目标目录已存在，拒绝覆盖：%s" % spec.directory, block=True)
+        add("fail", T("目标目录"), T("目标目录已存在，拒绝覆盖：%s") % spec.directory, block=True)
     elif not probe["parent_exists"]:
-        add("fail", "目标目录", "目标目录的父目录不存在或不是目录：%s" % os.path.dirname(spec.directory), block=True)
+        add("fail", T("目标目录"), T("目标目录的父目录不存在或不是目录：%s") % os.path.dirname(spec.directory), block=True)
     else:
-        add("ok", "目标目录", "%s（不存在，将新建；不覆盖已有路径）" % spec.directory)
+        add("ok", T("目标目录"), T("%s（不存在，将新建；不覆盖已有路径）") % spec.directory)
 
     if probe["container_conflict"]:
-        add("fail", "已有实例", "已存在容器名 %s，拒绝覆盖已有实例" % probe["container_conflict"], block=True)
+        add("fail", T("已有实例"), T("已存在容器名 %s，拒绝覆盖已有实例") % probe["container_conflict"], block=True)
     elif probe["project_conflict"]:
-        add("fail", "已有实例", "已存在同名 Compose 项目 %s，拒绝覆盖；如需复查请用 --check" % spec.project_name, block=True)
+        add("fail", T("已有实例"), T("已存在同名 Compose 项目 %s，拒绝覆盖；如需复查请用 --check") % spec.project_name, block=True)
     elif docker["daemon_ok"]:
-        add("ok", "已有实例", "未发现同名容器或 Compose 项目")
+        add("ok", T("已有实例"), T("未发现同名容器或 Compose 项目"))
     else:
-        add("info", "已有实例", "Docker 尚未就绪，安装时会再次检查名称冲突")
+        add("info", T("已有实例"), T("Docker 尚未就绪，安装时会再次检查名称冲突"))
 
     proxy = probe["proxy"]
     if proxy.get("nginx_active") or proxy.get("nginx_binary"):
-        warnings.append("检测到现有 Nginx；默认仅生成独立站点片段，不自动接管或重载现有服务")
+        warnings.append(T("检测到现有 Nginx；默认仅生成独立站点片段，不自动接管或重载现有服务"))
     if proxy.get("caddy_active") or proxy.get("caddy_binary"):
-        warnings.append("检测到现有 Caddy；默认仅生成独立站点片段，不自动接管或重载现有服务")
+        warnings.append(T("检测到现有 Caddy；默认仅生成独立站点片段，不自动接管或重载现有服务"))
 
     listeners = probe["listeners"]
     if listeners is None:
-        add("warn", "端口", "无法读取端口占用情况，请自行确认端口可用")
-        warnings.append("无法读取端口占用情况")
+        add("warn", T("端口"), T("无法读取端口占用情况，请自行确认端口可用"))
+        warnings.append(T("无法读取端口占用情况"))
     elif spec.mode == "caddy":
         busy = [str(p) for p in (80, 443) if p in listeners]
         if busy:
-            add("fail", "端口", "端口 %s 已被占用；独立 Caddy 模式需要 80/443 空闲，已有站点请改用 nginx/host-caddy/npm-same/manual" % "/".join(busy), block=True)
+            add("fail", T("端口"), T("端口 %s 已被占用；独立 Caddy 模式需要 80/443 空闲，已有站点请改用 nginx/host-caddy/npm-same/manual") % "/".join(busy), block=True)
         else:
-            add("ok", "端口", "80/443 空闲；唯一发布的端口为 80/443")
+            add("ok", T("端口"), T("80/443 空闲；唯一发布的端口为 80/443"))
     elif spec.mode in ("nginx", "host-caddy"):
         if 8780 in listeners:
-            add("fail", "端口", "127.0.0.1:8780 已被占用，无法绑定 Hub 回环端口", block=True)
+            add("fail", T("端口"), T("127.0.0.1:8780 已被占用，无法绑定 Hub 回环端口"), block=True)
         else:
-            add("ok", "端口", "Hub 仅绑定 127.0.0.1:8780，供现有宿主机反代访问")
+            add("ok", T("端口"), T("Hub 仅绑定 127.0.0.1:8780，供现有宿主机反代访问"))
     elif spec.mode == "npm-same":
-        add("ok", "端口", "不向宿主机发布 Hub 端口；仅通过现有 Docker 网络 %s 访问" % spec.npm_network)
+        add("ok", T("端口"), T("不向宿主机发布 Hub 端口；仅通过现有 Docker 网络 %s 访问") % spec.npm_network)
     else:
         if 8780 in listeners:
-            add("fail", "端口", "端口 8780 已被占用，无法绑定 %s:8780" % spec.hub_bind_ip, block=True)
+            add("fail", T("端口"), T("端口 8780 已被占用，无法绑定 %s:8780") % spec.hub_bind_ip, block=True)
         else:
-            add("ok", "端口", "Hub 绑定 %s:8780（Compose 使用校验后的字面量，仅私网/回环）" % spec.hub_bind_ip)
+            add("ok", T("端口"), T("Hub 绑定 %s:8780（Compose 使用校验后的字面量，仅私网/回环）") % spec.hub_bind_ip)
 
     if spec.ingress_network:
         if docker["daemon_ok"]:
             try:
                 exists = docker_network_exists(spec.ingress_network)
             except InstallerError as exc:
-                add("fail", "入口网络", "无法检查 Docker 网络 %s：%s" % (spec.ingress_network, exc), block=True)
+                add("fail", T("入口网络"), T("无法检查 Docker 网络 %s：%s") % (spec.ingress_network, exc), block=True)
             else:
                 if exists:
-                    add("fail", "入口网络", "Docker 网络 %s 已存在，拒绝复用旧网络；请更换 --project-name 或人工确认后处理" % spec.ingress_network, block=True)
+                    add("fail", T("入口网络"), T("Docker 网络 %s 已存在，拒绝复用旧网络；请更换 --project-name 或人工确认后处理") % spec.ingress_network, block=True)
                 else:
-                    add("info", "入口网络", "将创建独立 Docker bridge %s（不复用旧网络），并读取网关 /32 作为可信来源" % spec.ingress_network)
+                    add("info", T("入口网络"), T("将创建独立 Docker bridge %s（不复用旧网络），并读取网关 /32 作为可信来源") % spec.ingress_network)
         else:
-            add("info", "入口网络", "Docker 就绪后将创建独立 Docker bridge %s 并读取网关 /32（不复用旧网络）" % spec.ingress_network)
+            add("info", T("入口网络"), T("Docker 就绪后将创建独立 Docker bridge %s 并读取网关 /32（不复用旧网络）") % spec.ingress_network)
     if spec.mode == "npm-same":
         if spec.npm_network and probe["docker"]["daemon_ok"] and spec.network_exists:
-            add("ok", "NPM 来源", "现有 Docker 网络 %s 中仅信任 NPM 单个 IP: %s（容器 %s）" % (
+            add("ok", T("NPM 来源"), T("现有 Docker 网络 %s 中仅信任 NPM 单个 IP: %s（容器 %s）") % (
                 spec.npm_network, spec.trusted_proxies, spec.npm_container or "auto"))
         else:
-            add("fail", "NPM 来源", "npm-same 需要已运行的 Docker 和已连接 NPM 的现有网络 %s；安装器不会创建空网并信任整段" % spec.npm_network, block=True)
+            add("fail", T("NPM 来源"), T("npm-same 需要已运行的 Docker 和已连接 NPM 的现有网络 %s；安装器不会创建空网并信任整段") % spec.npm_network, block=True)
     elif spec.mode == "npm-remote":
-        add("ok", "可信来源", "仅信任异机 NPM 私网来源: %s" % spec.trusted_proxies)
+        add("ok", T("可信来源"), T("仅信任异机 NPM 私网来源: %s") % spec.trusted_proxies)
     elif spec.mode == "manual":
         if spec.ingress_network:
-            add("info", "可信来源", "手动反代参数: 上游 %s:8780；可信来源来自独立桥接网关 /32（部署时写入）" % spec.hub_bind_ip)
+            add("info", T("可信来源"), T("手动反代参数: 上游 %s:8780；可信来源来自独立桥接网关 /32（部署时写入）") % spec.hub_bind_ip)
         else:
-            add("ok", "可信来源", "手动反代参数: 上游 %s:8780，可信来源 %s" % (spec.hub_bind_ip, spec.trusted_proxies))
+            add("ok", T("可信来源"), T("手动反代参数: 上游 %s:8780，可信来源 %s") % (spec.hub_bind_ip, spec.trusted_proxies))
     elif spec.ingress_network:
-        add("info", "可信来源", "本机回环映射经独立 Docker bridge %s；网关 /32 在部署时读取并写入可信来源" % spec.ingress_network)
+        add("info", T("可信来源"), T("本机回环映射经独立 Docker bridge %s；网关 /32 在部署时读取并写入可信来源") % spec.ingress_network)
     else:
-        add("ok", "可信来源", "独立 Caddy 共享回环命名空间，仅信任 127.0.0.1/32")
+        add("ok", T("可信来源"), T("独立 Caddy 共享回环命名空间，仅信任 127.0.0.1/32"))
 
     dns = check_dns(spec.domain, spec.expected_ip, compare_local=(spec.mode != "npm-remote"))
     for level, title, detail in dns["checks"]:
@@ -1294,7 +1355,7 @@ def build_checks(args: argparse.Namespace, probe: Dict[str, Any], spec: Deployme
     warnings.extend(dns["warnings"])
 
     if spec.mode == "caddy":
-        warnings.append("直连模式建议域名 A 记录保持 DNS only（不经 CDN 代理），并确保公网 80/443 可达本机")
+        warnings.append(T("直连模式建议域名 A 记录保持 DNS only（不经 CDN 代理），并确保公网 80/443 可达本机"))
     return {"checks": checks, "blockers": blockers, "warnings": warnings}
 
 
@@ -1302,42 +1363,48 @@ def build_actions(args: argparse.Namespace, probe: Dict[str, Any], spec: Deploym
     actions: List[str] = []
     if spec.geoip_enabled:
         actions.append(
-            "GeoIP 已开启。Hub 会按需将登录、访客和事件来源的公网 IP 发往 ipwho.is，结果在本机缓存 30 天。"
-            "不希望外发这些查询时，请取消并加 --no-geoip 重新运行。"
+            T("GeoIP 已开启。Hub 会按需将登录、访客和事件来源的公网 IP 发往 ipwho.is，结果在本机缓存 30 天。"
+            "不希望外发这些查询时，请取消并加 --no-geoip 重新运行。")
         )
     else:
-        actions.append("GeoIP 已关闭。Hub 不会向外部服务查询 IP 归属地。")
+        actions.append(T("GeoIP 已关闭。Hub 不会向外部服务查询 IP 归属地。"))
+    if _language == "en":
+        # Chinese mode keeps its fixed default and its existing plan text.
+        actions.append("Use timezone %s (%s). It sets when daily traffic resets and the times shown in "
+                       "notifications. To change it later, edit TZ in .env and recreate the containers." % (
+                           spec.timezone,
+                           "from this server" if spec.timezone_detected else "this server's timezone could not be read"))
     docker = probe["docker"]
     if not docker["binary"]:
         actions.append(
-            "从 Docker 官方 apt 仓库安装缺失组件（apt --no-remove；已有 docker.sources/第三方 Docker 源时不重复添加；"
-            "不卸载/不移除任何已有软件包，不修改防火墙）"
+            T("从 Docker 官方 apt 仓库安装缺失组件（apt --no-remove；已有 docker.sources/第三方 Docker 源时不重复添加；"
+            "不卸载/不移除任何已有软件包，不修改防火墙）")
         )
     if spec.ingress_network:
         actions.append(
-            "创建独立 Docker bridge 网络 %s（拒绝复用旧网络；仅本项目 Hub 使用，读取网关 /32 写入可信来源）"
+            T("创建独立 Docker bridge 网络 %s（拒绝复用旧网络；仅本项目 Hub 使用，读取网关 /32 写入可信来源）")
             % spec.ingress_network
         )
     if spec.mode == "npm-same":
         actions.append(
-            "复用现有 Docker 网络 %s 并只信任 NPM 容器单个 IP %s（不创建空网、不信任整个网段）"
-            % (spec.npm_network, spec.trusted_proxies or "（部署时再次校验）")
+            T("复用现有 Docker 网络 %s 并只信任 NPM 容器单个 IP %s（不创建空网、不信任整个网段）")
+            % (spec.npm_network, spec.trusted_proxies or T("（部署时再次校验）"))
         )
-    actions.append("创建独立目录 %s 并写入配置（已存在则拒绝；使用独占创建，不覆盖任何文件）" % spec.directory)
+    actions.append(T("创建独立目录 %s 并写入配置（已存在则拒绝；使用独占创建，不覆盖任何文件）") % spec.directory)
     if spec.mode == "caddy":
         actions.append(
-            "生成固定版本 %s 与 Caddy %s 的独立 Compose 项目 %s（仅发布 80/443，Hub 8780 不发布，"
-            ".env 设 SECWATCH_HOST=127.0.0.1）" % (HUB_IMAGE, CADDY_IMAGE, spec.project_name)
+            T("生成固定版本 %s 与 Caddy %s 的独立 Compose 项目 %s（仅发布 80/443，Hub 8780 不发布，"
+            ".env 设 SECWATCH_HOST=127.0.0.1）") % (HUB_IMAGE, CADDY_IMAGE, spec.project_name)
         )
     elif spec.mode == "npm-same":
-        actions.append("生成独立 Compose 项目 %s（不发布 Hub 端口，加入现有外部网络 %s）" % (spec.project_name, spec.npm_network))
+        actions.append(T("生成独立 Compose 项目 %s（不发布 Hub 端口，加入现有外部网络 %s）") % (spec.project_name, spec.npm_network))
     else:
-        actions.append("生成独立 Compose 项目 %s（Hub 仅绑定字面量 %s:8780）" % (spec.project_name, spec.hub_bind_ip))
+        actions.append(T("生成独立 Compose 项目 %s（Hub 仅绑定字面量 %s:8780）") % (spec.project_name, spec.hub_bind_ip))
     if spec.mode != "caddy":
-        target = "proxy/ 下的独立配置片段与说明（不自动修改或重载现有 Nginx/Caddy/NPM）"
-        actions.append("生成 %s" % target)
-    actions.append("校验 Compose 配置，拉取固定镜像并启动项目，随后检查 Hub 健康与 HTTPS（区分待配置与已就绪）")
-    actions.append("不自动清理数据、不修改防火墙、不修改 DNS、不接管已有站点")
+        target = T("proxy/ 下的独立配置片段与说明（不自动修改或重载现有 Nginx/Caddy/NPM）")
+        actions.append(T("生成 %s") % target)
+    actions.append(T("校验 Compose 配置，拉取固定镜像并启动项目，随后检查 Hub 健康与 HTTPS（区分待配置与已就绪）"))
+    actions.append(T("不自动清理数据、不修改防火墙、不修改 DNS、不接管已有站点"))
     return actions
 
 
@@ -1375,7 +1442,7 @@ def render_metadata(spec: DeploymentSpec, proxy_files: Sequence[str]) -> str:
         "npm_ip": spec.npm_ip,
         "npm_container": spec.npm_container,
         "proxy_files": list(proxy_files),
-        "created_at": datetime.datetime.utcnow().replace(microsecond=0).isoformat() + "Z",
+        "created_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     }
     return json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
 
@@ -1386,47 +1453,47 @@ def load_metadata(directory: str) -> Dict[str, Any]:
         with open(path, "r", encoding="utf-8") as handle:
             data = json.load(handle)
     except FileNotFoundError:
-        raise InstallerError("目录 %s 中没有 %s，不是本安装器创建的项目" % (directory, METADATA_FILE)) from None
+        raise InstallerError(T("目录 %s 中没有 %s，不是本安装器创建的项目") % (directory, METADATA_FILE)) from None
     except (OSError, ValueError) as exc:
-        raise InstallerError("无法读取安装元数据 %s：%s" % (path, exc)) from None
+        raise InstallerError(T("无法读取安装元数据 %s：%s") % (path, exc)) from None
     if not isinstance(data, dict) or data.get("schema") != 1:
-        raise InstallerError("安装元数据格式无效：%s" % path)
+        raise InstallerError(T("安装元数据格式无效：%s") % path)
     mode = data.get("mode")
     if mode not in MODES:
-        raise InstallerError("安装元数据中的模式无效：%r" % mode)
+        raise InstallerError(T("安装元数据中的模式无效：%r") % mode)
     try:
         validate_domain(str(data.get("domain", "")))
         recorded_dir = validate_directory(str(data.get("directory", "")))
         if recorded_dir != directory:
-            raise ValidationError("元数据目录与实际目录不一致")
+            raise ValidationError(T("元数据目录与实际目录不一致"))
         validate_project_name(str(data.get("project_name", "")))
         validate_trusted_proxies(str(data.get("trusted_proxies", "")))
     except ValidationError as exc:
-        raise InstallerError("安装元数据校验失败：%s" % exc) from None
+        raise InstallerError(T("安装元数据校验失败：%s") % exc) from None
     try:
         if data.get("npm_network") is not None:
             validate_network_name(str(data.get("npm_network")))
         if data.get("ingress_network") is not None:
             validate_network_name(str(data.get("ingress_network")))
         if data.get("npm_ip") is not None:
-            validate_single_private_ip(str(data.get("npm_ip")), "NPM 来源 IP", allow_loopback=False)
+            validate_single_private_ip(str(data.get("npm_ip")), T("NPM 来源 IP"), allow_loopback=False)
         if data.get("npm_container") is not None:
             validate_container_name(str(data.get("npm_container")))
     except ValidationError as exc:
-        raise InstallerError("安装元数据校验失败：%s" % exc) from None
+        raise InstallerError(T("安装元数据校验失败：%s") % exc) from None
     return data
 
 
 def create_project(spec: DeploymentSpec) -> None:
     if not spec.trusted_proxies:
-        raise InstallerError("可信代理来源为空，拒绝写入配置")
+        raise InstallerError(T("可信代理来源为空，拒绝写入配置"))
     validate_trusted_proxies(spec.trusted_proxies)
     target = spec.directory
     if os.path.lexists(target):
-        raise InstallerError("目标目录已存在，拒绝覆盖：%s" % target)
+        raise InstallerError(T("目标目录已存在，拒绝覆盖：%s") % target)
     parent = os.path.dirname(target)
     if not os.path.isdir(parent):
-        raise InstallerError("父目录不存在或不是目录：%s" % parent)
+        raise InstallerError(T("父目录不存在或不是目录：%s") % parent)
     os.mkdir(target, 0o700)
     os.chmod(target, 0o700)
 
@@ -1454,7 +1521,7 @@ def create_project(spec: DeploymentSpec) -> None:
     try:
         os.chown(data_dir, HUB_UID, HUB_GID)
     except OSError as exc:
-        raise InstallerError("设置数据目录权限失败（需要 root，uid/gid=%s）：%s" % (HUB_UID, exc)) from None
+        raise InstallerError(T("设置数据目录权限失败（需要 root，uid/gid=%s）：%s") % (HUB_UID, exc)) from None
 
 
 def _docker_source_uri(value: str) -> bool:
@@ -1545,7 +1612,7 @@ def build_docker_install_plan(
     docker_source_exists: bool = False,
 ) -> List[Dict[str, Any]]:
     if distro not in ("debian", "ubuntu") or not _CODENAME_RE.fullmatch(codename or "") or arch not in ("amd64", "arm64"):
-        raise ValidationError("仅支持 Debian/Ubuntu 的 amd64/arm64 官方 Docker apt 仓库")
+        raise ValidationError(T("仅支持 Debian/Ubuntu 的 amd64/arm64 官方 Docker apt 仓库"))
     if not need_docker:
         return []
     keyring = "/etc/apt/keyrings/docker.asc"
@@ -1558,14 +1625,14 @@ def build_docker_install_plan(
         "docker-buildx-plugin", "docker-compose-plugin",
     ]
     steps: List[Dict[str, Any]] = [
-        {"kind": "run", "args": ["apt-get", "update"], "apt": False, "desc": "刷新 apt 索引"},
+        {"kind": "run", "args": ["apt-get", "update"], "apt": False, "desc": T("刷新 apt 索引")},
         {
             "kind": "run",
             "args": ["apt-get", "install", "-y", "--no-remove", "--no-install-recommends", "ca-certificates", "curl", "gnupg"],
             "apt": True,
-            "desc": "安装官方仓库所需基础工具（--no-remove，不卸载软件包）",
+            "desc": T("安装官方仓库所需基础工具（--no-remove，不卸载软件包）"),
         },
-        {"kind": "run", "args": ["install", "-d", "-m", "0755", "/etc/apt/keyrings"], "apt": False, "desc": "创建 apt 密钥目录"},
+        {"kind": "run", "args": ["install", "-d", "-m", "0755", "/etc/apt/keyrings"], "apt": False, "desc": T("创建 apt 密钥目录")},
     ]
     if not docker_source_exists:
         if not key_exists:
@@ -1573,21 +1640,21 @@ def build_docker_install_plan(
                 "kind": "download_key",
                 "args": ["curl", "-fsSL", "https://download.docker.com/linux/%s/gpg" % distro],
                 "path": keyring,
-                "desc": "下载 Docker 官方 GPG 公钥（不覆盖已有文件）",
+                "desc": T("下载 Docker 官方 GPG 公钥（不覆盖已有文件）"),
             })
         steps.append({
             "kind": "write_source",
             "path": sources,
             "content": source_line,
-            "desc": "写入 Docker 官方 apt 源（已有 docker.sources 或第三方 Docker 源时不重复添加）",
+            "desc": T("写入 Docker 官方 apt 源（已有 docker.sources 或第三方 Docker 源时不重复添加）"),
         })
     steps.extend([
-        {"kind": "run", "args": ["apt-get", "update"], "apt": False, "desc": "刷新 Docker 官方仓库索引"},
+        {"kind": "run", "args": ["apt-get", "update"], "apt": False, "desc": T("刷新 Docker 官方仓库索引")},
         {
             "kind": "run",
             "args": ["apt-get", "install", "-y", "--no-remove", "--no-install-recommends"] + packages,
             "apt": True,
-            "desc": "安装 %s（--no-remove，不卸载、不移除任何已有软件包）" % " ".join(packages),
+            "desc": T("安装 %s（--no-remove，不卸载、不移除任何已有软件包）") % " ".join(packages),
         },
     ])
     return steps
@@ -1597,27 +1664,27 @@ def ensure_docker(probe: Dict[str, Any]) -> Dict[str, Any]:
     docker = probe["docker"]
     if docker["binary"]:
         if docker["broken"]:
-            raise InstallerError("docker 命令异常，无法继续；请先修复现有 Docker 安装")
+            raise InstallerError(T("docker 命令异常，无法继续；请先修复现有 Docker 安装"))
         if not docker["compose_ok"]:
             raise InstallerError(
-                "已存在 Docker 引擎但缺少 Compose v2；为避免改动现有引擎，安装器不会自动安装或升级 Docker 软件包，"
-                "请先手动补齐 docker compose v2 后重试"
+                T("已存在 Docker 引擎但缺少 Compose v2；为避免改动现有引擎，安装器不会自动安装或升级 Docker 软件包，"
+                "请先手动补齐 docker compose v2 后重试")
             )
         if not docker["daemon_ok"]:
-            raise InstallerError("Docker 守护进程不可用；请先启动本地 Docker 服务")
+            raise InstallerError(T("Docker 守护进程不可用；请先启动本地 Docker 服务"))
         return docker
     distro = probe["distro"]
     codename = probe["codename"]
     arch = probe["arch"]
     if not probe["apt_get"]:
-        raise InstallerError("缺少 apt-get，无法从官方仓库安装 Docker")
+        raise InstallerError(T("缺少 apt-get，无法从官方仓库安装 Docker"))
     keyring = "/etc/apt/keyrings/docker.asc"
     sources = "/etc/apt/sources.list.d/docker.list"
     existing_sources = docker_apt_source_files()
     if os.path.lexists(sources) and sources not in existing_sources:
         raise InstallerError(
-            "检测到已有文件 %s，但其中没有有效的 Docker 官方 apt 源（可能为空、仅注释或被禁用）；"
-            "拒绝覆盖，请先人工检查/处理后重试" % sources
+            T("检测到已有文件 %s，但其中没有有效的 Docker 官方 apt 源（可能为空、仅注释或被禁用）；"
+            "拒绝覆盖，请先人工检查/处理后重试") % sources
         )
     docker_source_exists = bool(existing_sources)
     steps = build_docker_install_plan(
@@ -1635,14 +1702,14 @@ def ensure_docker(probe: Dict[str, Any]) -> Dict[str, Any]:
         elif kind == "download_key":
             proc = run_checked(step["args"], timeout=120, action=step["desc"])
             if os.path.lexists(step["path"]):
-                raise InstallerError("密钥文件已存在，拒绝覆盖：%s" % step["path"])
+                raise InstallerError(T("密钥文件已存在，拒绝覆盖：%s") % step["path"])
             write_new_file(step["path"], proc.stdout, 0o644)
         elif kind == "write_source":
             if os.path.lexists(step["path"]):
-                raise InstallerError("apt 源文件已存在，拒绝覆盖：%s" % step["path"])
+                raise InstallerError(T("apt 源文件已存在，拒绝覆盖：%s") % step["path"])
             write_new_file(step["path"], step["content"], 0o644)
         else:
-            raise InstallerError("未知的 Docker 安装步骤：%s" % kind)
+            raise InstallerError(T("未知的 Docker 安装步骤：%s") % kind)
     if find_executable("systemctl"):
         proc = run_command(["systemctl", "enable", "--now", "docker"], env=system_env(), timeout=60)
         if proc.returncode != 0:
@@ -1655,8 +1722,8 @@ def ensure_docker(probe: Dict[str, Any]) -> Dict[str, Any]:
             return status
         if time.monotonic() >= deadline:
             raise InstallerError(
-                "Docker 组件安装后仍不可用；请检查 apt 输出与 Docker 服务状态，"
-                "若存在软件包冲突请人工处理（安装器不会卸载任何软件包）"
+                T("Docker 组件安装后仍不可用；请检查 apt 输出与 Docker 服务状态，"
+                "若存在软件包冲突请人工处理（安装器不会卸载任何软件包）")
             )
         time.sleep(2)
 
@@ -1681,7 +1748,7 @@ class IPv4HTTPSConnection(http.client.HTTPSConnection):
                     pass
         if last_error is not None:
             raise last_error
-        raise OSError("没有可用的 IPv4 地址")
+        raise OSError(T("没有可用的 IPv4 地址"))
 
 
 def healthz_payload_is_ok(body: bytes) -> bool:
@@ -1704,18 +1771,18 @@ def check_https_health(domain: str, timeout: int = 10) -> Tuple[bool, str]:
         status = response.status
         body = response.read(4096)
         if status != 200:
-            return False, "HTTPS 健康检查返回 HTTP %d" % status
+            return False, T("HTTPS 健康检查返回 HTTP %d") % status
         if not healthz_payload_is_ok(body):
-            return False, "HTTPS /healthz 未返回 JSON status=ok"
+            return False, T("HTTPS /healthz 未返回 JSON status=ok")
         return True, ""
     except socket.gaierror:
-        return False, "DNS 解析失败（仅 IPv4）"
+        return False, T("DNS 解析失败（仅 IPv4）")
     except ssl.SSLCertVerificationError:
-        return False, "TLS 证书校验失败"
+        return False, T("TLS 证书校验失败")
     except ssl.SSLError:
-        return False, "TLS 握手失败"
+        return False, T("TLS 握手失败")
     except (OSError, http.client.HTTPException) as exc:
-        return False, "HTTPS 连接失败：%s" % safe_text(str(exc), 200)
+        return False, T("HTTPS 连接失败：%s") % safe_text(str(exc), 200)
     finally:
         connection.close()
 
@@ -1732,7 +1799,7 @@ def container_name_exists_strict(name: str) -> bool:
     if _is_not_found_output(proc):
         return False
     raise InstallerError(
-        "查询容器 %s 失败，拒绝继续：%s" % (name, safe_text(proc.stderr or proc.stdout, 240))
+        T("查询容器 %s 失败，拒绝继续：%s") % (name, safe_text(proc.stderr or proc.stdout, 240))
     )
 
 
@@ -1743,23 +1810,23 @@ def compose_project_exists_strict(project_name: str) -> bool:
     )
     if proc.returncode != 0:
         raise InstallerError(
-            "查询 Compose 项目 %s 失败，拒绝继续：%s" % (project_name, safe_text(proc.stderr or proc.stdout, 240))
+            T("查询 Compose 项目 %s 失败，拒绝继续：%s") % (project_name, safe_text(proc.stderr or proc.stdout, 240))
         )
     return bool((proc.stdout or "").strip())
 
 
 def recheck_before_create(spec: DeploymentSpec) -> None:
     if os.path.lexists(spec.directory):
-        raise InstallerError("目标目录在安装前已出现，拒绝覆盖：%s" % spec.directory)
+        raise InstallerError(T("目标目录在安装前已出现，拒绝覆盖：%s") % spec.directory)
     container_name = HUB_CONTAINER
     if spec.mode == "caddy":
         for name in (HUB_CONTAINER, CADDY_CONTAINER):
             if container_name_exists_strict(name):
-                raise InstallerError("安装前检查发现已存在容器 %s，拒绝覆盖/冲突" % name)
+                raise InstallerError(T("安装前检查发现已存在容器 %s，拒绝覆盖/冲突") % name)
     elif container_name_exists_strict(container_name):
-        raise InstallerError("安装前检查发现已存在容器 %s，拒绝覆盖/冲突" % container_name)
+        raise InstallerError(T("安装前检查发现已存在容器 %s，拒绝覆盖/冲突") % container_name)
     if compose_project_exists_strict(spec.project_name):
-        raise InstallerError("安装前检查发现已存在同名 Compose 项目 %s，拒绝覆盖" % spec.project_name)
+        raise InstallerError(T("安装前检查发现已存在同名 Compose 项目 %s，拒绝覆盖") % spec.project_name)
 
 
 def get_container_health(project_name: str, project_dir: str) -> Tuple[str, str]:
@@ -1769,22 +1836,22 @@ def get_container_health(project_name: str, project_dir: str) -> Tuple[str, str]
         return "error", str(exc)
     if proc.returncode != 0:
         if _is_not_found_output(proc):
-            return "missing", "容器 %s 不存在" % HUB_CONTAINER
-        return "error", "读取容器状态失败：%s" % safe_text(proc.stderr or proc.stdout, 200)
+            return "missing", T("容器 %s 不存在") % HUB_CONTAINER
+        return "error", T("读取容器状态失败：%s") % safe_text(proc.stderr or proc.stdout, 200)
     try:
         payload = json.loads(proc.stdout)
     except (TypeError, ValueError):
-        return "error", "无法解析容器状态"
+        return "error", T("无法解析容器状态")
     if not isinstance(payload, list) or not payload or not isinstance(payload[0], dict):
-        return "error", "容器状态为空"
+        return "error", T("容器状态为空")
     entry = payload[0]
     config = entry.get("Config") if isinstance(entry.get("Config"), dict) else {}
     labels = config.get("Labels") if isinstance(config.get("Labels"), dict) else {}
     if str(labels.get("com.docker.compose.project") or "") != project_name:
-        return "error", "容器 %s 不属于当前 Compose 项目 %s，拒绝误认其他实例" % (HUB_CONTAINER, project_name)
+        return "error", T("容器 %s 不属于当前 Compose 项目 %s，拒绝误认其他实例") % (HUB_CONTAINER, project_name)
     working_dir = str(labels.get("com.docker.compose.project.working_dir") or "")
     if not working_dir or os.path.realpath(working_dir) != os.path.realpath(project_dir):
-        return "error", "容器 %s 的工作目录与当前安装目录不匹配，拒绝误认其他实例" % HUB_CONTAINER
+        return "error", T("容器 %s 的工作目录与当前安装目录不匹配，拒绝误认其他实例") % HUB_CONTAINER
     state = entry.get("State") if isinstance(entry.get("State"), dict) else {}
     status = str(state.get("Status") or "")
     health = state.get("Health") if isinstance(state.get("Health"), dict) else {}
@@ -1793,15 +1860,15 @@ def get_container_health(project_name: str, project_dir: str) -> Tuple[str, str]
         if health_status == "healthy":
             return "healthy", ""
         if health_status == "starting":
-            return "starting", "容器健康检查启动中"
+            return "starting", T("容器健康检查启动中")
         if health_status == "unhealthy":
-            return "unhealthy", "Hub 健康检查失败"
-        return "error", "容器缺少健康检查状态"
+            return "unhealthy", T("Hub 健康检查失败")
+        return "error", T("容器缺少健康检查状态")
     if status in ("created", "restarting"):
-        return "starting", "容器状态: %s" % status
+        return "starting", T("容器状态: %s") % status
     if status:
-        return "error", "容器状态异常: %s" % status
-    return "error", "容器状态为空"
+        return "error", T("容器状态异常: %s") % status
+    return "error", T("容器状态为空")
 
 
 def wait_for_hub_health(project_name: str, project_dir: str, timeout: int = 120, interval: int = 3) -> None:
@@ -1812,10 +1879,10 @@ def wait_for_hub_health(project_name: str, project_dir: str, timeout: int = 120,
         if state == "healthy":
             return
         if state in ("unhealthy", "missing", "error"):
-            raise InstallerError("Hub 启动后未通过健康检查：%s" % (detail or state))
+            raise InstallerError(T("Hub 启动后未通过健康检查：%s") % (detail or state))
         last_detail = detail or state
         if time.monotonic() >= deadline:
-            raise InstallerError("等待 Hub 健康检查超时：%s" % last_detail)
+            raise InstallerError(T("等待 Hub 健康检查超时：%s") % last_detail)
         time.sleep(interval)
 
 
@@ -1842,7 +1909,7 @@ def apply_install(
         spec.trusted_proxies = validate_trusted_proxies(trusted, allow_loopback=False)
     elif spec.mode == "npm-same":
         if not spec.npm_network:
-            raise InstallerError("缺少 npm-same 网络配置")
+            raise InstallerError(T("缺少 npm-same 网络配置"))
         details = inspect_network_details(spec.npm_network)
         trusted, npm_ip, npm_container = resolve_npm_same_source(
             spec.npm_network, spec.npm_container, spec.npm_ip, details=details
@@ -1856,53 +1923,53 @@ def apply_install(
     env = sanitized_docker_env()
     run_checked(
         compose_command(spec.project_name, spec.directory, compose_file, ["config", "--quiet"]),
-        env=env, cwd=spec.directory, timeout=60, action="Compose 配置校验",
+        env=env, cwd=spec.directory, timeout=60, action=T("Compose 配置校验"),
     )
-    print("  正在拉取固定镜像...")
+    print(T("  正在拉取固定镜像..."))
     run_checked(
         compose_command(spec.project_name, spec.directory, compose_file, ["pull"]),
-        env=env, cwd=spec.directory, timeout=900, action="拉取镜像",
+        env=env, cwd=spec.directory, timeout=900, action=T("拉取镜像"),
     )
-    print("  正在启动独立项目 %s..." % spec.project_name)
+    print(T("  正在启动独立项目 %s...") % spec.project_name)
     state["compose_started"] = True
     run_checked(
         compose_command(spec.project_name, spec.directory, compose_file, ["up", "-d"]),
-        env=env, cwd=spec.directory, timeout=300, action="启动服务",
+        env=env, cwd=spec.directory, timeout=300, action=T("启动服务"),
     )
     wait_for_hub_health(spec.project_name, spec.directory)
 
 
 def next_steps(spec: DeploymentSpec) -> List[str]:
     password_line = (
-        "查看初始管理员密码（仅首次建库生成，权限 0600；以安装时 root 权限读取）: "
-        "cat %s/data/secwatch.db.initial-password" % spec.directory
+        T("查看初始管理员密码（仅首次建库生成，权限 0600；以安装时 root 权限读取）: "
+        "cat %s/data/secwatch.db.initial-password") % spec.directory
     )
     if spec.mode == "caddy":
         return [
-            "检查 DNS A 记录指向本机公网 IPv4（直连模式建议 DNS only），并确认安全组/防火墙放行 80/443。",
+            T("检查 DNS A 记录指向本机公网 IPv4（直连模式建议 DNS only），并确认安全组/防火墙放行 80/443。"),
             password_line,
-            "登录后立即修改 admin 密码并清理初始密码文件；建议启用两步验证并离线保存恢复码。",
+            T("登录后立即修改 admin 密码并清理初始密码文件；建议启用两步验证并离线保存恢复码。"),
         ]
     return [
-        "现有代理/站点未被自动修改，请按 %s/proxy/README.txt 手动接入独立站点片段或 NPM 配置。" % spec.directory,
+        T("现有代理/站点未被自动修改，请按 %s/proxy/README.txt 手动接入独立站点片段或 NPM 配置。") % spec.directory,
         password_line,
-        "登录后立即修改 admin 密码并清理初始密码文件；建议启用两步验证并离线保存恢复码。",
+        T("登录后立即修改 admin 密码并清理初始密码文件；建议启用两步验证并离线保存恢复码。"),
     ]
 
 
 def proxy_next_step_hint(mode: str, directory: str, spec_trusted: str, bind_ip: str, npm_network: Optional[str]) -> str:
     if mode == "caddy":
-        return "检查 DNS A 记录、安全组/防火墙 80/443 与 Caddy 日志（docker logs secwatch-caddy）"
+        return T("检查 DNS A 记录、安全组/防火墙 80/443 与 Caddy 日志（docker logs secwatch-caddy）")
     if mode == "nginx":
-        return "复制 %s/proxy/secwatch-hub.nginx.conf 到 Nginx include 目录，确认证书路径后 nginx -t 并重载" % directory
+        return T("复制 %s/proxy/secwatch-hub.nginx.conf 到 Nginx include 目录，确认证书路径后 nginx -t 并重载") % directory
     if mode == "host-caddy":
-        return "复制 %s/proxy/secwatch-hub.caddy 到 Caddy 可读位置并 import 该副本后重载；不要放宽原 0700 目录权限" % directory
+        return T("复制 %s/proxy/secwatch-hub.caddy 到 Caddy 可读位置并 import 该副本后重载；不要放宽原 0700 目录权限") % directory
     if mode == "npm-same":
-        return "NPM 与 Hub 需同在网络 %s，代理目标 secwatch-hub:8780，仅信任 NPM 单 IP %s，粘贴 Advanced 片段" % (
+        return T("NPM 与 Hub 需同在网络 %s，代理目标 secwatch-hub:8780，仅信任 NPM 单 IP %s，粘贴 Advanced 片段") % (
             npm_network or "secwatch-proxy", spec_trusted)
     if mode == "npm-remote":
-        return "在 NPM 配置代理目标 %s:8780 并粘贴 Advanced，仅允许可信来源 %s；域名指向异机入口" % (bind_ip, spec_trusted)
-    return "按 %s/proxy/README.txt 配置反代、证书与转发头（可信来源 %s）" % (directory, spec_trusted)
+        return T("在 NPM 配置代理目标 %s:8780 并粘贴 Advanced，仅允许可信来源 %s；域名指向异机入口") % (bind_ip, spec_trusted)
+    return T("按 %s/proxy/README.txt 配置反代、证书与转发头（可信来源 %s）") % (directory, spec_trusted)
 
 
 def do_check(args: argparse.Namespace) -> int:
@@ -1913,31 +1980,31 @@ def do_check(args: argparse.Namespace) -> int:
     trusted = meta["trusted_proxies"]
     bind_ip = meta["hub_bind_ip"]
     npm_network = meta.get("npm_network")
-    print("SecWatch 主控复查: %s（目录 %s，模式 %s）" % (domain, directory, mode))
+    print(T("SecWatch 主控复查: %s（目录 %s，模式 %s）") % (domain, directory, mode))
     state, detail = get_container_health(meta["project_name"], directory)
     if state == "healthy":
-        print("[通过] Hub 容器健康")
+        print(T("[通过] Hub 容器健康"))
     elif state == "starting":
-        print("[待完成] Hub 容器启动中：%s" % detail)
+        print(T("[待完成] Hub 容器启动中：%s") % detail)
     else:
-        print("[异常] Hub 容器未就绪：%s" % (detail or state))
+        print(T("[异常] Hub 容器未就绪：%s") % (detail or state))
     if state in ("missing", "unhealthy", "error"):
-        print("状态: 异常")
+        print(T("状态: 异常"))
         return 1
     if state == "starting":
-        print("状态: 待配置")
-        print("下一步: %s" % proxy_next_step_hint(mode, directory, trusted, bind_ip, npm_network))
+        print(T("状态: 待配置"))
+        print(T("下一步: %s") % proxy_next_step_hint(mode, directory, trusted, bind_ip, npm_network))
         return 3
     https_ok, https_detail = check_https_health(domain)
     if https_ok:
-        print("[通过] HTTPS 健康检查 https://%s/healthz" % domain)
+        print(T("[通过] HTTPS 健康检查 https://%s/healthz") % domain)
     else:
-        print("[待完成] HTTPS 检查未通过：%s" % https_detail)
+        print(T("[待完成] HTTPS 检查未通过：%s") % https_detail)
     if state == "healthy" and https_ok:
-        print("状态: 已就绪")
+        print(T("状态: 已就绪"))
         return 0
-    print("状态: 待配置")
-    print("下一步: %s" % proxy_next_step_hint(mode, directory, trusted, bind_ip, npm_network))
+    print(T("状态: 待配置"))
+    print(T("下一步: %s") % proxy_next_step_hint(mode, directory, trusted, bind_ip, npm_network))
     return 3
 
 
@@ -1959,7 +2026,7 @@ def prompt_with_validation(
         try:
             raw = input("%s%s: " % (label, suffix))
         except EOFError:
-            raise InstallerError("输入结束，已取消") from None
+            raise InstallerError(T("输入结束，已取消")) from None
         if raw == "" and default is not None:
             raw = default
         if raw == "" and allow_empty:
@@ -1967,34 +2034,34 @@ def prompt_with_validation(
         try:
             return validator(raw)
         except ValidationError as exc:
-            print("输入无效: %s" % exc)
+            print(T("输入无效: %s") % exc)
 
 
 def prompt_mode(probe: Dict[str, Any]) -> str:
     default = default_mode(probe)
-    print("请选择反向代理方式:")
+    print(T("请选择反向代理方式:"))
     for index, mode in enumerate(MODES, 1):
-        print("  %d) %s — %s" % (index, mode, MODE_LABELS[mode]))
+        print("  %d) %s — %s" % (index, mode, T(MODE_LABELS[mode])))
     while True:
-        label = "选择模式（序号或名称%s）" % (("，回车默认 %s" % default) if default else "")
+        label = T("选择模式（序号或名称%s）") % ((T("，回车默认 %s") % default) if default else "")
         try:
             raw = input("%s: " % label).strip()
         except EOFError:
-            raise InstallerError("输入结束，已取消") from None
+            raise InstallerError(T("输入结束，已取消")) from None
         if raw == "" and default:
             return default
         if raw.isdigit() and 1 <= int(raw) <= len(MODES):
             return MODES[int(raw) - 1]
         if raw in MODES:
             return raw
-        print("输入无效，请输入序号 1-%d 或模式名称。" % len(MODES))
+        print(T("输入无效，请输入序号 1-%d 或模式名称。") % len(MODES))
 
 
 def prompt_missing_options(args: argparse.Namespace, interactive: bool) -> None:
     mode = args.mode
     if mode == "caddy" and args.email is None:
         if interactive:
-            args.email = prompt_with_validation("ACME 通知邮箱（可留空）", validate_email, default="", allow_empty=True)
+            args.email = prompt_with_validation(T("ACME 通知邮箱（可留空）"), validate_email, default="", allow_empty=True)
         else:
             args.email = ""
     elif args.email is not None:
@@ -2003,13 +2070,13 @@ def prompt_missing_options(args: argparse.Namespace, interactive: bool) -> None:
         if not args.npm_network:
             if interactive:
                 args.npm_network = prompt_with_validation(
-                    "同机 NPM 共享 Docker 网络名（必须已有 NPM 接入）", validate_network_name, default=DEFAULT_NPM_NETWORK
+                    T("同机 NPM 共享 Docker 网络名（必须已有 NPM 接入）"), validate_network_name, default=DEFAULT_NPM_NETWORK
                 )
             else:
                 args.npm_network = DEFAULT_NPM_NETWORK
         if interactive and not args.npm_container and not args.npm_ip:
             args.npm_container = prompt_with_validation(
-                "NPM 容器名（可留空自动检测网络中唯一容器）",
+                T("NPM 容器名（可留空自动检测网络中唯一容器）"),
                 validate_container_name,
                 allow_empty=True,
             ) or None
@@ -2017,17 +2084,17 @@ def prompt_missing_options(args: argparse.Namespace, interactive: bool) -> None:
         if interactive:
             if not args.hub_bind_ip:
                 args.hub_bind_ip = prompt_with_validation(
-                    "主控机私网 IPv4 监听地址", lambda v: validate_private_bind_ip(v, allow_loopback=False)
+                    T("主控机私网 IPv4 监听地址"), lambda v: validate_private_bind_ip(v, allow_loopback=False)
                 )
             if not args.trusted_proxies:
                 args.trusted_proxies = prompt_with_validation(
-                    "异机 NPM 可信来源（私网 IPv4/CIDR，禁止公网与 0.0.0.0/0）",
+                    T("异机 NPM 可信来源（私网 IPv4/CIDR，禁止公网与 0.0.0.0/0）"),
                     lambda v: validate_trusted_proxies(v, allow_loopback=False),
                 )
     elif mode == "manual":
         if interactive and not args.hub_bind_ip:
             args.hub_bind_ip = prompt_with_validation(
-                "Hub 监听 IPv4（仅私网或 127.0.0.1）",
+                T("Hub 监听 IPv4（仅私网或 127.0.0.1）"),
                 validate_manual_bind_ip,
                 default="127.0.0.1",
             )
@@ -2035,21 +2102,21 @@ def prompt_missing_options(args: argparse.Namespace, interactive: bool) -> None:
             effective_bind = args.hub_bind_ip or "127.0.0.1"
             if effective_bind != "127.0.0.1":
                 args.trusted_proxies = prompt_with_validation(
-                    "反代可信来源（反代实际私网 IPv4/CIDR）",
+                    T("反代可信来源（反代实际私网 IPv4/CIDR）"),
                     lambda v: validate_trusted_proxies(v, allow_loopback=True),
                 )
 
 
 def print_checks(result: Dict[str, Any]) -> None:
-    tags = {"ok": "通过", "warn": "注意", "fail": "阻塞", "info": "信息"}
+    tags = {"ok": T("通过"), "warn": T("注意"), "fail": T("阻塞"), "info": T("信息")}
     for level, title, detail in result["checks"]:
         print("[%s] %s: %s" % (tags.get(level, level), title, detail))
     if result["warnings"]:
-        print("注意事项:")
+        print(T("注意事项:"))
         for item in result["warnings"]:
             print("  - %s" % item)
     if result["blockers"]:
-        print("阻塞项:")
+        print(T("阻塞项:"))
         for item in result["blockers"]:
             print("  - %s" % item)
 
@@ -2063,9 +2130,9 @@ def confirm_install(args: argparse.Namespace) -> bool:
     if args.yes:
         return True
     if not is_interactive():
-        raise InstallerError("非交互环境必须显式传入 --yes 确认安装；未做任何更改")
+        raise InstallerError(T("非交互环境必须显式传入 --yes 确认安装；未做任何更改"))
     try:
-        answer = input("确认执行以上操作？输入 yes 继续: ").strip()
+        answer = input(T("确认执行以上操作？输入 yes 继续: ")).strip()
     except EOFError:
         return False
     return answer == "yes"
@@ -2079,65 +2146,65 @@ def failure_recovery_lines(spec: DeploymentSpec, state: Optional[Dict[str, Any]]
     compose_started = bool(state.get("compose_started"))
     failed_stage = state.get("failed_stage")
     dir_exists = os.path.lexists(spec.directory)
-    lines = ["安装未完成，未删除任何数据。"]
+    lines = [T("安装未完成，未删除任何数据。")]
     if project_created:
-        lines.append("本项目目录（保留，勿直接删除 data/）: %s" % spec.directory)
+        lines.append(T("本项目目录（保留，勿直接删除 data/）: %s") % spec.directory)
     elif dir_exists:
-        lines.append("目标目录可能已部分创建并保留（安装器不会自动清理）: %s" % spec.directory)
+        lines.append(T("目标目录可能已部分创建并保留（安装器不会自动清理）: %s") % spec.directory)
     else:
-        lines.append("尚未创建本项目目录: %s" % spec.directory)
+        lines.append(T("尚未创建本项目目录: %s") % spec.directory)
     if failed_stage in ("apt", "docker"):
         lines.extend([
-            "失败阶段: Docker/apt 准备，未创建本项目文件，也没有启动本项目容器。",
-            "安全重试:",
-            "  1. 按上面的错误修复系统/Docker 问题（若 apt 提示软件包冲突请人工处理；安装器不会卸载或移除任何软件包）。",
-            "  2. 重新运行同一条安装命令；本阶段失败未创建/启动本项目，不需要也不应执行任何 Compose 停止或清理命令。",
-            "  3. 安装器只会在 Docker 就绪并再次检查目录/项目/容器无冲突后创建本项目。",
+            T("失败阶段: Docker/apt 准备，未创建本项目文件，也没有启动本项目容器。"),
+            T("安全重试:"),
+            T("  1. 按上面的错误修复系统/Docker 问题（若 apt 提示软件包冲突请人工处理；安装器不会卸载或移除任何软件包）。"),
+            T("  2. 重新运行同一条安装命令；本阶段失败未创建/启动本项目，不需要也不应执行任何 Compose 停止或清理命令。"),
+            T("  3. 安装器只会在 Docker 就绪并再次检查目录/项目/容器无冲突后创建本项目。"),
         ])
         return lines
     if not project_created:
         if dir_exists:
             lines.extend([
-                "失败发生在项目创建阶段，目录中可能已有部分本项目文件；安装器不会覆盖或自动删除。",
-                "安全重试:",
-                "  1. 按上面的错误修复后，先人工检查该目录内容；不要直接删除其中可能已有的 data/ 或用户文件。",
-                "  2. 安装器拒绝覆盖已存在目录；请改用新的 --dir，或在完整确认并人工处理旧目录后重试。",
+                T("失败发生在项目创建阶段，目录中可能已有部分本项目文件；安装器不会覆盖或自动删除。"),
+                T("安全重试:"),
+                T("  1. 按上面的错误修复后，先人工检查该目录内容；不要直接删除其中可能已有的 data/ 或用户文件。"),
+                T("  2. 安装器拒绝覆盖已存在目录；请改用新的 --dir，或在完整确认并人工处理旧目录后重试。"),
             ])
         else:
             lines.extend([
-                "本次尚未创建项目目录，也没有启动本项目容器。",
-                "安全重试:",
-                "  1. 按上面的错误修复后，重新运行同一条安装命令；安装器会在创建前再次检查目录、同名项目与容器。",
+                T("本次尚未创建项目目录，也没有启动本项目容器。"),
+                T("安全重试:"),
+                T("  1. 按上面的错误修复后，重新运行同一条安装命令；安装器会在创建前再次检查目录、同名项目与容器。"),
             ])
         if state.get("network_created") and spec.ingress_network:
             lines.append(
-                "  独立入口网络 %s 可能已由本次尝试创建；安装器不会自动清理，请人工确认未被其他容器使用后再处理。"
+                T("  独立入口网络 %s 可能已由本次尝试创建；安装器不会自动清理，请人工确认未被其他容器使用后再处理。")
                 % spec.ingress_network
             )
         return lines
     retry_steps = [
-        "按上面的错误修复后，先只读复查: %s --check --dir %s" % (INSTALL_CMD, spec.directory),
+        T("按上面的错误修复后，先只读复查: %s --check --dir %s") % (INSTALL_CMD, spec.directory),
     ]
     if compose_started:
         retry_steps.extend([
-            "查看本项目日志（不打印 .env 内容）: %s" % command_display(base + ["logs", "--tail=100"]),
-            "修复后重试启动本项目（不会重建或删除 data/ 与证书卷）: %s" % command_display(base + ["up", "-d"]),
-            "如需停止并移除本安装器启动的本项目容器（保留 data/ 与证书卷）: %s" % command_display(base + ["down"]),
+            T("查看本项目日志（不打印 .env 内容）: %s") % command_display(base + ["logs", "--tail=100"]),
+            T("修复后重试启动本项目（不会重建或删除 data/ 与证书卷）: %s") % command_display(base + ["up", "-d"]),
+            T("如需停止并移除本安装器启动的本项目容器（保留 data/ 与证书卷）: %s") % command_display(base + ["down"]),
         ])
     else:
         retry_steps.append(
-            "配置校验/拉取阶段尚未启动容器，无需执行 docker compose down；修复后可使用本项目显式文件重试拉取/启动: %s"
+            T("配置校验/拉取阶段尚未启动容器，无需执行 docker compose down；修复后可使用本项目显式文件重试拉取/启动: %s")
             % command_display(base + ["up", "-d"])
         )
     retry_steps.append(
-        "安装器不会自动覆盖已有目录、删除本项目文件或删除用户数据；如需重跑安装器，请先人工处理本项目或改用新的 --dir/--project-name。"
+        T("安装器不会自动覆盖已有目录、删除本项目文件或删除用户数据；如需重跑安装器，请先人工处理本项目或改用新的 --dir/--project-name。")
     )
     if state.get("network_created") and spec.ingress_network:
         retry_steps.append(
-            "若独立入口网络 %s 是本次失败尝试创建且确认未被其他容器使用，可先检查再人工移除后重试: docker network inspect %s"
+            T("若独立入口网络 %s 是本次失败尝试创建且确认未被其他容器使用，可先检查再人工移除后重试: docker network inspect %s")
             % (spec.ingress_network, spec.ingress_network)
         )
-    lines.append("安全重试:")
+    lines.append(T("安全重试:"))
     for index, step in enumerate(retry_steps, 1):
         lines.append("  %d. %s" % (index, step))
     return lines
@@ -2147,18 +2214,18 @@ def run_install(args: argparse.Namespace) -> int:
     interactive = is_interactive()
     if not args.domain:
         if interactive:
-            args.domain = prompt_with_validation("主控域名（如 sec.example.com）", validate_domain)
+            args.domain = prompt_with_validation(T("主控域名（如 sec.example.com）"), validate_domain)
         else:
-            raise ValidationError("缺少 --domain（非交互环境必须提供主控域名）")
+            raise ValidationError(T("缺少 --domain（非交互环境必须提供主控域名）"))
     else:
         args.domain = validate_domain(args.domain)
 
     if args.dir is None:
         if interactive:
             while True:
-                candidate = prompt_with_validation("安装目录", validate_directory, default=DEFAULT_DIR)
+                candidate = prompt_with_validation(T("安装目录"), validate_directory, default=DEFAULT_DIR)
                 if os.path.lexists(candidate):
-                    print("目录已存在，拒绝覆盖，请换一个不存在的目录。")
+                    print(T("目录已存在，拒绝覆盖，请换一个不存在的目录。"))
                     continue
                 args.dir = candidate
                 break
@@ -2168,7 +2235,7 @@ def run_install(args: argparse.Namespace) -> int:
         args.dir = validate_directory(args.dir)
     args.project_name = validate_project_name(args.project_name or DEFAULT_PROJECT)
     if args.expected_ip:
-        args.expected_ip = validate_ipv4(args.expected_ip, "预期公网 IP")
+        args.expected_ip = validate_ipv4(args.expected_ip, T("预期公网 IP"))
 
     probe = probe_system(args)
     if args.mode == "auto":
@@ -2178,7 +2245,7 @@ def run_install(args: argparse.Namespace) -> int:
             chosen = default_mode(probe)
             if not chosen:
                 raise InstallerError(
-                    "无法自动选择反向代理模式（80/443 被占用且未识别到现有 Nginx/Caddy）；请用 --mode 指定"
+                    T("无法自动选择反向代理模式（80/443 被占用且未识别到现有 Nginx/Caddy）；请用 --mode 指定")
                 )
             args.mode = chosen
     prompt_missing_options(args, interactive)
@@ -2186,34 +2253,34 @@ def run_install(args: argparse.Namespace) -> int:
     result = build_checks(args, probe, spec)
     actions = build_actions(args, probe, spec)
 
-    print("SecWatch 主控安装预检（Hub %s）" % HUB_VERSION)
+    print(T("SecWatch 主控安装预检（Hub %s）") % HUB_VERSION)
     print_checks(result)
-    print("计划操作:")
+    print(T("计划操作:"))
     print_actions(actions)
     if args.dry_run:
         if result["blockers"]:
-            print("预检发现阻塞项，无法继续安装（--dry-run 未做任何更改）。")
+            print(T("预检发现阻塞项，无法继续安装（--dry-run 未做任何更改）。"))
             return 1
-        print("预检通过（--dry-run 只读，未做任何更改）。")
+        print(T("预检通过（--dry-run 只读，未做任何更改）。"))
         return 0
     if result["blockers"]:
-        print("存在阻塞项，已停止，未做任何更改。")
+        print(T("存在阻塞项，已停止，未做任何更改。"))
         return 1
     if not confirm_install(args):
-        print("已取消，未做任何更改。")
+        print(T("已取消，未做任何更改。"))
         return 1
 
-    print("开始安装...")
+    print(T("开始安装..."))
     state: Dict[str, Any] = {}
     try:
         apply_install(spec, probe, args, state=state)
     except InstallerError as exc:
-        print("安装失败: %s" % exc, file=sys.stderr)
+        print(T("安装失败: %s") % exc, file=sys.stderr)
         for line in failure_recovery_lines(spec, state):
             print(line, file=sys.stderr)
         return 1
     except OSError as exc:
-        print("安装失败（文件系统错误）: %s" % exc, file=sys.stderr)
+        print(T("安装失败（文件系统错误）: %s") % exc, file=sys.stderr)
         for line in failure_recovery_lines(spec, state):
             print(line, file=sys.stderr)
         return 1
@@ -2223,67 +2290,792 @@ def run_install(args: argparse.Namespace) -> int:
     https_detail = ""
     if state == "healthy":
         https_ok, https_detail = check_https_health(spec.domain)
-    print("安装完成: 域名 %s，目录 %s，项目 %s" % (spec.domain, spec.directory, spec.project_name))
-    print("Hub 容器健康: %s" % ("通过" if state == "healthy" else (detail or state)))
-    print("HTTPS 检查: %s" % ("通过" if https_ok else ("待配置/待验证%s" % (("：" + https_detail) if https_detail else ""))))
+    print(T("安装完成: 域名 %s，目录 %s，项目 %s") % (spec.domain, spec.directory, spec.project_name))
+    print(T("Hub 容器健康: %s") % (T("通过") if state == "healthy" else (detail or state)))
+    print(T("HTTPS 检查: %s") % (T("通过") if https_ok else (T("待配置/待验证%s") % ((T("：") + https_detail) if https_detail else ""))))
     if state == "healthy" and https_ok:
-        print("状态: 已就绪")
+        print(T("状态: 已就绪"))
     else:
-        print("状态: 待配置")
-        print("下一步: %s" % proxy_next_step_hint(
+        print(T("状态: 待配置"))
+        print(T("下一步: %s") % proxy_next_step_hint(
             spec.mode, spec.directory, spec.trusted_proxies, spec.hub_bind_ip, spec.npm_network
         ))
-    print("后续步骤:")
+    print(T("后续步骤:"))
     for line in next_steps(spec):
         print("  - %s" % line)
-    print("复查命令: %s --check --dir %s" % (INSTALL_CMD, spec.directory))
+    print(T("复查命令: %s --check --dir %s") % (INSTALL_CMD, spec.directory))
     return 0 if (state == "healthy" and https_ok) else 3
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="SecWatch 主控端独立安装器（只读预检 / 明确同意后安装 / 只读复查）",
+        description=T("SecWatch 主控端独立安装器（只读预检 / 明确同意后安装 / 只读复查）"),
     )
     parser.add_argument("--version", action="version", version="install-hub %s (SecWatch Hub %s)" % (INSTALLER_VERSION, HUB_VERSION))
-    parser.add_argument("--domain", help="主控域名（仅 A 记录 IPv4，如 sec.example.com）")
-    parser.add_argument("--mode", choices=("auto",) + MODES, default="auto", help="反向代理模式，默认 auto")
-    parser.add_argument("--dir", help="独立安装目录，默认 %s" % DEFAULT_DIR)
-    parser.add_argument("--project-name", default=DEFAULT_PROJECT, help="独立 Compose 项目名，默认 %s" % DEFAULT_PROJECT)
-    parser.add_argument("--email", default=None, help="独立 Caddy ACME 通知邮箱（可留空）")
-    parser.add_argument("--expected-ip", help="预期公网 IPv4，用于严格比对域名 A 记录")
-    parser.add_argument("--hub-bind-ip", help="npm-remote/manual 模式的 Hub 监听私网 IPv4")
-    parser.add_argument("--trusted-proxies", help="npm-remote/manual 模式的私网可信代理 IP/CIDR（逗号分隔）")
-    parser.add_argument("--npm-network", help="npm-same 模式共享 Docker 网络名，默认 %s" % DEFAULT_NPM_NETWORK)
-    parser.add_argument("--npm-container", help="npm-same 模式现有 NPM 容器名（网络中唯一容器时可省略）")
-    parser.add_argument("--npm-ip", help="npm-same 模式 NPM 容器在该网络上的单个私网 IPv4（禁止网段）")
-    parser.add_argument("--no-geoip", action="store_true", help="新装时关闭外部 IP 归属地查询（默认开启）")
-    parser.add_argument("--yes", action="store_true", help="明确同意执行安装（非交互环境必需）")
-    parser.add_argument("--dry-run", action="store_true", help="只读预检并展示计划，不做任何更改")
+    parser.add_argument("--lang", choices=LANGUAGES, default="zh", help="language / 语言: zh, en (default/默认: zh)")
+    parser.add_argument("--domain", help=T("主控域名（仅 A 记录 IPv4，如 sec.example.com）"))
+    parser.add_argument("--mode", choices=("auto",) + MODES, default="auto", help=T("反向代理模式，默认 auto"))
+    parser.add_argument("--dir", help=T("独立安装目录，默认 %s") % DEFAULT_DIR)
+    parser.add_argument("--project-name", default=DEFAULT_PROJECT, help=T("独立 Compose 项目名，默认 %s") % DEFAULT_PROJECT)
+    parser.add_argument("--email", default=None, help=T("独立 Caddy ACME 通知邮箱（可留空）"))
+    parser.add_argument("--expected-ip", help=T("预期公网 IPv4，用于严格比对域名 A 记录"))
+    parser.add_argument("--hub-bind-ip", help=T("npm-remote/manual 模式的 Hub 监听私网 IPv4"))
+    parser.add_argument("--trusted-proxies", help=T("npm-remote/manual 模式的私网可信代理 IP/CIDR（逗号分隔）"))
+    parser.add_argument("--npm-network", help=T("npm-same 模式共享 Docker 网络名，默认 %s") % DEFAULT_NPM_NETWORK)
+    parser.add_argument("--npm-container", help=T("npm-same 模式现有 NPM 容器名（网络中唯一容器时可省略）"))
+    parser.add_argument("--npm-ip", help=T("npm-same 模式 NPM 容器在该网络上的单个私网 IPv4（禁止网段）"))
+    parser.add_argument("--no-geoip", action="store_true", help=T("新装时关闭外部 IP 归属地查询（默认开启）"))
+    parser.add_argument("--yes", action="store_true", help=T("明确同意执行安装（非交互环境必需）"))
+    parser.add_argument("--dry-run", action="store_true", help=T("只读预检并展示计划，不做任何更改"))
     parser.add_argument("--check", "--recheck", dest="check", action="store_true",
-                        help="只读复查已安装主控（退出码 0=已就绪，3=待配置，1=异常）")
+                        help=T("只读复查已安装主控（退出码 0=已就绪，3=待配置，1=异常）"))
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    set_language(requested_language(arguments))
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(arguments)
+    set_language(args.lang)
     if args.check and args.no_geoip:
-        parser.error("--check 只读，--no-geoip 仅用于新装或预检")
+        parser.error(T("--check 只读，--no-geoip 仅用于新装或预检"))
     if args.check and args.dry_run:
-        parser.error("--check 与 --dry-run 不能同时使用")
+        parser.error(T("--check 与 --dry-run 不能同时使用"))
     try:
         if args.check:
             return do_check(args)
         return run_install(args)
     except ValidationError as exc:
-        print("错误: %s" % exc, file=sys.stderr)
+        print(T("错误: %s") % exc, file=sys.stderr)
         return 2
     except InstallerError as exc:
-        print("错误: %s" % exc, file=sys.stderr)
+        print(T("错误: %s") % exc, file=sys.stderr)
         return 1
     except KeyboardInterrupt:
-        print("\n已取消。", file=sys.stderr)
+        print("\n" + T("已取消。"), file=sys.stderr)
         return 130
+
+
+# Display text only. Keys are the Chinese source strings passed to T() or whole comment lines passed to localize().
+ENGLISH: Dict[str, str] = {
+    "独立 Caddy 容器（全新主机推荐）":
+        "Standalone Caddy container (recommended for a new server)",
+    "已有宿主机 Nginx（仅生成站点片段）":
+        "Existing Nginx on this host (generates a site snippet only)",
+    "已有宿主机 Caddy（仅生成站点片段）":
+        "Existing Caddy on this host (generates a site snippet only)",
+    "同机 Nginx Proxy Manager（共享 Docker 网络）":
+        "Nginx Proxy Manager on this host (shared Docker network)",
+    "异机 Nginx Proxy Manager（私网回源）":
+        "Nginx Proxy Manager on another host (private network upstream)",
+    "手动反向代理（输出参数与片段）":
+        "Manual reverse proxy (prints settings and snippets)",
+    "域名不能为空或包含首尾空白":
+        "The domain must not be empty or have leading or trailing spaces",
+    "域名格式无效，仅支持 ASCII 域名（如 sec.example.com），不支持协议、路径或端口":
+        "Invalid domain. Use an ASCII domain such as sec.example.com, without a protocol, path or port",
+    "邮箱格式无效":
+        "Invalid email address",
+    "IPv4 地址":
+        "IPv4 address",
+    "%s 格式无效":
+        "%s: invalid format",
+    "%s 必须是 IPv4 地址（不支持 IPv6）：%s":
+        "%s must be an IPv4 address (IPv6 is not supported): %s",
+    "%s 必须是私网 IPv4，拒绝公网/未指定地址：%s":
+        "%s must be a private IPv4 address; public and unspecified addresses are rejected: %s",
+    "%s 不能是回环地址：%s":
+        "%s must not be a loopback address: %s",
+    "Hub 监听地址":
+        "Hub listen address",
+    "manual 模式仅支持 127.0.0.1 作为回环监听地址，拒绝其他回环地址：%s":
+        "In manual mode, 127.0.0.1 is the only loopback listen address allowed; rejected: %s",
+    "容器名格式无效（仅允许字母、数字、点、下划线和连字符）":
+        "Invalid container name (only letters, digits, dots, underscores and hyphens are allowed)",
+    "必须显式配置可信代理来源（逗号分隔的私网 IPv4 或 CIDR）":
+        "Trusted proxy sources must be set explicitly (comma-separated private IPv4 addresses or CIDRs)",
+    "可信代理来源包含非法空白或换行":
+        "Trusted proxy sources contain invalid spaces or line breaks",
+    "可信代理来源格式无效：%r":
+        "Invalid trusted proxy source: %r",
+    "可信代理来源格式无效：%s":
+        "Invalid trusted proxy source: %s",
+    "可信代理来源仅支持 IPv4（DNS 仅使用 IPv4）：%s":
+        "Trusted proxy sources must be IPv4 (DNS is IPv4 only): %s",
+    "可信代理来源必须是受限私网 IPv4/CIDR（禁止 0.0.0.0/0、公网或链路本地）：%s":
+        "Trusted proxy sources must be private IPv4 addresses or CIDRs (0.0.0.0/0, public and link-local ranges are not allowed): %s",
+    "该模式的可信代理来源不能是回环地址：%s":
+        "Trusted proxy sources must not be loopback addresses in this mode: %s",
+    "可信代理来源不能为空":
+        "Trusted proxy sources must not be empty",
+    "项目名只能包含小写字母、数字、下划线和连字符，且以字母或数字开头":
+        "The project name may contain only lowercase letters, digits, underscores and hyphens, and must start with a letter or digit",
+    "Docker 网络名格式无效":
+        "Invalid Docker network name",
+    "不能使用 Docker 内置网络（bridge/host/none/default），请使用独立网络名":
+        "Docker's built-in networks (bridge/host/none/default) cannot be used; choose a dedicated network name",
+    "安装目录格式无效（需要绝对路径，且不含空格或控制字符）":
+        "Invalid installation directory (use an absolute path without spaces or control characters)",
+    "安装目录必须是绝对路径且不能是根目录":
+        "The installation directory must be an absolute path and must not be the root directory",
+    "安装目录包含非法路径片段：%s":
+        "The installation directory contains an invalid path segment: %s",
+    "内部错误：命令必须以参数列表传递":
+        "Internal error: commands must be passed as an argument list",
+    "命令执行超时：%s":
+        "Command timed out: %s",
+    "无法执行命令 %s：%s":
+        "Could not run command %s: %s",
+    "%s失败":
+        "Step failed: %s",
+    "命令执行":
+        "Run command",
+    "%s（退出码 %s）：%s%s":
+        "%s (exit code %s): %s%s",
+    "；":
+        "; ",
+    "# 管理员账号（SECWATCH_ADMIN_PASS 留空时首次建库自动生成 0600 初始密码文件；改密后删除该文件）":
+        "# Administrator account (if SECWATCH_ADMIN_PASS is empty, an initial password file with mode 0600 is created on first start; delete it after changing the password)",
+    "# 宿主机监听地址与端口（容器内固定监听 8780）":
+        "# Host listen address and port (the container always listens on 8780)",
+    "# 反向代理与 Cookie 安全":
+        "# Reverse proxy and cookie security",
+    "# GeoIP 默认将待查询的公网 IP 发往 ipwho.is，结果在本机缓存 30 天。false 仅关闭 GeoIP 外部查询。":
+        "# By default, GeoIP sends the public IPs to look up to ipwho.is and caches results locally for 30 days. false only turns off these external lookups.",
+    "# 仅发布 80/443；Caddy 共享本服务网络命名空间，Hub 8780 不对宿主机发布。":
+        "# Publishes 80/443 only. Caddy shares this service's network namespace, and Hub port 8780 is not published to the host.",
+    "# 与 Hub 共享回环命名空间，仅通过 127.0.0.1:8780 访问 Hub；只发布 80/443。":
+        "# Shares the loopback namespace with the Hub and reaches it only through 127.0.0.1:8780. Publishes 80/443 only.",
+    "# 保障 /api/stream SSE 实时事件流不被缓冲":
+        "# Keep the /api/stream SSE live event stream unbuffered",
+    "# Generated by SecWatch install-hub — 独立站点片段，不会自动修改/重载现有 Nginx。":
+        "# Generated by SecWatch install-hub — standalone site snippet; your existing Nginx is not modified or reloaded.",
+    "# 请自行放入 Nginx include 目录、准备域名证书并执行 nginx -t && systemctl reload nginx。":
+        "# Place it in the Nginx include directory, prepare the domain certificate, then run nginx -t && systemctl reload nginx.",
+    "# Generated by SecWatch install-hub — 独立站点片段，不会自动修改/重载现有 Caddy。":
+        "# Generated by SecWatch install-hub — standalone site snippet; your existing Caddy is not modified or reloaded.",
+    "# 请在现有 Caddyfile 中 import 本文件后自行执行 caddy validate 并重载服务。":
+        "# Import this file from your existing Caddyfile, then run caddy validate and reload the service.",
+    "# Nginx Proxy Manager -> Edit Proxy Host -> Advanced 标签页粘贴以下内容":
+        "# Nginx Proxy Manager -> Edit Proxy Host -> paste the following into the Advanced tab",
+    "# 作用：关闭响应缓冲与缓存，保障 /api/stream SSE 实时事件流不断连、不延迟":
+        "# Purpose: turn off response buffering and caching so the /api/stream SSE live event stream is not interrupted or delayed",
+    "SecWatch Hub 反向代理说明（由 install-hub 生成）":
+        "SecWatch Hub reverse proxy guide (generated by install-hub)",
+    "域名: %s":
+        "Domain: %s",
+    "模式: %s（%s）":
+        "Mode: %s (%s)",
+    "Hub 地址（容器/主机侧）: %s:%s":
+        "Hub address (container/host side): %s:%s",
+    "注意: 安装器不会自动修改或重载现有代理服务，以下步骤需你确认后手动执行。":
+        "Note: The installer does not modify or reload existing proxy services. Review the steps below and run them yourself.",
+    "1. 准备域名证书（如 /etc/letsencrypt/live/%s/fullchain.pem 与 privkey.pem），或修改片段中的证书路径。":
+        "1. Prepare the domain certificate (such as /etc/letsencrypt/live/%s/fullchain.pem and privkey.pem), or change the certificate paths in the snippet.",
+    "2. 将 %s/proxy/secwatch-hub.nginx.conf 复制到现有 Nginx 的 include 目录（如 /etc/nginx/conf.d/secwatch-hub.conf）。":
+        "2. Copy %s/proxy/secwatch-hub.nginx.conf to your Nginx include directory (such as /etc/nginx/conf.d/secwatch-hub.conf).",
+    "3. 先执行 nginx -t 验证，再自行重载 Nginx（如 systemctl reload nginx）。":
+        "3. Run nginx -t to validate first, then reload Nginx yourself (for example, systemctl reload nginx).",
+    "4. 确认 DNS A 记录指向本机公网 IPv4，并且 80/443 仅由可信入口开放。":
+        "4. Make sure the DNS A record points to this server's public IPv4 address and that 80/443 are open only through trusted entry points.",
+    "5. 本机回环映射的可信来源由独立 Docker bridge %s 的网关 /32 自动确定（%s）。":
+        "5. For the loopback mapping, the trusted source is set automatically from the /32 gateway of the dedicated Docker bridge %s (%s).",
+    "6. 完成后执行: %s --check --dir %s":
+        "6. When finished, run: %s --lang en --check --dir %s",
+    "1. 将 %s/proxy/secwatch-hub.caddy 单独复制到 Caddy 进程可读的位置（如 /etc/caddy/secwatch-hub.caddy，按需设为 root:caddy 0640）。":
+        "1. Copy %s/proxy/secwatch-hub.caddy on its own to a location the Caddy process can read (such as /etc/caddy/secwatch-hub.caddy, with root:caddy 0640 if needed).",
+    "2. 在现有 Caddyfile 中 import 该副本（例如 import /etc/caddy/secwatch-hub.caddy），不要直接 import %s 下 0700 目录内的原文件。":
+        "2. Import that copy in your existing Caddyfile (for example, import /etc/caddy/secwatch-hub.caddy). Do not import the original file from the 0700 directory under %s.",
+    "3. 禁止放宽 %s 及其 proxy 子目录的 0700/0700 权限；先执行 caddy validate，再自行重载 Caddy。":
+        "3. Do not loosen the 0700/0700 permissions on %s or its proxy subdirectory. Run caddy validate first, then reload Caddy yourself.",
+    "4. 确认 DNS A 记录指向本机公网 IPv4，并且 80/443 可达。":
+        "4. Make sure the DNS A record points to this server's public IPv4 address and that 80/443 are reachable.",
+    "1. 本部署未向宿主机发布 8780；Hub 加入现有 Docker 网络 %s，只信任 NPM 容器在该网络上的单个 IP: %s（容器 %s）。":
+        "1. This deployment does not publish 8780 to the host. The Hub joins the existing Docker network %s and trusts only the NPM container's single IP on that network: %s (container %s).",
+    "2. 安装器不会创建空网并信任整段；若需调整来源，请先确保 NPM 已接入该网络，再用 --npm-container 或 --npm-ip 指定。":
+        "2. The installer does not create an empty network and trust its whole range. To change the source, connect NPM to the network first, then specify it with --npm-container or --npm-ip.",
+    "3. 在 NPM 新建 Proxy Host: 域名 %s -> 主机 secwatch-hub，端口 8780（两者需在同一 Docker 网络）。":
+        "3. Create a Proxy Host in NPM: domain %s -> host secwatch-hub, port 8780 (both must be on the same Docker network).",
+    "4. 启用 Websockets Support 与 Force SSL/证书；在 Advanced 粘贴复制后的 Proxy Host 配置内容（参考 %s/proxy/secwatch-hub.npm-advanced.conf）。":
+        "4. Turn on Websockets Support and Force SSL/certificate. Paste the contents of %s/proxy/secwatch-hub.npm-advanced.conf into Advanced.",
+    "5. 不要将 Hub 端口映射到 0.0.0.0，也不要把可信来源放宽为整个网段、0.0.0.0/0 或公网地址。":
+        "5. Do not map the Hub port to 0.0.0.0, and do not widen the trusted source to a whole subnet, 0.0.0.0/0 or a public address.",
+    "1. 在 NPM（异机）新建 Proxy Host: 域名 %s -> 主机 %s，端口 8780。":
+        "1. Create a Proxy Host in NPM (on the other host): domain %s -> host %s, port 8780.",
+    "2. 启用 Websockets Support 与 Force SSL/证书；在 Advanced 粘贴 proxy/secwatch-hub.npm-advanced.conf 的内容。":
+        "2. Turn on Websockets Support and Force SSL/certificate. Paste the contents of proxy/secwatch-hub.npm-advanced.conf into Advanced.",
+    "3. 云安全组/防火墙仅允许 NPM 可信来源（%s）访问本机 %s:8780，禁止对公网开放 8780。":
+        "3. In your cloud security group or firewall, allow only the trusted NPM source (%s) to reach %s:8780 on this server. Never open 8780 to the public.",
+    "4. 域名 A 记录指向异机入口（NPM 主机）公网 IPv4，不是主控机；严格校验入口 IP 请安装时传 --expected-ip。":
+        "4. The domain's A record must point to the public IPv4 address of the entry host (the NPM host), not this Hub server. To check the entry IP strictly, pass --expected-ip during installation.",
+    "5. 完成后执行: %s --check --dir %s":
+        "5. When finished, run: %s --lang en --check --dir %s",
+    "本机回环映射已由独立 Docker bridge %s 的网关 /32 自动确定可信来源: %s。":
+        "For the loopback mapping, the trusted source is set automatically from the /32 gateway of the dedicated Docker bridge %s: %s.",
+    "可信代理来源限定为反代实际 IP/CIDR: %s；禁止 0.0.0.0/0 与外部公网网段。":
+        "Trusted proxy sources are limited to the reverse proxy's actual IP/CIDR: %s. Do not use 0.0.0.0/0 or public ranges.",
+    "1. 将 HTTPS 域名 %s 反向代理到 http://%s:8780。":
+        "1. Reverse proxy the HTTPS domain %s to http://%s:8780.",
+    "2. 在反代上配置有效证书、HTTP->HTTPS 跳转，并传递 Host / X-Real-IP / X-Forwarded-For / X-Forwarded-Proto。":
+        "2. On the reverse proxy, set up a valid certificate and an HTTP->HTTPS redirect, and forward Host / X-Real-IP / X-Forwarded-For / X-Forwarded-Proto.",
+    "3. 关闭响应缓冲与缓存（SSE: proxy_buffering off; proxy_cache off; proxy_read_timeout 3600s;）。":
+        "3. Turn off response buffering and caching (SSE: proxy_buffering off; proxy_cache off; proxy_read_timeout 3600s;).",
+    "5. 如需复用同目录片段，请复制到反代进程可读位置；不要放宽 %s 的 0700 权限。防火墙仅允许可信反代访问 8780。":
+        "5. To reuse the snippets in this directory, copy them to a location the reverse proxy can read. Do not loosen the 0700 permissions on %s. In the firewall, allow only the trusted reverse proxy to reach 8780.",
+    "Caddy 独立容器自动处理 HTTPS 与证书，无需手动代理配置。":
+        "The standalone Caddy container handles HTTPS and certificates automatically. No manual proxy setup is needed.",
+    "生成的文件:":
+        "Generated files:",
+    "本机 IPv4":
+        "Local IPv4",
+    "读取 Docker 网络 %s 失败：%s":
+        "Could not read Docker network %s: %s",
+    "Docker 网络 %s 返回了无法解析的信息":
+        "Docker network %s returned information that could not be parsed",
+    "Docker 网络 %s 信息为空":
+        "Docker network %s returned no information",
+    "Docker 网络 %s 使用 %s 驱动，不能作为受限代理网络":
+        "Docker network %s uses the %s driver and cannot serve as a restricted proxy network",
+    "Docker 网络 %s 的子网格式无效：%s":
+        "Docker network %s has an invalid subnet: %s",
+    "Docker 网络 %s 的子网不可作为受限可信来源：%s":
+        "The subnet of Docker network %s cannot be used as a restricted trusted source: %s",
+    "Docker 网络网关":
+        "Docker network gateway",
+    "Docker 网络 %s 的网关不可用：%s":
+        "The gateway of Docker network %s cannot be used: %s",
+    "Docker 网络 %s 没有可用的私有 IPv4 子网":
+        "Docker network %s has no usable private IPv4 subnet",
+    "Docker 网络 %s 的网关 %s 不在其私有 IPv4 子网内":
+        "In Docker network %s, gateway %s is outside its private IPv4 subnets",
+    "容器网络地址":
+        "Container network address",
+    "无法读取容器 %s：%s":
+        "Could not read container %s: %s",
+    "容器 %s 返回了无法解析的信息":
+        "Container %s returned information that could not be parsed",
+    "容器 %s 信息为空":
+        "Container %s returned no information",
+    "容器 %s 未连接到 Docker 网络 %s":
+        "Container %s is not connected to Docker network %s",
+    "NPM 容器地址":
+        "NPM container address",
+    "Docker 网络 %s 不存在；安装器不会创建空网后信任整段，请先让 NPM 接入现有网络再重试":
+        "Docker network %s does not exist. The installer does not create an empty network and trust its whole range; connect NPM to an existing network first, then try again",
+    "NPM 共享网络 %s 驱动为 %s，请使用隔离的 bridge 网络":
+        "Shared NPM network %s uses the %s driver; use an isolated bridge network",
+    "NPM 来源 IP":
+        "NPM source IP",
+    "--npm-ip 与 --npm-container 在网络 %s 上的地址不一致":
+        "--npm-ip and --npm-container have different addresses on network %s",
+    "容器 %s 的地址 %s 未出现在网络 %s 的连接列表中":
+        "Container %s, address %s, is not in the connection list of network %s",
+    "--npm-ip %s 不是网络 %s 上已连接容器的地址；请先将 NPM 接入该网络":
+        "--npm-ip %s is not the address of a container connected to network %s; connect NPM to that network first",
+    "Docker 网络 %s 中没有已连接的 NPM 容器；请先接入 NPM，并用 --npm-container 或 --npm-ip 指定来源":
+        "Docker network %s has no connected NPM container; connect NPM first, then specify the source with --npm-container or --npm-ip",
+    "Docker 网络 %s 连接了多个容器/地址（%s）；请用 --npm-container 或 --npm-ip 明确指定 NPM 单个来源":
+        "Docker network %s has several containers or addresses (%s); specify the single NPM source with --npm-container or --npm-ip",
+    "NPM 来源 IP %s 不属于 Docker 网络 %s 的私有 IPv4 子网":
+        "NPM source IP %s is not in a private IPv4 subnet of Docker network %s",
+    "Docker 网络 %s 已存在，拒绝复用旧网络；请更换 --project-name 或人工确认后处理":
+        "Docker network %s already exists and will not be reused; change --project-name, or check the network and deal with it yourself",
+    "创建独立入口 Docker 网络":
+        "Create the dedicated ingress Docker network",
+    "独立 Docker 网络 %s 创建后仍无法读取，请手工检查":
+        "Dedicated Docker network %s still cannot be read after creation; check it manually",
+    "独立入口网络 %s 驱动不是 bridge，拒绝继续":
+        "The driver of dedicated ingress network %s is not bridge; stopping",
+    "独立 Docker 网络 %s 未返回网关地址，无法确定可信来源":
+        "Dedicated Docker network %s returned no gateway address, so the trusted source cannot be determined",
+    "不支持的模式：%s":
+        "Unsupported mode: %s",
+    "预期公网 IP":
+        "Expected public IP",
+    "该模式自动推导可信代理来源，无需传入 --trusted-proxies":
+        "This mode determines the trusted proxy source automatically; do not pass --trusted-proxies",
+    "该模式固定使用 127.0.0.1，不能指定其他 --hub-bind-ip":
+        "This mode always uses 127.0.0.1; no other --hub-bind-ip can be set",
+    "npm-remote 模式必须指定 --hub-bind-ip（主控机私网 IPv4）":
+        "npm-remote mode requires --hub-bind-ip (the Hub server's private IPv4 address)",
+    "npm-remote 模式必须显式指定 --trusted-proxies（异机 NPM 的私网 IP/CIDR）":
+        "npm-remote mode requires --trusted-proxies (the private IP/CIDR of the remote NPM)",
+    "manual 本机回环模式由安装器创建独立 Docker bridge 并自动信任网关 /32，不能手动指定 --trusted-proxies":
+        "In manual mode with loopback, the installer creates a dedicated Docker bridge and trusts its /32 gateway automatically; --trusted-proxies cannot be set",
+    "manual 模式绑定非回环地址时必须显式指定 --trusted-proxies":
+        "In manual mode, --trusted-proxies is required when binding to a non-loopback address",
+    "域名 %s 未解析到 IPv4 A 记录（仅检查 IPv4，请先配置 A 记录并等待生效）":
+        "Domain %s has no IPv4 A record (only IPv4 is checked; add an A record and wait for it to take effect)",
+    "无 IPv4 A 记录":
+        "No IPv4 A record",
+    "域名 %s 的 A 记录包含非公网 IPv4：%s，自动 HTTPS 需要公网 IPv4":
+        "The A record of domain %s contains a non-public IPv4 address: %s. Automatic HTTPS needs a public IPv4 address",
+    "A 记录: %s":
+        "A record: %s",
+    "域名 %s 的 A 记录（%s）与预期 IP %s 不一致":
+        "The A record of domain %s (%s) does not match the expected IP %s",
+    "；预期 IP: %s":
+        "; expected IP: %s",
+    "异机入口模式不默认比对本机 IPv4；如需校验入口公网 IP，请显式传入 --expected-ip 后复查":
+        "When the entry point is on another host, the A record is not compared with this server's IPv4 address by default. To verify the entry point's public IP, check again with --expected-ip",
+    "；未指定 --expected-ip（不比对主控机 IP）":
+        "; --expected-ip not set (not compared with the Hub server's IP)",
+    "无法自动判断本机公网 IPv4；已确认存在 A 记录但未做目标 IP 比对，可用 --expected-ip 指定后复查":
+        "Could not determine this server's public IPv4 address. An A record exists, but its target was not compared; you can check again with --expected-ip",
+    "域名 %s 的 A 记录（%s）与本机公网 IPv4 %s 不一致":
+        "The A record of domain %s (%s) does not match this server's public IPv4 address %s",
+    "；本机 IP: %s":
+        "; this server's IP: %s",
+    "本机检测到非公网 IPv4（%s）；已确认存在公网 A 记录但未严格比对目标 IP，NAT/代理环境下请用 --expected-ip 指定公网 IP":
+        "This server has a non-public IPv4 address (%s). A public A record exists, but its target was not strictly compared. Behind NAT or a proxy, specify the public IP with --expected-ip",
+    "；本机检测: %s（非公网）":
+        "; detected on this server: %s (not public)",
+    "系统":
+        "System",
+    "仅支持 Debian/Ubuntu（amd64/arm64），当前: %s %s / %s":
+        "Only Debian/Ubuntu (amd64/arm64) is supported; current system: %s %s / %s",
+    "权限":
+        "Permissions",
+    "root 权限":
+        "root access",
+    "安装需要 root 权限（请在已具备 root 权限的会话中运行 %s）；只读预检也不会修改系统":
+        "Installation requires root access (run %s --lang en in a root session). A read-only pre-check does not change the system either",
+    "未安装 Docker；同意后将按官方 apt 仓库安装缺失组件（apt 使用 --no-remove，不卸载/不移除任何已有软件包，不改防火墙）":
+        "Docker is not installed. After you confirm, missing components are installed from the official apt repository (apt uses --no-remove; no existing packages are uninstalled or removed, and the firewall is not changed)",
+    "未安装 Docker 且未找到 apt-get，无法自动安装（仅支持 Debian/Ubuntu）":
+        "Docker is not installed and apt-get was not found, so it cannot be installed automatically (Debian/Ubuntu only)",
+    "当前系统不在支持范围内，无法自动安装 Docker":
+        "This system is not supported, so Docker cannot be installed automatically",
+    "检测到 docker 命令但无法正常执行（请检查本地 Docker 安装）":
+        "The docker command exists but does not run properly (check your local Docker installation)",
+    "Docker 守护进程不可用；仅使用本地 %s，请先确认/启动 Docker 服务":
+        "The Docker daemon is not available. Only the local %s is used; check or start the Docker service first",
+    "已存在 Docker 引擎但缺少 Compose v2；为避免改动现有引擎，安装器不会自动安装/升级 Docker 软件包，请先手动补齐 docker compose v2 后重试":
+        "Docker Engine is installed but Compose v2 is missing. To avoid changing the existing engine, the installer does not install or upgrade Docker packages; install docker compose v2 manually, then try again",
+    "Docker/Compose 可用（本地 socket）":
+        "Docker/Compose available (local socket)",
+    "目标目录":
+        "Target directory",
+    "目标目录已存在，拒绝覆盖：%s":
+        "The target directory already exists and will not be overwritten: %s",
+    "目标目录的父目录不存在或不是目录：%s":
+        "The parent of the target directory does not exist or is not a directory: %s",
+    "%s（不存在，将新建；不覆盖已有路径）":
+        "%s (does not exist and will be created; existing paths are not overwritten)",
+    "已有实例":
+        "Existing instance",
+    "已存在容器名 %s，拒绝覆盖已有实例":
+        "A container named %s already exists; the existing instance will not be overwritten",
+    "已存在同名 Compose 项目 %s，拒绝覆盖；如需复查请用 --check":
+        "A Compose project named %s already exists and will not be overwritten; use --check to check it",
+    "未发现同名容器或 Compose 项目":
+        "No container or Compose project with the same name found",
+    "Docker 尚未就绪，安装时会再次检查名称冲突":
+        "Docker is not ready yet; name conflicts are checked again during installation",
+    "检测到现有 Nginx；默认仅生成独立站点片段，不自动接管或重载现有服务":
+        "Existing Nginx found. By default, only a standalone site snippet is generated; existing services are not taken over or reloaded",
+    "检测到现有 Caddy；默认仅生成独立站点片段，不自动接管或重载现有服务":
+        "Existing Caddy found. By default, only a standalone site snippet is generated; existing services are not taken over or reloaded",
+    "端口":
+        "Ports",
+    "无法读取端口占用情况，请自行确认端口可用":
+        "Could not read which ports are in use; make sure the ports are available",
+    "无法读取端口占用情况":
+        "Could not read which ports are in use",
+    "端口 %s 已被占用；独立 Caddy 模式需要 80/443 空闲，已有站点请改用 nginx/host-caddy/npm-same/manual":
+        "Port %s is already in use. Standalone Caddy mode needs 80/443 free; if you already host sites here, use nginx/host-caddy/npm-same/manual instead",
+    "80/443 空闲；唯一发布的端口为 80/443":
+        "80/443 are free; only ports 80/443 are published",
+    "127.0.0.1:8780 已被占用，无法绑定 Hub 回环端口":
+        "127.0.0.1:8780 is already in use, so the Hub loopback port cannot be bound",
+    "Hub 仅绑定 127.0.0.1:8780，供现有宿主机反代访问":
+        "The Hub binds only to 127.0.0.1:8780, for the existing reverse proxy on this host",
+    "不向宿主机发布 Hub 端口；仅通过现有 Docker 网络 %s 访问":
+        "The Hub port is not published to the host; it is reachable only through the existing Docker network %s",
+    "端口 8780 已被占用，无法绑定 %s:8780":
+        "Port 8780 is already in use, so %s:8780 cannot be bound",
+    "Hub 绑定 %s:8780（Compose 使用校验后的字面量，仅私网/回环）":
+        "The Hub binds to %s:8780 (Compose uses the validated literal address; private or loopback only)",
+    "入口网络":
+        "Ingress network",
+    "无法检查 Docker 网络 %s：%s":
+        "Could not check Docker network %s: %s",
+    "将创建独立 Docker bridge %s（不复用旧网络），并读取网关 /32 作为可信来源":
+        "A dedicated Docker bridge %s will be created (no existing network is reused), and its /32 gateway will be the trusted source",
+    "Docker 就绪后将创建独立 Docker bridge %s 并读取网关 /32（不复用旧网络）":
+        "Once Docker is ready, a dedicated Docker bridge %s will be created and its /32 gateway read (no existing network is reused)",
+    "NPM 来源":
+        "NPM source",
+    "现有 Docker 网络 %s 中仅信任 NPM 单个 IP: %s（容器 %s）":
+        "On the existing Docker network %s, only the single NPM IP is trusted: %s (container %s)",
+    "npm-same 需要已运行的 Docker 和已连接 NPM 的现有网络 %s；安装器不会创建空网并信任整段":
+        "npm-same needs Docker running and the existing network %s with NPM connected; the installer does not create an empty network and trust its whole range",
+    "可信来源":
+        "Trusted source",
+    "仅信任异机 NPM 私网来源: %s":
+        "Only the private source of the remote NPM is trusted: %s",
+    "手动反代参数: 上游 %s:8780；可信来源来自独立桥接网关 /32（部署时写入）":
+        "Manual proxy settings: upstream %s:8780; the trusted source is the dedicated bridge's /32 gateway (written during deployment)",
+    "手动反代参数: 上游 %s:8780，可信来源 %s":
+        "Manual proxy settings: upstream %s:8780, trusted source %s",
+    "本机回环映射经独立 Docker bridge %s；网关 /32 在部署时读取并写入可信来源":
+        "The loopback mapping goes through the dedicated Docker bridge %s; its /32 gateway is read during deployment and written as the trusted source",
+    "独立 Caddy 共享回环命名空间，仅信任 127.0.0.1/32":
+        "Standalone Caddy shares the loopback namespace; only 127.0.0.1/32 is trusted",
+    "直连模式建议域名 A 记录保持 DNS only（不经 CDN 代理），并确保公网 80/443 可达本机":
+        "In direct mode, keep the domain's A record set to DNS only (no CDN proxy), and make sure this server is reachable on public ports 80/443",
+    "GeoIP 已开启。Hub 会按需将登录、访客和事件来源的公网 IP 发往 ipwho.is，结果在本机缓存 30 天。不希望外发这些查询时，请取消并加 --no-geoip 重新运行。":
+        "GeoIP is on. When needed, the Hub sends the public IPs of logins, visitors and event sources to ipwho.is and caches results locally for 30 days. To avoid sending these lookups, cancel and run again with --no-geoip.",
+    "GeoIP 已关闭。Hub 不会向外部服务查询 IP 归属地。":
+        "GeoIP is off. The Hub does not look up IP locations through external services.",
+    "从 Docker 官方 apt 仓库安装缺失组件（apt --no-remove；已有 docker.sources/第三方 Docker 源时不重复添加；不卸载/不移除任何已有软件包，不修改防火墙）":
+        "Install missing components from Docker's official apt repository (apt --no-remove; no duplicate source is added if docker.sources or a third-party Docker source exists; no existing packages are uninstalled or removed, and the firewall is not changed)",
+    "创建独立 Docker bridge 网络 %s（拒绝复用旧网络；仅本项目 Hub 使用，读取网关 /32 写入可信来源）":
+        "Create a dedicated Docker bridge network %s (existing networks are not reused; only this project's Hub uses it; its /32 gateway is written as the trusted source)",
+    "复用现有 Docker 网络 %s 并只信任 NPM 容器单个 IP %s（不创建空网、不信任整个网段）":
+        "Reuse the existing Docker network %s and trust only the NPM container's single IP %s (no empty network is created and the whole subnet is not trusted)",
+    "（部署时再次校验）":
+        "(checked again during deployment)",
+    "创建独立目录 %s 并写入配置（已存在则拒绝；使用独占创建，不覆盖任何文件）":
+        "Create a dedicated directory %s and write the configuration (refused if it exists; files are created exclusively and never overwritten)",
+    "生成固定版本 %s 与 Caddy %s 的独立 Compose 项目 %s（仅发布 80/443，Hub 8780 不发布，.env 设 SECWATCH_HOST=127.0.0.1）":
+        "Generate a standalone Compose project with pinned versions: %s and Caddy %s, project %s (publishes 80/443 only; Hub port 8780 is not published; .env sets SECWATCH_HOST=127.0.0.1)",
+    "生成独立 Compose 项目 %s（不发布 Hub 端口，加入现有外部网络 %s）":
+        "Generate a standalone Compose project %s (the Hub port is not published; joins the existing external network %s)",
+    "生成独立 Compose 项目 %s（Hub 仅绑定字面量 %s:8780）":
+        "Generate a standalone Compose project %s (the Hub binds only to the literal address %s:8780)",
+    "proxy/ 下的独立配置片段与说明（不自动修改或重载现有 Nginx/Caddy/NPM）":
+        "standalone snippets and instructions under proxy/ (existing Nginx/Caddy/NPM is not modified or reloaded)",
+    "生成 %s":
+        "Generate %s",
+    "校验 Compose 配置，拉取固定镜像并启动项目，随后检查 Hub 健康与 HTTPS（区分待配置与已就绪）":
+        "Validate the Compose configuration, pull the pinned images and start the project, then check Hub health and HTTPS (reported as \"ready\" or \"configuration pending\")",
+    "不自动清理数据、不修改防火墙、不修改 DNS、不接管已有站点":
+        "Do not delete data, change the firewall, change DNS or take over existing sites",
+    "目录 %s 中没有 %s，不是本安装器创建的项目":
+        "Directory %s does not contain %s; it was not created by this installer",
+    "无法读取安装元数据 %s：%s":
+        "Could not read installation metadata %s: %s",
+    "安装元数据格式无效：%s":
+        "Invalid installation metadata: %s",
+    "安装元数据中的模式无效：%r":
+        "Invalid mode in installation metadata: %r",
+    "元数据目录与实际目录不一致":
+        "The directory in the metadata does not match the actual directory",
+    "安装元数据校验失败：%s":
+        "Installation metadata failed validation: %s",
+    "可信代理来源为空，拒绝写入配置":
+        "The trusted proxy source is empty; refusing to write the configuration",
+    "父目录不存在或不是目录：%s":
+        "The parent directory does not exist or is not a directory: %s",
+    "设置数据目录权限失败（需要 root，uid/gid=%s）：%s":
+        "Could not set permissions on the data directory (root required, uid/gid=%s): %s",
+    "仅支持 Debian/Ubuntu 的 amd64/arm64 官方 Docker apt 仓库":
+        "Only Docker's official apt repositories for Debian/Ubuntu on amd64/arm64 are supported",
+    "刷新 apt 索引":
+        "Refresh the apt index",
+    "安装官方仓库所需基础工具（--no-remove，不卸载软件包）":
+        "Install the basic tools needed for the official repository (--no-remove; no packages are uninstalled)",
+    "创建 apt 密钥目录":
+        "Create the apt keyring directory",
+    "下载 Docker 官方 GPG 公钥（不覆盖已有文件）":
+        "Download Docker's official GPG key (existing files are not overwritten)",
+    "写入 Docker 官方 apt 源（已有 docker.sources 或第三方 Docker 源时不重复添加）":
+        "Write Docker's official apt source (no duplicate is added if docker.sources or a third-party Docker source exists)",
+    "刷新 Docker 官方仓库索引":
+        "Refresh Docker's official repository index",
+    "安装 %s（--no-remove，不卸载、不移除任何已有软件包）":
+        "Install %s (--no-remove; no existing packages are uninstalled or removed)",
+    "docker 命令异常，无法继续；请先修复现有 Docker 安装":
+        "The docker command does not work properly, so installation cannot continue; fix the existing Docker installation first",
+    "已存在 Docker 引擎但缺少 Compose v2；为避免改动现有引擎，安装器不会自动安装或升级 Docker 软件包，请先手动补齐 docker compose v2 后重试":
+        "Docker Engine is installed but Compose v2 is missing. To avoid changing the existing engine, the installer does not install or upgrade Docker packages; install docker compose v2 manually, then try again",
+    "Docker 守护进程不可用；请先启动本地 Docker 服务":
+        "The Docker daemon is not available; start the local Docker service first",
+    "缺少 apt-get，无法从官方仓库安装 Docker":
+        "apt-get is missing, so Docker cannot be installed from the official repository",
+    "检测到已有文件 %s，但其中没有有效的 Docker 官方 apt 源（可能为空、仅注释或被禁用）；拒绝覆盖，请先人工检查/处理后重试":
+        "File %s already exists but contains no active official Docker apt source (it may be empty, commented out or disabled). It will not be overwritten; check and fix it yourself, then try again",
+    "密钥文件已存在，拒绝覆盖：%s":
+        "The key file already exists and will not be overwritten: %s",
+    "apt 源文件已存在，拒绝覆盖：%s":
+        "The apt source file already exists and will not be overwritten: %s",
+    "未知的 Docker 安装步骤：%s":
+        "Unknown Docker installation step: %s",
+    "Docker 组件安装后仍不可用；请检查 apt 输出与 Docker 服务状态，若存在软件包冲突请人工处理（安装器不会卸载任何软件包）":
+        "Docker is still not available after installing its components. Check the apt output and the Docker service status; resolve any package conflicts yourself (the installer never uninstalls packages)",
+    "没有可用的 IPv4 地址":
+        "No IPv4 address available",
+    "HTTPS 健康检查返回 HTTP %d":
+        "HTTPS health check returned HTTP %d",
+    "HTTPS /healthz 未返回 JSON status=ok":
+        "HTTPS /healthz did not return JSON status=ok",
+    "DNS 解析失败（仅 IPv4）":
+        "DNS lookup failed (IPv4 only)",
+    "TLS 证书校验失败":
+        "TLS certificate verification failed",
+    "TLS 握手失败":
+        "TLS handshake failed",
+    "HTTPS 连接失败：%s":
+        "HTTPS connection failed: %s",
+    "查询容器 %s 失败，拒绝继续：%s":
+        "Could not query container %s; stopping: %s",
+    "查询 Compose 项目 %s 失败，拒绝继续：%s":
+        "Could not query Compose project %s; stopping: %s",
+    "目标目录在安装前已出现，拒绝覆盖：%s":
+        "The target directory appeared before installation and will not be overwritten: %s",
+    "安装前检查发现已存在容器 %s，拒绝覆盖/冲突":
+        "Pre-installation check found an existing container %s; it will not be overwritten",
+    "安装前检查发现已存在同名 Compose 项目 %s，拒绝覆盖":
+        "Pre-installation check found an existing Compose project named %s; it will not be overwritten",
+    "容器 %s 不存在":
+        "Container %s does not exist",
+    "读取容器状态失败：%s":
+        "Could not read the container status: %s",
+    "无法解析容器状态":
+        "Could not parse the container status",
+    "容器状态为空":
+        "The container status is empty",
+    "容器 %s 不属于当前 Compose 项目 %s，拒绝误认其他实例":
+        "Container %s does not belong to the current Compose project %s; refusing to treat another instance as this one",
+    "容器 %s 的工作目录与当前安装目录不匹配，拒绝误认其他实例":
+        "The working directory of container %s does not match this installation directory; refusing to treat another instance as this one",
+    "容器健康检查启动中":
+        "Container health check is starting",
+    "Hub 健康检查失败":
+        "Hub health check failed",
+    "容器缺少健康检查状态":
+        "The container has no health check status",
+    "容器状态: %s":
+        "Container status: %s",
+    "容器状态异常: %s":
+        "Unexpected container status: %s",
+    "Hub 启动后未通过健康检查：%s":
+        "The Hub did not pass its health check after starting: %s",
+    "等待 Hub 健康检查超时：%s":
+        "Timed out waiting for the Hub health check: %s",
+    "缺少 npm-same 网络配置":
+        "The npm-same network setting is missing",
+    "Compose 配置校验":
+        "Validate the Compose configuration",
+    "  正在拉取固定镜像...":
+        "  Pulling pinned images...",
+    "拉取镜像":
+        "Pull images",
+    "  正在启动独立项目 %s...":
+        "  Starting standalone project %s...",
+    "启动服务":
+        "Start services",
+    "查看初始管理员密码（仅首次建库生成，权限 0600；以安装时 root 权限读取）: cat %s/data/secwatch.db.initial-password":
+        "View the initial administrator password (created on first start only, mode 0600; read it as root): cat %s/data/secwatch.db.initial-password",
+    "检查 DNS A 记录指向本机公网 IPv4（直连模式建议 DNS only），并确认安全组/防火墙放行 80/443。":
+        "Check that the DNS A record points to this server's public IPv4 address (DNS only is recommended in direct mode) and that your security group or firewall allows 80/443.",
+    "登录后立即修改 admin 密码并清理初始密码文件；建议启用两步验证并离线保存恢复码。":
+        "After signing in, change the admin password immediately and delete the initial password file. We recommend turning on two-factor authentication and keeping the recovery codes offline.",
+    "现有代理/站点未被自动修改，请按 %s/proxy/README.txt 手动接入独立站点片段或 NPM 配置。":
+        "Existing proxies and sites were not changed. Follow %s/proxy/README.txt to add the standalone site snippet or NPM settings yourself.",
+    "检查 DNS A 记录、安全组/防火墙 80/443 与 Caddy 日志（docker logs secwatch-caddy）":
+        "Check the DNS A record, ports 80/443 in the security group or firewall, and the Caddy logs (docker logs secwatch-caddy)",
+    "复制 %s/proxy/secwatch-hub.nginx.conf 到 Nginx include 目录，确认证书路径后 nginx -t 并重载":
+        "Copy %s/proxy/secwatch-hub.nginx.conf to the Nginx include directory, check the certificate paths, then run nginx -t and reload",
+    "复制 %s/proxy/secwatch-hub.caddy 到 Caddy 可读位置并 import 该副本后重载；不要放宽原 0700 目录权限":
+        "Copy %s/proxy/secwatch-hub.caddy to a location Caddy can read, import that copy and reload; do not loosen the original 0700 directory permissions",
+    "NPM 与 Hub 需同在网络 %s，代理目标 secwatch-hub:8780，仅信任 NPM 单 IP %s，粘贴 Advanced 片段":
+        "NPM and the Hub must both be on network %s. Proxy to secwatch-hub:8780, trust only the single NPM IP %s, and paste the Advanced snippet",
+    "在 NPM 配置代理目标 %s:8780 并粘贴 Advanced，仅允许可信来源 %s；域名指向异机入口":
+        "In NPM, set the proxy target to %s:8780 and paste the Advanced snippet. Allow only the trusted source %s, and point the domain to the remote entry host",
+    "按 %s/proxy/README.txt 配置反代、证书与转发头（可信来源 %s）":
+        "Follow %s/proxy/README.txt to set up the reverse proxy, certificate and forwarded headers (trusted source %s)",
+    "SecWatch 主控复查: %s（目录 %s，模式 %s）":
+        "SecWatch Hub check: %s (directory %s, mode %s)",
+    "[通过] Hub 容器健康":
+        "[OK] Hub container is healthy",
+    "[待完成] Hub 容器启动中：%s":
+        "[PENDING] Hub container is starting: %s",
+    "[异常] Hub 容器未就绪：%s":
+        "[ERROR] Hub container is not ready: %s",
+    "状态: 异常":
+        "Status: error",
+    "状态: 待配置":
+        "Status: configuration pending",
+    "下一步: %s":
+        "Next step: %s",
+    "[通过] HTTPS 健康检查 https://%s/healthz":
+        "[OK] HTTPS health check https://%s/healthz",
+    "[待完成] HTTPS 检查未通过：%s":
+        "[PENDING] HTTPS check did not pass: %s",
+    "状态: 已就绪":
+        "Status: ready",
+    "输入结束，已取消":
+        "Input ended; cancelled",
+    "输入无效: %s":
+        "Invalid input: %s",
+    "请选择反向代理方式:":
+        "Choose a reverse proxy mode:",
+    "选择模式（序号或名称%s）":
+        "Mode (number or name%s)",
+    "，回车默认 %s":
+        ", press Enter for %s",
+    "输入无效，请输入序号 1-%d 或模式名称。":
+        "Invalid input. Enter a number from 1 to %d, or a mode name.",
+    "ACME 通知邮箱（可留空）":
+        "ACME notification email (optional)",
+    "同机 NPM 共享 Docker 网络名（必须已有 NPM 接入）":
+        "Docker network shared with NPM on this host (NPM must already be connected)",
+    "NPM 容器名（可留空自动检测网络中唯一容器）":
+        "NPM container name (leave empty to detect the only container on the network)",
+    "主控机私网 IPv4 监听地址":
+        "Private IPv4 listen address of the Hub server",
+    "异机 NPM 可信来源（私网 IPv4/CIDR，禁止公网与 0.0.0.0/0）":
+        "Trusted source of the remote NPM (private IPv4/CIDR; public ranges and 0.0.0.0/0 are not allowed)",
+    "Hub 监听 IPv4（仅私网或 127.0.0.1）":
+        "Hub IPv4 listen address (private or 127.0.0.1 only)",
+    "反代可信来源（反代实际私网 IPv4/CIDR）":
+        "Trusted source of the reverse proxy (its actual private IPv4/CIDR)",
+    "通过":
+        "OK",
+    "注意":
+        "WARN",
+    "阻塞":
+        "BLOCKED",
+    "信息":
+        "INFO",
+    "注意事项:":
+        "Warnings:",
+    "阻塞项:":
+        "Blocking issues:",
+    "非交互环境必须显式传入 --yes 确认安装；未做任何更改":
+        "In a non-interactive environment, pass --yes to confirm installation; no changes were made",
+    "确认执行以上操作？输入 yes 继续: ":
+        "Proceed with the actions above? Type yes to continue: ",
+    "安装未完成，未删除任何数据。":
+        "Installation did not finish. No data was deleted.",
+    "本项目目录（保留，勿直接删除 data/）: %s":
+        "Project directory (kept; do not delete data/ directly): %s",
+    "目标目录可能已部分创建并保留（安装器不会自动清理）: %s":
+        "The target directory may have been partly created and was kept (the installer does not clean it up): %s",
+    "尚未创建本项目目录: %s":
+        "The project directory was not created: %s",
+    "失败阶段: Docker/apt 准备，未创建本项目文件，也没有启动本项目容器。":
+        "Failed stage: Docker/apt preparation. No project files were created and no project containers were started.",
+    "安全重试:":
+        "To retry safely:",
+    "  1. 按上面的错误修复系统/Docker 问题（若 apt 提示软件包冲突请人工处理；安装器不会卸载或移除任何软件包）。":
+        "  1. Fix the system or Docker problem shown above (resolve any apt package conflicts yourself; the installer never uninstalls or removes packages).",
+    "  2. 重新运行同一条安装命令；本阶段失败未创建/启动本项目，不需要也不应执行任何 Compose 停止或清理命令。":
+        "  2. Run the same installation command again. This stage did not create or start the project, so you do not need to run any Compose stop or cleanup commands, and should not.",
+    "  3. 安装器只会在 Docker 就绪并再次检查目录/项目/容器无冲突后创建本项目。":
+        "  3. The installer creates the project only once Docker is ready and it has checked again for directory, project and container conflicts.",
+    "失败发生在项目创建阶段，目录中可能已有部分本项目文件；安装器不会覆盖或自动删除。":
+        "The failure happened while creating the project, so the directory may already contain some project files. The installer does not overwrite or delete them.",
+    "  1. 按上面的错误修复后，先人工检查该目录内容；不要直接删除其中可能已有的 data/ 或用户文件。":
+        "  1. After fixing the error above, check the contents of the directory yourself first. Do not directly delete any data/ or user files that may be in it.",
+    "  2. 安装器拒绝覆盖已存在目录；请改用新的 --dir，或在完整确认并人工处理旧目录后重试。":
+        "  2. The installer refuses to overwrite an existing directory. Use a new --dir, or try again after fully checking the old directory and dealing with it yourself.",
+    "本次尚未创建项目目录，也没有启动本项目容器。":
+        "The project directory was not created and no project containers were started.",
+    "  1. 按上面的错误修复后，重新运行同一条安装命令；安装器会在创建前再次检查目录、同名项目与容器。":
+        "  1. After fixing the error above, run the same installation command again. The installer checks again for an existing directory, project or container before creating anything.",
+    "  独立入口网络 %s 可能已由本次尝试创建；安装器不会自动清理，请人工确认未被其他容器使用后再处理。":
+        "  Dedicated ingress network %s may have been created by this attempt. The installer does not clean it up; make sure no other container uses it before you deal with it.",
+    "按上面的错误修复后，先只读复查: %s --check --dir %s":
+        "After fixing the error above, run a read-only check first: %s --lang en --check --dir %s",
+    "查看本项目日志（不打印 .env 内容）: %s":
+        "View this project's logs (.env contents are not printed): %s",
+    "修复后重试启动本项目（不会重建或删除 data/ 与证书卷）: %s":
+        "After the fix, try starting this project again (data/ and the certificate volume are not rebuilt or deleted): %s",
+    "如需停止并移除本安装器启动的本项目容器（保留 data/ 与证书卷）: %s":
+        "To stop and remove the project containers started by this installer (data/ and the certificate volume are kept): %s",
+    "配置校验/拉取阶段尚未启动容器，无需执行 docker compose down；修复后可使用本项目显式文件重试拉取/启动: %s":
+        "No containers were started during validation or image pull, so docker compose down is not needed. After the fix, retry pulling and starting with this project's own files: %s",
+    "安装器不会自动覆盖已有目录、删除本项目文件或删除用户数据；如需重跑安装器，请先人工处理本项目或改用新的 --dir/--project-name。":
+        "The installer never overwrites an existing directory or deletes project files or user data. To run the installer again, deal with this project yourself first, or use a new --dir/--project-name.",
+    "若独立入口网络 %s 是本次失败尝试创建且确认未被其他容器使用，可先检查再人工移除后重试: docker network inspect %s":
+        "If dedicated ingress network %s was created by this failed attempt and no other container uses it, inspect it, remove it manually and try again: docker network inspect %s",
+    "主控域名（如 sec.example.com）":
+        "Hub domain (such as sec.example.com)",
+    "缺少 --domain（非交互环境必须提供主控域名）":
+        "Missing --domain (required in a non-interactive environment)",
+    "安装目录":
+        "Installation directory",
+    "目录已存在，拒绝覆盖，请换一个不存在的目录。":
+        "The directory already exists and will not be overwritten. Choose one that does not exist.",
+    "无法自动选择反向代理模式（80/443 被占用且未识别到现有 Nginx/Caddy）；请用 --mode 指定":
+        "Could not choose a reverse proxy mode automatically (80/443 are in use and no existing Nginx/Caddy was found); specify one with --mode",
+    "SecWatch 主控安装预检（Hub %s）":
+        "SecWatch Hub installation pre-check (Hub %s)",
+    "计划操作:":
+        "Planned actions:",
+    "预检发现阻塞项，无法继续安装（--dry-run 未做任何更改）。":
+        "The pre-check found blocking issues, so installation cannot continue (--dry-run made no changes).",
+    "预检通过（--dry-run 只读，未做任何更改）。":
+        "The pre-check passed (--dry-run is read-only and made no changes).",
+    "存在阻塞项，已停止，未做任何更改。":
+        "Stopped because of blocking issues. No changes were made.",
+    "已取消，未做任何更改。":
+        "Cancelled. No changes were made.",
+    "开始安装...":
+        "Starting installation...",
+    "安装失败: %s":
+        "Installation failed: %s",
+    "安装失败（文件系统错误）: %s":
+        "Installation failed (file system error): %s",
+    "安装完成: 域名 %s，目录 %s，项目 %s":
+        "Installation finished: domain %s, directory %s, project %s",
+    "Hub 容器健康: %s":
+        "Hub container health: %s",
+    "HTTPS 检查: %s":
+        "HTTPS check: %s",
+    "待配置/待验证%s":
+        "configuration or verification pending%s",
+    "：":
+        ": ",
+    "后续步骤:":
+        "Next steps:",
+    "复查命令: %s --check --dir %s":
+        "To check again: %s --lang en --check --dir %s",
+    "SecWatch 主控端独立安装器（只读预检 / 明确同意后安装 / 只读复查）":
+        "SecWatch Hub standalone installer (read-only pre-check / install after explicit confirmation / read-only check)",
+    "主控域名（仅 A 记录 IPv4，如 sec.example.com）":
+        "Hub domain (IPv4 A record only, such as sec.example.com)",
+    "反向代理模式，默认 auto":
+        "reverse proxy mode, default auto",
+    "独立安装目录，默认 %s":
+        "dedicated installation directory, default %s",
+    "独立 Compose 项目名，默认 %s":
+        "dedicated Compose project name, default %s",
+    "独立 Caddy ACME 通知邮箱（可留空）":
+        "ACME notification email for standalone Caddy (optional)",
+    "预期公网 IPv4，用于严格比对域名 A 记录":
+        "expected public IPv4 address, compared strictly with the domain's A record",
+    "npm-remote/manual 模式的 Hub 监听私网 IPv4":
+        "private IPv4 address the Hub listens on in npm-remote/manual mode",
+    "npm-remote/manual 模式的私网可信代理 IP/CIDR（逗号分隔）":
+        "private trusted proxy IPs/CIDRs in npm-remote/manual mode (comma-separated)",
+    "npm-same 模式共享 Docker 网络名，默认 %s":
+        "shared Docker network in npm-same mode, default %s",
+    "npm-same 模式现有 NPM 容器名（网络中唯一容器时可省略）":
+        "existing NPM container name in npm-same mode (optional if it is the only container on the network)",
+    "npm-same 模式 NPM 容器在该网络上的单个私网 IPv4（禁止网段）":
+        "the NPM container's single private IPv4 address on that network in npm-same mode (ranges are not allowed)",
+    "新装时关闭外部 IP 归属地查询（默认开启）":
+        "turn off external IP location lookups for a new installation (on by default)",
+    "明确同意执行安装（非交互环境必需）":
+        "explicitly agree to install (required in non-interactive environments)",
+    "只读预检并展示计划，不做任何更改":
+        "run a read-only pre-check and show the plan without making changes",
+    "只读复查已安装主控（退出码 0=已就绪，3=待配置，1=异常）":
+        "read-only check of an installed Hub (exit codes: 0=ready, 3=configuration pending, 1=error)",
+    "--check 只读，--no-geoip 仅用于新装或预检":
+        "--check is read-only; --no-geoip applies only to a new installation or pre-check",
+    "--check 与 --dry-run 不能同时使用":
+        "--check and --dry-run cannot be used together",
+    "错误: %s":
+        "Error: %s",
+    "已取消。":
+        "Cancelled.",
+}
 
 
 if __name__ == "__main__":

@@ -86,11 +86,11 @@ SecWatch 是面向 Debian / Ubuntu 服务器的自托管安全看板。被控服
 curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/install-hub -o install-hub && chmod +x ./install-hub && ./install-hub
 ```
 
-按向导输入域名，选择 **独立 Caddy** 模式，核对计划后输入 `yes`。向导会按需安装 Docker、启动 Hub 并自动申请 HTTPS 证书。显示「待配置」时，检查域名与证书后执行 `./install-hub --check` 复查。
+按向导输入域名，选择 **独立 Caddy** 模式，核对计划后输入 `yes`。向导会按需安装 Docker、启动 Hub 并自动申请 HTTPS 证书。显示「待配置」时，检查域名与证书后执行 `./install-hub --check` 复查。需要英文界面时加 `--lang en`。
 
 > [!NOTE]
 > - Hub 默认将登录、访客及事件来源的公网 IP 发送至 `ipwho.is` 查询归属地。如需关闭，将命令末尾改为 `./install-hub --no-geoip`。
-> - 一键安装为测试版，全新系统自动安装 Docker 与签发公网证书尚未实测，详见[验证边界](docs/安装主控端.md#测试与验证边界)。
+> - 一键安装为测试版，已在一次性容器中测过全新系统安装，但真实主机上的公网证书签发尚未实测，详见[验证边界](docs/安装主控端.md#测试与验证边界)。
 
 <a name="手动部署"></a>
 

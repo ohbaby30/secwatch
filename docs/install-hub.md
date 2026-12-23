@@ -12,14 +12,14 @@
 | Install and sign in quickly | [Quick start](#quick-start) |
 | Use an existing Nginx, Caddy or NPM | [Choose a deployment mode](#choose-a-deployment-mode) |
 | Review the plan without changing the system | [Pre-installation check](#pre-installation-check) |
-| Resolve 待配置 (configuration pending) or a failed installation | [Post-installation check](#post-installation-check), [Failure recovery and retry](#failure-recovery-and-retry) |
+| Resolve `configuration pending` or a failed installation | [Post-installation check](#post-installation-check), [Failure recovery and retry](#failure-recovery-and-retry) |
 | Stop GeoIP queries to external services | [GeoIP privacy and how to turn it off](#geoip-privacy-and-how-to-turn-it-off) |
 | Look up an option | [Option reference](#option-reference) |
 | See what has been verified | [Testing and verification scope](#testing-and-verification-scope) |
 
 **What the installer never does:** change your firewall or DNS, take over existing sites, uninstall packages, or delete user data.
 
-The wizard's prompts and status messages are in Chinese. This guide gives the English meaning next to each term you will see.
+The installer is in Chinese by default. Add `--lang en` to every command, as this guide does, for English prompts, errors, help and generated files. The dashboard and notifications are currently in Chinese only.
 
 ## Quick start
 
@@ -36,22 +36,22 @@ Run every step below on the **Hub server**. These steps use the recommended `cad
 | Docker | Optional, as the wizard can install it. If you already have the Docker engine but not the Compose v2 plugin, install the plugin manually first |
 
 > [!NOTE]
-> **IP geolocation is on by default.** When needed, the Hub sends the public IPs of logins, visitors and security event sources to `ipwho.is`. To turn this off before the first start, change `./install-hub` at the end of the command below to `./install-hub --no-geoip`.
+> **IP geolocation is on by default.** When needed, the Hub sends the public IPs of logins, visitors and security event sources to `ipwho.is`. To turn this off before the first start, add `--no-geoip` to the end of the command below.
 
 **1. Download and start the wizard.** In a root session, enter a private, empty directory and run the following line. If any step fails, the command stops there.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/install-hub -o install-hub && chmod +x ./install-hub && ./install-hub
+curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/install-hub -o install-hub && chmod +x ./install-hub && ./install-hub --lang en
 ```
 
-**2. Follow the prompts.** Enter your domain, choose standalone Caddy (独立 Caddy), review the plan and type `yes`.
+**2. Follow the prompts.** Enter your domain, choose standalone Caddy, review the plan and type `yes`.
 
 **3. Check the result.**
 
 | Final status | Next step |
 | :--- | :--- |
-| **已就绪** (ready) | Read the initial password and sign in (see the next step) |
-| **待配置** (configuration pending) | Check your domain, certificate and proxy, then run `./install-hub --check`. If you installed with `--dir`, pass the same option again |
+| **ready** | Read the initial password and sign in (see the next step) |
+| **configuration pending** | Check your domain, certificate and proxy, then run `./install-hub --lang en --check`. If you installed with `--dir`, pass the same option again |
 
 **4. Sign in.** Read the initial password in a private root terminal on the Hub server. The path below is the default; adjust it if you used `--dir`. Do not display the password on a shared screen or in a recorded terminal.
 
@@ -77,7 +77,10 @@ Open your HTTPS domain in a browser and sign in as `admin`. Change the password 
 | Standalone Caddy image (`caddy` mode only) | `caddy:2.11.9-alpine` |
 | Default install directory | `/opt/secwatch-hub` |
 | Default Compose project name | `secwatch-hub` |
+| Time zone | With `--lang en`, the server's own time zone, or `UTC` if it cannot be read. Without it, `Asia/Shanghai`. The plan shows the English-mode value |
 | Privileges | Root is required for installation and checks |
+
+The time zone sets when daily traffic resets and the times shown in notifications. To change it later, edit `TZ` in `.env`, then run `docker compose up -d` with the original project name.
 
 Run all commands below in a root session, in the directory that contains `install-hub`. Without `--dir`, the default install directory is used.
 
@@ -97,14 +100,14 @@ Run all commands below in a root session, in the directory that contains `instal
 `--dry-run` only probes the system and shows the plan. It does not create directories, write files, start services or change the system:
 
 ```bash
-./install-hub --dry-run --domain sec.example.com --mode caddy
+./install-hub --lang en --dry-run --domain sec.example.com --mode caddy
 ```
 
 There are three ways to run the installer:
 
 | Method | Command | Description |
 | :--- | :--- | :--- |
-| Interactive wizard | `./install-hub` | Prompts for the mode and any missing options |
+| Interactive wizard | `./install-hub --lang en` | Prompts for the mode and any missing options |
 | Read-only pre-check | Add `--dry-run` | Only shows the checks and planned actions |
 | Non-interactive install | Add `--yes` | **Skips the final confirmation** and installs as soon as the checks pass. Review the plan with `--dry-run` first |
 
@@ -133,7 +136,7 @@ For a new server with ports 80/443 free and no Nginx or Caddy running on the hos
 <summary><strong>Command and options</strong></summary>
 
 ```bash
-./install-hub --domain sec.example.com --mode caddy --yes
+./install-hub --lang en --domain sec.example.com --mode caddy --yes
 ```
 
 </details>
@@ -148,7 +151,7 @@ For a new server with ports 80/443 free and no Nginx or Caddy running on the hos
 <summary><strong>Command and options</strong></summary>
 
 ```bash
-./install-hub --domain sec.example.com --mode nginx --yes
+./install-hub --lang en --domain sec.example.com --mode nginx --yes
 ```
 
 </details>
@@ -165,7 +168,7 @@ For a new server with ports 80/443 free and no Nginx or Caddy running on the hos
 <summary><strong>Command and options</strong></summary>
 
 ```bash
-./install-hub --domain sec.example.com --mode host-caddy --yes
+./install-hub --lang en --domain sec.example.com --mode host-caddy --yes
 ```
 
 </details>
@@ -183,7 +186,7 @@ The Hub publishes no ports on the host. Instead, it joins a Docker network that 
 Replace `npm-app` with the name of your NPM container:
 
 ```bash
-./install-hub --domain sec.example.com --mode npm-same \
+./install-hub --lang en --domain sec.example.com --mode npm-same \
   --npm-network secwatch-proxy --npm-container npm-app --yes
 ```
 
@@ -211,7 +214,7 @@ Replace both values with your actual private addresses:
 | `--trusted-proxies` | `10.0.0.20/32` | The private source IP or CIDR that NPM uses to reach the Hub server |
 
 ```bash
-./install-hub --domain sec.example.com --mode npm-remote \
+./install-hub --lang en --domain sec.example.com --mode npm-remote \
   --hub-bind-ip 10.0.0.10 --trusted-proxies 10.0.0.20/32 --yes
 ```
 
@@ -235,13 +238,13 @@ The installer generates `proxy/README.txt`, `proxy/secwatch-hub.nginx.conf` and 
 Proxy on the same host:
 
 ```bash
-./install-hub --domain sec.example.com --mode manual --yes
+./install-hub --lang en --domain sec.example.com --mode manual --yes
 ```
 
 Proxy on another host in the private network. Replace `10.0.0.10` with the Hub server's private IPv4, and `10.0.0.20/32` with the proxy's private source IP or CIDR:
 
 ```bash
-./install-hub --domain sec.example.com --mode manual \
+./install-hub --lang en --domain sec.example.com --mode manual \
   --hub-bind-ip 10.0.0.10 --trusted-proxies 10.0.0.20/32 --yes
 ```
 
@@ -255,7 +258,7 @@ You do not need this for a normal installation. With `--expected-ip`, the instal
 <summary><strong>Command and options</strong></summary>
 
 ```bash
-./install-hub --dry-run --domain sec.example.com --mode caddy --expected-ip 203.0.113.10
+./install-hub --lang en --dry-run --domain sec.example.com --mode caddy --expected-ip 203.0.113.10
 ```
 
 Replace the example address with the public IPv4 your domain should point to.
@@ -283,7 +286,7 @@ If Docker is not installed, the installer adds the missing components from Docke
 `--check` (same as `--recheck`) only reads the installation metadata, the Docker container status and the HTTPS `/healthz` endpoint. It does not change files or services. Without `--dir`, it checks the default directory:
 
 ```bash
-./install-hub --check
+./install-hub --lang en --check
 ```
 
 It verifies that:
@@ -306,7 +309,7 @@ By default, the Hub queries [ipwho.is](https://ipwhois.io/privacy) for the locat
 
 Each query puts the target IP in the HTTPS request path, and the provider can also see the IP the request comes from. No administrator password, node token or full event log is sent. The Hub stores the results, including the IP, country, city, autonomous system number (ASN) and organization, in its local SQLite database and caches them for 30 days. This period applies only to the local cache.
 
-- **New one-line installation:** Run `./install-hub --no-geoip`. You can combine it with `--dry-run` to preview. If the plan shows that GeoIP is on, cancel before confirming and run again with this option.
+- **New one-line installation:** Run `./install-hub --lang en --no-geoip`. You can combine it with `--dry-run` to preview. If the plan shows that GeoIP is on, cancel before confirming and run again with this option.
 - **New manual installation:** Before the first start, set `SECWATCH_GEOIP_ENABLED` to `false` in `.env` in the install directory.
 - **Existing installation:** Edit the same setting in the original install directory, then run `docker compose up -d` with the original Compose project name to apply it. If you use a custom project name, add `-p` as described in [Updates and Operations](../README.md#updates-and-operations). Running `--check` alone does not change the configuration.
 
@@ -336,6 +339,7 @@ To run the installer again from scratch, deal with this project manually first, 
 
 | Option | Description |
 | :--- | :--- |
+| `--lang` | Interface language: `zh` (default) or `en`. Also sets the default time zone, as described in [Defaults](#defaults-and-runtime-environment) |
 | `--domain` | Hub domain (IPv4 A record only) |
 | `--mode` | `auto` (default), or `caddy`, `nginx`, `host-caddy`, `npm-same`, `npm-remote`, `manual` |
 | `--dir` | Separate install directory, `/opt/secwatch-hub` by default |
@@ -354,6 +358,7 @@ To run the installer again from scratch, deal with this project manually first, 
 ## Testing and verification scope
 
 - **Verified on a real host:** `nginx` mode was installed on a temporary Ubuntu server with Docker preinstalled, and the container health check in `--check` passed. DNS and HTTPS were simulated.
+- **Verified in disposable containers (arm64, systemd):** Starting without Docker on Debian 12, Ubuntu 24.04 and Ubuntu 20.04, the installer set up Docker and started the Hub. All six modes were installed. `caddy` and `nginx` modes reached `ready` with a simulated domain and a test certificate authority.
 - **Not yet tested on a real host:** Installing Docker automatically on a clean Debian / Ubuntu server, and issuing real certificates with public DNS.
 
 For this reason the one-line installer is still in beta. Before using it in production, we recommend one full run on a test server, covering installation, DNS / HTTPS, the initial password and `--check`.
