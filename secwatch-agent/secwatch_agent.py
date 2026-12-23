@@ -2414,6 +2414,7 @@ def collect_docker(
     frp_containers: List[Tuple[str, str]] = []
 
     running_ids: List[str] = []
+    restarting_ids: List[str] = []  # A crash loop is rarely caught while running.
     newly_exited: Dict[str, Tuple[str, str]] = {}
     complete = True
     for line in ps.stdout.splitlines():
@@ -2424,7 +2425,9 @@ def collect_docker(
         cid, name, cstate, cstatus = parts[0], parts[1], parts[2], parts[3]
         image = parts[4] if len(parts) > 4 else ""
         cur_snap[cid] = cstate
-        if cstate == "running":
+        if cstate == "restarting":
+            restarting_ids.append(cid)
+        elif cstate == "running":
             running_ids.append(cid)
             low_ni = f"{name} {image}".lower()
             if "frps" in low_ni:
@@ -2447,7 +2450,7 @@ def collect_docker(
                     "count": 1,
                     "raw": {"id": cid, "name": name, "state": cstate, "status": cstatus},
                 })
-            elif old_state == "running" and cstate == "exited":
+            elif old_state in ("running", "restarting") and cstate == "exited":
                 newly_exited[cid] = (name, cstatus)
 
     def _save_partial_snap() -> None:
@@ -2464,7 +2467,7 @@ def collect_docker(
     state.prune_docker(cur_snap)
 
     running_set = set(running_ids)
-    inspect_ids = list(dict.fromkeys(running_ids + list(newly_exited.keys())))
+    inspect_ids = list(dict.fromkeys(running_ids + restarting_ids + list(newly_exited.keys())))
     inspected_running: List[Tuple[str, str, bool, bool, int, str]] = []
     inspected_exited: List[Tuple[str, str, str, Optional[int], Optional[bool], int, str, str]] = []
     cur_restarts: Dict[str, int] = {
@@ -2504,9 +2507,9 @@ def collect_docker(
                 restart_raw = item.get("RestartCount")
                 restart_count = restart_raw if type(restart_raw) is int and restart_raw >= 0 else 0
                 cur_restarts[cid] = restart_count
-                if cid in running_set:
+                if cid in running_set or cid in restarting_ids:
                     started_at = str(st_obj.get("StartedAt") or "")[:64]
-                    if published_containers is not None:
+                    if published_containers is not None and cid in running_set:
                         candidate = _published_container(item)
                         if candidate:
                             published_containers.append(candidate)

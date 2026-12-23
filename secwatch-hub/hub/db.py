@@ -21,7 +21,7 @@ from hub.redaction import redact_fields, redact_node_secret
 from hub.rules import (
     AUTO_RESOLVED_PERIMETER_RULES, MAX_EVENT_COUNT, MAX_SAFE_INTEGER, RULE_CATALOG,
     TARGET_GONE_HINT, describe_event_resolution, is_valid_metric, is_valid_service_client,
-    can_whitelist_source, gap_source, parse_ip, web_probe_succeeded,
+    NODE_STATE_RULES, can_whitelist_source, gap_source, parse_ip, web_probe_succeeded,
 )
 
 
@@ -99,6 +99,17 @@ CREATE TABLE IF NOT EXISTS node_traffic_5m (
     PRIMARY KEY (node_id, bucket_ts)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_node_traffic_5m_ts ON node_traffic_5m(bucket_ts);
+
+CREATE TABLE IF NOT EXISTS node_alert_state (
+    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    since INTEGER NOT NULL,
+    clear_since INTEGER NOT NULL,
+    seen_at INTEGER NOT NULL,
+    severity TEXT NOT NULL,
+    event_id INTEGER NOT NULL,
+    PRIMARY KEY (node_id, kind)
+) WITHOUT ROWID;
 
 CREATE TABLE IF NOT EXISTS ingest_receipts (
     node_id TEXT NOT NULL,
@@ -2331,6 +2342,26 @@ class Database:
                         changed += 1
         return changed
 
+    def close_state_event(self, event_id: int) -> None:
+        """End a node-state episode without overriding the operator's review."""
+        with self.tx() as conn:
+            conn.execute(
+                """UPDATE events SET presence_state='gone',
+                       status=CASE WHEN status='open' AND reopened=0 THEN 'resolved' ELSE status END
+                   WHERE id=?""", (event_id,))
+
+    def container_restart_loop(self, node_id: str, target: str, count: int, ts: int) -> bool:
+        """At least 3 restarts in 10 minutes, reported at most once every 6 hours."""
+        with self._lock:
+            row = self._conn.execute(
+                f"""SELECT COALESCE(SUM(CASE WHEN ts >= ? THEN {_event_count_sql("count")} END), 0) AS restarts,
+                           COALESCE(MAX(severity='high'), 0) AS alerted
+                    FROM events WHERE rule_id='DOCK-502' AND src_ip='' AND ts BETWEEN ? AND ?
+                      AND node_id=? AND target=? AND json_valid(raw_json)
+                      AND json_extract(raw_json, '$.event_kind')='auto_restart'""",
+                (ts - 600, ts - 6 * 3600, ts, node_id, target)).fetchone()
+        return not row["alerted"] and row["restarts"] + count >= 3
+
     def get_latest_offline_event(self, node_id: str) -> Optional[Dict[str, Any]]:
         with self._lock:
             row = self._conn.execute(
@@ -2352,7 +2383,7 @@ class Database:
         source_event_id: Optional[int] = None,
     ) -> bool:
         with self._lock:
-            if rule_id == "NODE-902":
+            if rule_id in NODE_STATE_RULES:
                 if type(source_event_id) is int and source_event_id > 0:
                     row = self._conn.execute(
                         """SELECT 1 FROM notification_outbox
@@ -2360,6 +2391,8 @@ class Database:
                            LIMIT 1""",
                         (source_event_id, channel, destination),
                     ).fetchone()
+                elif rule_id != "NODE-902":
+                    return False
                 else:
                     row = self._conn.execute(
                         """SELECT 1 FROM notification_outbox o
@@ -2418,9 +2451,9 @@ class Database:
         now = int(time.time())
         title, summary, target, node_name = map(redact_node_secret, (title, summary, target, node_name))
         raw = redact_fields(raw)
-        stateful = rule_id in self.STATEFUL_RULES or rule_id == "NODE-902"
+        stateful = rule_id in self.STATEFUL_RULES or rule_id in NODE_STATE_RULES
         presence = "active" if stateful else "na"
-        if stateful and (raw.get("target_gone_at_ingest") or (rule_id == "NODE-902" and raw.get("recovered"))):
+        if stateful and (raw.get("target_gone_at_ingest") or (rule_id in NODE_STATE_RULES and raw.get("recovered"))):
             presence = "gone"
         key = finding_key(rule_id, target, raw) if stateful else None
         evidence = json.dumps(raw, ensure_ascii=False)
