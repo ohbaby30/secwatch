@@ -2097,7 +2097,7 @@ class RecoveryNotificationAndSuspectedIpsTests(unittest.TestCase):
                 self.assertTrue(runtime.notifier.dispatch_one("telegram"))
                 self.assertEqual(len(sent_payloads), 2)
                 rec_payload = sent_payloads[1][1]
-                self.assertIn("[SecWatch RECOVERED] ✅", rec_payload["text"])
+                self.assertIn("🟢 已恢复｜", rec_payload["text"])
                 self.assertIn("失联约", rec_payload["text"])
                 self.assertNotIn("reply_markup", rec_payload)
             finally:
@@ -2215,7 +2215,7 @@ class RecoveryNotificationAndSuspectedIpsTests(unittest.TestCase):
                 ingest("p2", [{"event_uid": "u2", "rule_id": "NET-305", "target": "tcp:443", "title": "关键端口恢复: tcp:443", "summary": "restored"}])
                 self.assertTrue(runtime.notifier.dispatch_one("telegram"))
                 self.assertEqual(len(sent_payloads), 2)
-                self.assertIn("[SecWatch RECOVERED] ✅", sent_payloads[1][1]["text"])
+                self.assertIn("🟢 已恢复｜", sent_payloads[1][1]["text"])
                 self.assertNotIn("reply_markup", sent_payloads[1][1])
 
                 # NET-304 never sent -> NET-305 does not stage recovery notification
