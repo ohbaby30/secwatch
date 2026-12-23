@@ -138,6 +138,16 @@ CREATE INDEX IF NOT EXISTS idx_outbox_cooldown ON notification_outbox(channel, c
 CREATE INDEX IF NOT EXISTS idx_outbox_finished ON notification_outbox(finished_at);
 CREATE INDEX IF NOT EXISTS idx_outbox_age ON notification_outbox(created_at) WHERE state='pending';
 
+CREATE TABLE IF NOT EXISTS telegram_messages (
+    destination TEXT NOT NULL,
+    message_id INTEGER NOT NULL,
+    event_id INTEGER NOT NULL,
+    shown_status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    due_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(destination, message_id)
+) WITHOUT ROWID;
+
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     node_id TEXT NOT NULL,
@@ -2257,6 +2267,68 @@ class Database:
                  state, task["id"], task["due_at"]),
             )
 
+    def record_telegram_message(self, destination: str, message_id: int, event_id: int, status: str = "open") -> None:
+        with self.tx() as conn:
+            conn.execute(
+                """INSERT INTO telegram_messages(destination,message_id,event_id,shown_status)
+                   VALUES (?,?,?,?) ON CONFLICT DO NOTHING""", (destination, message_id, event_id, status),
+            )
+
+    def set_telegram_shown(self, destination: str, message_id: int, status: str) -> None:
+        """An empty status makes the dispatcher edit the message again."""
+        with self.tx() as conn:
+            conn.execute(
+                """UPDATE telegram_messages SET shown_status=?, attempts=0, due_at=0
+                   WHERE destination=? AND message_id=?""", (status, destination, message_id),
+            )
+
+    def next_telegram_sync(self, destination: str, now: int) -> Optional[dict]:
+        with self._lock:
+            row = self._conn.execute(
+                """SELECT m.* FROM telegram_messages m JOIN events e ON e.id=m.event_id
+                   WHERE m.destination=? AND m.due_at<=? AND e.status!=m.shown_status
+                   ORDER BY m.message_id DESC LIMIT 1""", (destination, now),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def finish_telegram_sync(self, destination: str, message_id: int, previous: str,
+                             status: Optional[str], due_at: int) -> None:
+        """Save an edit result unless a Telegram button changed the message meanwhile."""
+        with self.tx() as conn:
+            conn.execute(
+                """UPDATE telegram_messages SET shown_status=COALESCE(?,shown_status),
+                       attempts=CASE WHEN ? IS NULL THEN attempts+1 ELSE 0 END, due_at=?
+                   WHERE destination=? AND message_id=? AND shown_status=?""",
+                (status, status, due_at, destination, message_id, previous),
+            )
+
+    def open_high_events(self, node_id: str, rule_id: str, max_id: int) -> List[Dict[str, Any]]:
+        with self._lock:
+            ids = [r["id"] for r in self._conn.execute(
+                """SELECT id FROM events WHERE status='open' AND severity IN ('critical','high')
+                   AND node_id=? AND rule_id=? AND id<=? ORDER BY id DESC LIMIT 500""",
+                (node_id, rule_id, max_id))]
+            return [self.get_event(event_id) for event_id in ids]
+
+    # Only finished findings: these are exactly what retention can delete once reviewed.
+    _STALE_SQL = """status='open' AND severity IN ('critical','high')
+                    AND presence_state IN ('na','gone') AND created_at < ?"""
+
+    def backlog(self, cutoff: int) -> Tuple[int, int]:
+        """Return (reviewable old alerts, live database bytes excluding reusable free pages)."""
+        with self._lock:
+            stale = self._conn.execute(f"SELECT COUNT(*) FROM events WHERE {self._STALE_SQL}", (cutoff,)).fetchone()[0]
+            pages, free, size = (self._conn.execute(f"PRAGMA {name}").fetchone()[0]
+                                 for name in ("page_count", "freelist_count", "page_size"))
+            return int(stale), (pages - free) * size
+
+    def resolve_stale_events(self, cutoff: int) -> int:
+        with self.tx(immediate=True) as conn:
+            return conn.execute(
+                f"UPDATE events SET status='resolved', reviewed_at=? WHERE {self._STALE_SQL}",
+                (int(time.time()), cutoff),
+            ).rowcount
+
     def accept_event_once(self, node_id: str, uid: str, now: int) -> bool:
         """Always called inside the heartbeat/event transaction."""
         with self.tx() as conn:
@@ -3351,5 +3423,7 @@ class Database:
         guard = self.active(stop_event) if stop_event is not None else nullcontext(True)
         with guard as active, self._lock:
             if active:
+                with self.tx() as conn:
+                    conn.execute("DELETE FROM telegram_messages WHERE event_id NOT IN (SELECT id FROM events)")
                 self._conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
         return deleted

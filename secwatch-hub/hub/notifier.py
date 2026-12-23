@@ -37,6 +37,7 @@ TELEGRAM_PRIVATE_INTERVAL = 1.0
 TELEGRAM_GROUP_INTERVAL = 3.1
 MAX_RETRY_AFTER = 5.0
 TELEGRAM_MESSAGE_LIMIT = 4000
+SYNC_IDLE_SECONDS = 30.0
 
 
 def whitelist_source_ip(value: Any) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
@@ -70,6 +71,15 @@ def build_event_inline_keyboard(event: dict) -> dict | None:
     if event.get("rule_id") not in HUB_ONLY_RULES and whitelist_source_ip(event.get("src_ip")) is not None:
         second_row.append({"text": "🛡️ 本规则加白IP", "callback_data": f"ev:wl_ask:{event_id}"})
     return {"inline_keyboard": [first_row, second_row]}
+
+
+def review_note(event: dict) -> str:
+    """Short review outcome for an alert that was already delivered."""
+    if event["status"] == "ignored":
+        return "已忽略"
+    if event.get("presence_state") == "gone" and not event.get("reviewed_at"):
+        return "已恢复"
+    return "已处理"
 
 
 def format_event_text(event: dict) -> str:
@@ -307,7 +317,14 @@ def default_http_post(
         ])
     try:
         with urllib.request.build_opener(*handlers).open(req, timeout=timeout) as resp:
-            return 200 <= resp.status < 300, f"HTTP {resp.status}"
+            ok, reply = 200 <= resp.status < 300, f"HTTP {resp.status}"
+            if ok and is_telegram_api:
+                # The message is already delivered. A lost reply must not trigger a resend.
+                try:
+                    reply = resp.read(65536).decode("utf-8", "replace")
+                except (OSError, http.client.HTTPException):
+                    pass
+            return ok, reply
     except urllib.error.HTTPError as exc:
         with exc:
             if exc.code == 429:
@@ -347,6 +364,7 @@ class Notifier:
         self._node_usage: Dict[str, int] = {}
         self._send_minute = -1
         self._send_usage: Dict[str, int] = {}
+        self._sync_after = 0.0
 
     def get_effective_settings(self, *, include_version: bool = False) -> Dict[str, Any]:
         with self.db.active(self._stop) as active:
@@ -479,6 +497,9 @@ class Notifier:
                  else [cfg["webhook_url"]])
         return hashlib.sha256(json.dumps([channel, *parts]).encode()).hexdigest()
 
+    def telegram_destination(self) -> str:
+        return self._destination(self.get_effective_settings(), "telegram")
+
     def stage(self, event: dict) -> None:
         """Enqueue eligible channels inside the transaction that owns the event."""
         recovery = is_recovery_event(event)
@@ -520,12 +541,18 @@ class Notifier:
         for wake in self._wake.values():
             wake.set()
 
+    def request_sync(self) -> None:
+        """Ask the Telegram dispatcher to refresh messages after a review change."""
+        self._sync_after = 0.0
+        self._wake["telegram"].set()
+
     def _dispatch(self, channel: str) -> None:
         wake = self._wake[channel]
         while not self._stop.is_set():
             wake.clear()
             try:
-                if self.dispatch_one(channel):
+                # New alerts always go first. Edits share the same per-chat rate limit.
+                if self.dispatch_one(channel) or channel == "telegram" and self.sync_one():
                     continue
             except Exception as exc:
                 LOG.error("Outbox %s worker failed (%s)", channel, type(exc).__name__)
@@ -577,6 +604,70 @@ class Notifier:
                 self.db.finish_delivery(task, "pending", now + delay, True)
                 LOG.warning("Outbox %s task %d retry in %ds", channel, task["id"], delay)
         return True
+
+    def sync_one(self) -> bool:
+        """Edit one delivered message whose shown status differs from the event."""
+        started = time.monotonic()
+        if started < self._sync_after:
+            return False
+        self._sync_after = started + SYNC_IDLE_SECONDS
+        now = int(time.time())
+        with self.db.active(self._stop) as active:
+            if not active:
+                return False
+            cfg = self.get_effective_settings(include_version=True)
+            if not (cfg["telegram_bot_token"] and cfg["telegram_chat_id"]):
+                return False
+            destination = self._destination(cfg, "telegram")
+            item = self.db.next_telegram_sync(destination, now)
+            event = self.db.get_event(item["event_id"]) if item else None
+        if event is None:
+            return False
+
+        status = event["status"]
+        note = "" if status == "open" else f"\n\n状态 · {review_note(event)}"
+        markup = build_event_inline_keyboard(event) if status == "open" and cfg["telegram_interactive"] else None
+        token = urllib.parse.quote(cfg["telegram_bot_token"], safe=":")
+        result = self._send_telegram(cfg, f"https://api.telegram.org/bot{token}/editMessageText", {
+            "chat_id": cfg["telegram_chat_id"],
+            "message_id": item["message_id"],
+            "text": format_event_text(event)[:TELEGRAM_MESSAGE_LIMIT - len(note)] + note,
+            "disable_web_page_preview": True,
+            "reply_markup": markup or {"inline_keyboard": []},
+        })
+        self._sync_after = 0.0
+        if result == "discarded":
+            return False
+        attempts = item["attempts"]
+        # HTTP 400 means unchanged, deleted or no longer editable. Retrying cannot help.
+        done = result in ("ok", "failed: HTTP 400") or attempts >= len(RETRY_DELAYS)
+        with self.db.active(self._stop) as active:
+            if active:
+                self.db.finish_telegram_sync(
+                    destination, item["message_id"], item["shown_status"], status if done else None,
+                    0 if done else int(time.time()) + RETRY_DELAYS[attempts],
+                )
+        return True
+
+    def _remember_message(self, cfg: dict, event: dict, reply: Any) -> None:
+        event_id = event.get("id")
+        if type(event_id) is not int or is_recovery_event(event):
+            return
+        try:
+            message_id = json.loads(reply)["result"]["message_id"]
+        except (TypeError, ValueError, KeyError, RecursionError):
+            return
+        if type(message_id) is not int or message_id <= 0:
+            return
+        try:
+            with self.db.active(self._stop) as active:
+                if active:
+                    self.db.record_telegram_message(
+                        self._destination(cfg, "telegram"), message_id, event_id, str(event.get("status") or "open"),
+                    )
+        except Exception as exc:
+            # Already delivered: report success so the alert is not sent twice.
+            LOG.warning("Telegram message reference was not saved (%s)", type(exc).__name__)
 
     def _source_event_recovered(self, task: dict, event: dict) -> bool:
         # Only node-state snapshots are cancelled after recovery; other rules keep their semantics.
@@ -641,7 +732,7 @@ class Notifier:
         except RuntimeError:
             return False
 
-    def _send(self, url: str, payload: Dict[str, Any], *, channel: str = "webhook") -> str:
+    def _send(self, url: str, payload: Dict[str, Any], *, channel: str = "webhook", on_ok=None) -> str:
         try:
             if self.poster is default_http_post:
                 ok, msg = self.poster(
@@ -650,6 +741,8 @@ class Notifier:
             else:
                 ok, msg = self.poster(url, payload)
             if ok:
+                if on_ok:
+                    on_ok(msg)
                 return "ok"
             return f"failed: {msg}" if isinstance(msg, str) and re.fullmatch(r"HTTP [1-5][0-9]{2}", msg) else "failed"
         except RateLimited:
@@ -658,7 +751,7 @@ class Notifier:
             LOG.warning("Notification transport failed (%s)", type(exc).__name__)
             return "failed"
 
-    def _send_telegram(self, cfg, url, payload) -> str:
+    def _send_telegram(self, cfg, url, payload, on_ok=None) -> str:
         chat = cfg["telegram_chat_id"]
         interval = TELEGRAM_GROUP_INTERVAL if chat.startswith("-") else TELEGRAM_PRIVATE_INTERVAL
         with self._telegram_lock:
@@ -675,7 +768,7 @@ class Notifier:
                 if len(self._chat_next) > 128:
                     self._chat_next.popitem(last=False)
                 try:
-                    return self._send(url, payload, channel="telegram")
+                    return self._send(url, payload, channel="telegram", on_ok=on_ok)
                 except RateLimited as exc:
                     self._chat_next[chat] = max(self._chat_next[chat], time.monotonic() + exc.retry_after)
                     if attempt or exc.retry_after > MAX_RETRY_AFTER:
@@ -699,7 +792,8 @@ class Notifier:
                 markup = build_event_inline_keyboard(event)
                 if markup:
                     payload["reply_markup"] = markup
-            results["telegram"] = self._send_telegram(cfg, tg_url, payload)
+            results["telegram"] = self._send_telegram(
+                cfg, tg_url, payload, lambda reply: self._remember_message(cfg, event, reply))
 
         if cfg["webhook_url"] and self._is_current(cfg):
             url = cfg["webhook_url"]
@@ -722,6 +816,16 @@ class Notifier:
                 self._last_event_id = event_id
                 self._last_delivery = {"at": int(time.time()), "channels": channels}
         return delivered
+
+    def send_notice(self, text: str) -> bool:
+        """Send one maintenance notice to Telegram. It has no event and no buttons."""
+        cfg = self.get_effective_settings(include_version=True)
+        if not (cfg["telegram_bot_token"] and cfg["telegram_chat_id"]):
+            return False
+        token = urllib.parse.quote(cfg["telegram_bot_token"], safe=":")
+        return self._send_telegram(cfg, f"https://api.telegram.org/bot{token}/sendMessage", {
+            "chat_id": cfg["telegram_chat_id"], "text": text, "disable_web_page_preview": True,
+        }) == "ok"
 
     def send_test(self) -> Dict[str, Any]:
         try:

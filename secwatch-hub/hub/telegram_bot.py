@@ -31,9 +31,10 @@ MAX_RESPONSE_BYTES = 256 * 1024
 POLL_TIMEOUT = 25.0
 CURSOR_IDLE_SECONDS = 5 * 86400
 CONFIRMATION_TTL = 300.0
-WRITE_ACTIONS = {"resolve", "ignore", "wl_ask", "wl_ok", "wl_cancel"}
+WRITE_ACTIONS = {"resolve", "ignore", "wl_ask", "wl_ok", "wl_cancel", "resolve_all", "ignore_all"}
 BACKOFF_SECONDS = (2.0, 5.0, 15.0, 30.0)
-CALLBACK = re.compile(r"ev:(resolve|ignore|cmd|wl_ask|wl_ok|wl_cancel):([1-9][0-9]{0,11})")
+CALLBACK = re.compile(r"ev:(?:(resolve|ignore|cmd|wl_ask|wl_ok|wl_cancel):([1-9][0-9]{0,11})"
+                      r"|(resolve_all|ignore_all):([1-9][0-9]{0,11}):([1-9][0-9]{0,11}))")
 EMPTY_KEYBOARD = {"inline_keyboard": []}
 HELP_TEXT = (
     "SecWatch Hub\n"
@@ -278,8 +279,8 @@ class TelegramBotWorker:
             return partial(self._send_pending, token, chat_id, events, total)
         return None
 
-    def _send_message(self, token, chat_id, text, **extra) -> None:
-        self._call(token, "sendMessage", {
+    def _send_message(self, token, chat_id, text, **extra):
+        return self._call(token, "sendMessage", {
             "chat_id": chat_id,
             "text": text[:TELEGRAM_MESSAGE_LIMIT],
             "link_preview_options": {"is_disabled": True},
@@ -319,7 +320,8 @@ class TelegramBotWorker:
         message_id = message.get("message_id")
         if match is None or type(message_id) is not int or message_id <= 0:
             return partial(answer, "此按钮已失效")
-        action, raw_id = match.groups()
+        action, raw_id, bulk_action, bulk_id, raw_max = match.groups()
+        action, raw_id = action or bulk_action, raw_id or bulk_id
         if action in WRITE_ACTIONS and message["chat"].get("type") != "private" and not group_actions:
             return partial(answer, "群聊写操作未开启")
         if not self.db.record_telegram_callback(bot_key, query_id, now):
@@ -331,13 +333,27 @@ class TelegramBotWorker:
         key = (chat_id, message_id, actor)
         if event is None:
             return partial(answer, "此事件已失效", partial(self._edit_markup, token, message_ref, EMPTY_KEYBOARD))
+        destination = self.notifier.telegram_destination()
+        # Messages sent before this table existed become syncable once a button is used.
+        self.db.record_telegram_message(destination, message_id, event_id)
+        if bulk_action:
+            status = "resolved" if action == "resolve_all" else "ignored"
+            if event["status"] != status:
+                return partial(answer, "此按钮已失效", partial(self._edit_markup, token, message_ref, EMPTY_KEYBOARD))
+            ids = [item["id"] for item in self._related_events(event, int(raw_max))]
+            updated = self.db.batch_update_event_status(ids, status, expected_status="open")
+            label = "已处理" if status == "resolved" else "已忽略"
+            return partial(self._publish_and_edit, answer, token, message_ref, message, event_id, status,
+                           f"{label}，另有 {updated} 条同类一并{label[1:]}", updated=updated, destination=destination)
         if action in WRITE_ACTIONS and event["status"] != "open":
             return partial(answer, "此事件已处理", partial(self._edit_markup, token, message_ref, EMPTY_KEYBOARD))
 
         if action in {"resolve", "ignore"}:
             status = "resolved" if action == "resolve" else "ignored"
             if self.db.update_event_status_if_open(event_id, status):
-                return partial(self._publish_and_edit, answer, token, message_ref, message, event_id, status)
+                self.db.set_telegram_shown(destination, message_id, status)
+                return partial(self._publish_and_edit, answer, token, message_ref, message, event_id, status,
+                               related=self._related_events(event), destination=destination)
             return partial(answer, "此事件已处理")
         if action == "cmd":
             commands = build_remediation_commands(event, include_mutations=False)
@@ -370,7 +386,17 @@ class TelegramBotWorker:
         if outcome != "ok":
             return partial(answer, "此事件不支持来源 IP 加白", partial(self._restore_markup, token, message_ref, event))
         note = f"已为当前节点的 {rule_id} 加白 {ip}，事件已忽略"
-        return partial(self._publish_and_edit, answer, token, message_ref, message, event_id, "ignored", note)
+        self.db.set_telegram_shown(destination, message_id, "ignored")
+        return partial(self._publish_and_edit, answer, token, message_ref, message, event_id, "ignored", note,
+                       related=self._related_events(event), destination=destination)
+
+    def _related_events(self, event, max_id=None) -> list[dict]:
+        """Open alerts that share this alert's cooldown, so they may have had no message."""
+        key = self.notifier.cooldown_key(event)
+        if max_id is None:
+            max_id = self.db.get_max_event_id()
+        return [item for item in self.db.open_high_events(event["node_id"], event["rule_id"], max_id)
+                if item["id"] != event["id"] and self.notifier.cooldown_key(item) == key]
 
     def _ask_whitelist(self, key, event_id, scope, token, message_ref) -> None:
         _, ip, rule_id = scope
@@ -407,19 +433,44 @@ class TelegramBotWorker:
             return None
         return node_id, str(ip), rule_id
 
-    def _publish_and_edit(self, answer, token, message_ref, message, event_id, status, note=None) -> None:
+    def _publish_and_edit(self, answer, token, message_ref, message, event_id, status, note=None,
+                          *, related=(), updated=None, destination="") -> None:
         self._clear_confirmations((message_ref["chat_id"], message_ref["message_id"]))
-        self.sse.publish("event_update", {"id": event_id, "status": status, "source": "telegram"})
+        change = {"id": event_id, "status": status} if updated is None else {"updated": updated}
+        self.sse.publish("event_update", {**change, "source": "telegram"})
+        self.notifier.request_sync()
         if note is None:
             note = "已标记为已处理" if status == "resolved" else "已忽略"
         suffix = f"\n\nTelegram · {note}"
+        markup = EMPTY_KEYBOARD
+        if related:
+            suffix += f"\n另有 {len(related)} 条同类告警待处理"
+            verb, action = ("处理", "resolve_all") if status == "resolved" else ("忽略", "ignore_all")
+            # Bind the button to alerts that exist now, never to later ones.
+            newest = max(item["id"] for item in related)
+            markup = {"inline_keyboard": [[{
+                "text": f"一并{verb} {len(related)} 条", "callback_data": f"ev:{action}:{event_id}:{newest}",
+            }]]}
         original = message.get("text") or f"SecWatch 事件 #{event_id}"
-        answer(None, partial(self._call, token, "editMessageText", {
+        if updated is not None:
+            original = original.rpartition("\n\nTelegram · ")[0] or original
+        answer(None, partial(self._edit_result, token, message_ref, destination, {
             **message_ref,
             "text": original[:TELEGRAM_MESSAGE_LIMIT - len(suffix)] + suffix,
-            "reply_markup": EMPTY_KEYBOARD,
+            "reply_markup": markup,
             "link_preview_options": {"is_disabled": True},
         }))
+
+    def _edit_result(self, token, message_ref, destination, payload) -> None:
+        try:
+            self._call(token, "editMessageText", payload)
+        except TelegramAPIError:
+            # Let the dispatcher retry with the current event status.
+            with self.db.active(self._stop) as active:
+                if active:
+                    self.db.set_telegram_shown(destination, message_ref["message_id"], "")
+            self.notifier.request_sync()
+            raise
 
     def _format_status(self) -> str:
         summary = self.db.get_dashboard_summary(mask_node_ip=self.config.mask_node_ip)
@@ -454,6 +505,10 @@ class TelegramBotWorker:
             return
         shown = events[:5]
         for event in shown:
-            self._send_message(token, chat_id, format_event_text(event), reply_markup=build_event_inline_keyboard(event))
+            sent = self._send_message(token, chat_id, format_event_text(event),
+                                      reply_markup=build_event_inline_keyboard(event))
+            message_id = sent.get("message_id") if isinstance(sent, dict) else None
+            if type(message_id) is int and message_id > 0:
+                self.db.record_telegram_message(self.notifier.telegram_destination(), message_id, event["id"])
         if total > len(shown):
             self._send_message(token, chat_id, f"还有 {total - len(shown)} 条待处理高危告警，可在看板查看。")

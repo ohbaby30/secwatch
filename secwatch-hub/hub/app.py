@@ -92,6 +92,9 @@ STATIC_ICON_ROUTES = {
 SESSION_COOKIE_NAME = "secwatch_sid"
 NODE_ID = r"(node-[0-9a-f]{8})"
 MAX_SQLITE_ID = 2**63 - 1
+BACKLOG_ALERTS = 100
+BACKLOG_DB_BYTES = 500 * 1024**2
+BACKLOG_NOTICE_SECONDS = 7 * 86400
 LOG = logging.getLogger(__name__)
 HTTP_HEADER_SECONDS = 10.0
 HTTP_BODY_SECONDS = 10.0
@@ -349,6 +352,38 @@ class HubRuntime:
                 self._worker_errors.add("offline")
                 LOG.error("Offline watchdog failed (%s)", type(exc).__name__)
 
+    def backlog(self) -> Optional[Dict[str, int]]:
+        """Return cleanup advice only when a limit is reached."""
+        days = self.config.retention_high_days
+        stale, size = self.db.backlog(int(time.time()) - days * 86400)
+        if stale < BACKLOG_ALERTS and size < BACKLOG_DB_BYTES:
+            return None
+        return {"stale": stale, "days": days, "db_mb": size // 1024**2 if size >= BACKLOG_DB_BYTES else 0}
+
+    def check_backlog_once(self) -> bool:
+        now = int(time.time())
+        with self.db.active(self._stop) as active:
+            if not active:
+                return False
+            info = self.backlog()
+            last = int(self.db.get_settings().get("backlog_notified_at", 0))
+        if not info or now - last < BACKLOG_NOTICE_SECONDS:
+            return False
+        lines = ["SecWatch · 数据积压提醒"]
+        if info["db_mb"]:
+            lines.append(f"数据库 {info['db_mb']} MB")
+        if info["stale"]:
+            lines.append(f"{info['stale']} 条高危告警超过 {info['days']} 天未处理，不会自动清理")
+            lines.append("请在看板顶部确认并批量处理")
+        else:
+            lines.append("可调低 SECWATCH_RETENTION_* 保留天数")
+        if not self.notifier.send_notice("\n".join(lines)):
+            return False
+        with self.db.active(self._stop) as active:
+            if active:
+                self.db.set_settings({"backlog_notified_at": str(now)})
+        return True
+
     def _cleanup_loop(self) -> None:
         while not self._stop.wait(3600.0):
             try:
@@ -358,6 +393,7 @@ class HubRuntime:
                     info_days=self.config.retention_info_days,
                     stop_event=self._stop,
                 )
+                self.check_backlog_once()
                 self._worker_errors.discard("cleanup")
             except Exception as exc:
                 self._worker_errors.add("cleanup")
@@ -851,6 +887,8 @@ def make_handler(runtime: HubRuntime):
                 summary["generated_at"] = int(time.time())
                 summary["hub_version"] = HUB_VERSION
                 summary["latest_agent_version"] = latest_ver
+                if not self.guest:
+                    summary["backlog"] = runtime.backlog()
                 if "X-SecWatch-Base" in self.headers:
                     transfer.compact_nodes(summary["nodes"])
                 self._send_dashboard(summary)
@@ -1045,6 +1083,10 @@ def make_handler(runtime: HubRuntime):
             if path == "/api/events/batch-status":
                 if self._require_user(check_csrf=True):
                     self._handle_batch_status()
+                return
+            if path == "/api/events/resolve-stale":
+                if self._require_user(check_csrf=True):
+                    self._handle_resolve_stale()
                 return
             if path.endswith("/whitelist"):
                 event_id = _match_row_id(path[:-10], "/api/events")
@@ -2237,6 +2279,7 @@ def make_handler(runtime: HubRuntime):
                 self._send_json(404, {"error": "事件不存在"})
                 return
             runtime.sse.publish("event_update", {"id": event_id, "status": status, "notify": False})
+            runtime.notifier.request_sync()
             self._send_json(200, {"ok": True, "status": status})
 
         def _handle_cross_node_ips(self, qs: Dict[str, List[str]]) -> None:
@@ -2358,7 +2401,16 @@ def make_handler(runtime: HubRuntime):
             )
             skipped = max(0, len(ids) - updated)
             runtime.sse.publish("event_update", {"updated": updated, "notify": False})
+            runtime.notifier.request_sync()
             self._send_json(200, {"ok": True, "updated": updated, "skipped": skipped})
+
+        def _handle_resolve_stale(self) -> None:
+            cutoff = int(time.time()) - runtime.config.retention_high_days * 86400
+            updated = self._admin_write(runtime.db.resolve_stale_events, cutoff)
+            LOG.info("Admin action=resolve_stale updated=%d", updated)
+            runtime.sse.publish("event_update", {"updated": updated, "notify": False})
+            runtime.notifier.request_sync()
+            self._send_json(200, {"ok": True, "updated": updated})
 
         def _handle_create_node(self) -> None:
             body, code = self._read_json_body()
@@ -2501,6 +2553,7 @@ def make_handler(runtime: HubRuntime):
                 return
             LOG.info("Admin action=event_whitelist target=%s rule_id=%s", event_id, rule["rule_id"])
             runtime.sse.publish("event_update", {"id": event_id, "status": "ignored", "notify": False})
+            runtime.notifier.request_sync()
             self._send_json(200, {"ok": True, "event": ev, "rule": rule})
 
         def _handle_create_whitelist(self) -> None:
