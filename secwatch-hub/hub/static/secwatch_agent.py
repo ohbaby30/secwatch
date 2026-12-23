@@ -35,7 +35,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "4.1.0"
+AGENT_VERSION = "4.2.0"
 CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
