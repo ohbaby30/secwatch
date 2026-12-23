@@ -2311,6 +2311,36 @@
     });
   }
 
+  // Arrays come from the kernel. An unreadable one is never shown as healthy.
+  function raidLines(n) {
+    if (n.status !== "online" || !Array.isArray(n.raid)) return [];
+    const faults = { failed:"阵列失效", degraded:"阵列降级", rebuilding:"阵列重建中", errors:"阵列读写错误" };
+    const kinds = { zfs:"ZFS", btrfs:"Btrfs", lvm:"LVM RAID" };
+    const label = (a) => a.name + " · " + (kinds[a.kind] || (a.level || "RAID").toUpperCase());
+    const lines = [], healthy = [];
+    for (const a of n.raid) {
+      if (a.state === "ok") healthy.push(label(a));
+      else if (a.kind === "card") lines.push({ text:`检测到阵列卡 ${a.name}，无法读取状态` });
+      else if (!faults[a.state]) lines.push({ text:`阵列 ${label(a)}，无法读取状态` });
+      else {
+        const parts = [`${faults[a.state]} ${label(a)}`];
+        if (a.total > 0 && a.active >= 0) parts.push(`${a.active}/${a.total} 盘在线`);
+        if (a.faulty && a.faulty.length) parts.push("故障盘 " + a.faulty.join("、"));
+        if (a.errors) parts.push(`累计 ${a.errors} 次`);
+        if (a.progress >= 0) parts.push(`${a.progress}%`);
+        lines.push({ text:parts.join(" · "), color:a.state === "failed" || a.state === "degraded" ? "--critical" : "--high" });
+      }
+    }
+    lines.sort((x, y) => (y.color ? 1 : 0) - (x.color ? 1 : 0));
+    if (healthy.length) lines.push({ text:"阵列正常 " + healthy.join("、") });
+    return lines;
+  }
+
+  function raidHtml(n, cls) {
+    return raidLines(n).map(({ text, color }) =>
+      `<div class="${cls}"${color ? ` style="color:var(${color});white-space:normal"` : ""} title="${esc(text)}">${esc(text)}</div>`).join("");
+  }
+
   function renderNodes(nodes) {
     const grid = $("nodes-grid");
     if (!grid._clickBound && typeof grid.addEventListener === "function") {
@@ -2430,6 +2460,7 @@
           </div>
           <div class="node-meta">${esc(n.os_info || "等待首次心跳")}${n.ip ? ` · ${esc(n.ip)}` : ""}</div>
           ${coverageHtml}
+          ${raidHtml(n, "node-meta")}
           <div class="bars">
             <div class="bar-item">CPU ${cpu}%<div class="bar-track"><div class="bar-fill" style="width:${cpu}%"></div></div></div>
             <div class="bar-item">内存 ${mem}%<div class="bar-track"><div class="bar-fill" style="width:${mem}%"></div></div></div>
@@ -4344,6 +4375,10 @@
         const h = Math.floor(totalMin / 60), m = totalMin % 60;
         return m ? h + " 小时 " + m + " 分钟" : h + " 小时";
       };
+      const raidBox = (n) => {
+        const lines = raidHtml(n, "muted");
+        return lines && `<div class="diag-services"><div class="muted">存储阵列</div>${lines}</div>`;
+      };
       const nowSec = Date.now() / 1000;
       const daySec = 86400;
       const isRecovered = (v) => !v.degraded && !v.stale && v.status === "ok"
@@ -4390,7 +4425,7 @@
           ? `<div class="muted" style="margin-top:6px;font-size:12px;line-height:1.5">${details.join("")}</div>`
           : "";
         const healthFallback = Object.keys(ch).length ? "暂无在用采集器" : "暂无采集器健康上报";
-        return `<div class="cmd-card"><div class="cmd-top"><strong>#${esc(n.seq || "-")} ${esc(n.name)} (${esc(n.status)})</strong><span class="mono">Agent ${esc(n.agent_version || "-")} · 覆盖: ${esc(n.coverage_state || "unknown")}</span></div><div class="muted">采集器健康</div><div>${items || `<span class="muted">${healthFallback}</span>`}</div>${renderServices(n, ch.network)}${detailHtml}</div>`;
+        return `<div class="cmd-card"><div class="cmd-top"><strong>#${esc(n.seq || "-")} ${esc(n.name)} (${esc(n.status)})</strong><span class="mono">Agent ${esc(n.agent_version || "-")} · 覆盖: ${esc(n.coverage_state || "unknown")}</span></div><div class="muted">采集器健康</div><div>${items || `<span class="muted">${healthFallback}</span>`}</div>${renderServices(n, ch.network)}${raidBox(n)}${detailHtml}</div>`;
       }).join("");
       sum.textContent = `Hub v${nodesData.hub_version || "-"} · 最新 Agent v${nodesData.latest_agent_version || "-"} · 在线 ${online}/${nodes.length} 台 · 近 24h 采集缺口事件 ${gapsData.total || 0} 条 · 采集抖动/异常记录 ${recentIssuesTotal} 条`;
       if (!nodes.length) {

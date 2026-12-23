@@ -64,6 +64,7 @@ from hub.rules import (
     is_valid_listening_port,
     event_presentation,
     is_valid_metric,
+    normalize_raid,
     is_valid_service_client,
     list_rules_dict,
     normalize_event,
@@ -1917,6 +1918,7 @@ def make_handler(runtime: HubRuntime):
                     metrics, redact_fields(collectors, node_secret), redact_fields(listening_ports, node_secret),
                     redact_fields(service_clients, node_secret), redact_node_secret(agent_version, node_secret),
                     events, active_findings, body.get("collector_health"), body.get("active_finding_keys"),
+                    normalize_raid(redact_fields(body.get("raid"), node_secret)),
                 )
             except sqlite3.Error as exc:
                 LOG.error("Ingest transaction failed (%s)", type(exc).__name__)
@@ -1948,7 +1950,7 @@ def make_handler(runtime: HubRuntime):
             self, node_id: str, token_hash: str, os_info: str, client_ip: str,
             metrics: Dict[str, Any], collectors: List[Any], listening_ports: List[Dict[str, Any]],
             service_clients: List[Dict[str, Any]], agent_version: str, events: List[Dict[str, Any]],
-            active_findings: Dict[str, set[str]], reports=None, key_lists=None,
+            active_findings: Dict[str, set[str]], reports=None, key_lists=None, raid=None,
         ) -> Optional[List[Tuple[Dict[str, Any], bool]]]:
             # The heartbeat rechecks the token inside the transaction that writes the entire batch.
             published = []
@@ -1970,6 +1972,7 @@ def make_handler(runtime: HubRuntime):
                     return None
                 was_offline, node_name, traffic_alert = heartbeat
                 health = runtime.db.record_health(node_id, reports)
+                runtime.db.record_raid(node_id, raid)
                 active_findings = {rule:targets for rule, targets in active_findings.items()
                                    if health.get(COLLECTOR_RULES[rule], {}).get("status") == "ok"
                                    and not health[COLLECTOR_RULES[rule]]["stale"]}
@@ -2069,7 +2072,7 @@ def make_handler(runtime: HubRuntime):
                 published.extend(node_alerts.evaluate(
                     runtime.db, node_id, node_name, metrics, health,
                     {"disk": runtime.config.disk_alert_pct, "memory": runtime.config.memory_alert_pct,
-                     "load": runtime.config.load_alert_pct}, int(time.time()),
+                     "load": runtime.config.load_alert_pct}, int(time.time()), raid,
                 ))
 
                 if events:

@@ -62,9 +62,12 @@ These conditions send a notification. Each incident is sent once.
 | Low disk space | Root partition at 90% for 5 minutes; raised to critical at 97% | Yes |
 | Low memory | 95% for 10 minutes | Yes |
 | High load | 1-minute load average at or above the number of CPU cores for 15 minutes | Yes |
+| Storage array fault | Software RAID, ZFS or Btrfs degraded or failed (critical), or rebuilding or reporting I/O errors (high), for 1 minute | After 5 healthy minutes |
 | Collection failure | Any collector failing for 10 minutes, except optional ones that are not configured or installed | Yes |
 | Container exited abnormally | Non-zero exit code or killed for lack of memory; 130, 137 and 143, common after a manual stop, are only recorded | No |
 | Container restart loop | At least 3 automatic restarts in 10 minutes; at most one notification per container every 6 hours | No |
+
+The Agent detects arrays automatically, with nothing to configure. Hardware RAID cards and LVM RAID need dedicated tools, so the dashboard marks them as unreadable, never as healthy. Virtual machines and containers cannot see physical disks; install the Agent on the host. Btrfs keeps its error counters, so the alert only recovers after you clear them with `btrfs device stats -z <mount point>`.
 
 Adjust the resource thresholds in the Hub's `.env`. They apply to all nodes:
 

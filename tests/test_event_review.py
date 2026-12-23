@@ -183,7 +183,7 @@ class PresentationTests(unittest.TestCase):
         return rules.event_presentation(dict(rule_id=rule, raw=raw, target="demo", status="open"))["display_summary"]
 
     def test_catalog_and_variants(self):
-        self.assertEqual(len(rules.RULE_CATALOG), 31)
+        self.assertEqual(len(rules.RULE_CATALOG), 32)
         for rule in rules.RULE_CATALOG:
             e = dict(rule_id=rule, raw={}, status="open", title="历史标题", summary="历史摘要")
             result = rules.event_presentation(e)
@@ -584,7 +584,7 @@ class FocusStateTests(unittest.TestCase):
         import re
         import subprocess
         html = (ROOT / "secwatch-hub/hub/static/index.html").read_text()
-        names = ("updateFeed", "renderNodes", "summaryUrl", "focusUrl", "eventsUrl",
+        names = ("updateFeed", "raidLines", "raidHtml", "renderNodes", "summaryUrl", "focusUrl", "eventsUrl",
                  "focusSummary", "resetFocus", "renderFocusVisitors", "updateList",
                  "changeFocusPage", "renderFocusPage")
         functions = [re.search(r"^  function " + name + r"\([\s\S]*?^  }$", html, re.M)[0]
@@ -615,6 +615,21 @@ renderFocusPage({total:120,events:[]});
 updateFeed('events','ok');
 assert.ok($('fx-prev').disabled && !$('fx-next').disabled);
 assert.match($('fx-total').textContent,/第 1 页/);
+""")
+
+    def test_array_lines(self):
+        self.run_ui("""
+const md = {kind:'md',name:'md0',level:'raid1',total:2,active:2,state:'ok'};
+const text = raid => raidLines({status:'online',raid}).map(l=>l.text);
+assert.deepEqual(text(undefined),[]);
+assert.deepEqual(text([]),[]);
+assert.deepEqual(raidLines({status:'offline',raid:[md]}),[]);
+assert.deepEqual(text([md,{kind:'zfs',name:'tank',level:'zfs',state:'ok'}]),['阵列正常 md0 · RAID1、tank · ZFS']);
+assert.deepEqual(text([{...md,name:'md1'},{...md,state:'degraded',active:1,faulty:['sdb1']}]),
+  ['阵列降级 md0 · RAID1 · 1/2 盘在线 · 故障盘 sdb1','阵列正常 md1 · RAID1']);
+assert.deepEqual(text([{...md,state:'rebuilding',active:1,progress:0}]),['阵列重建中 md0 · RAID1 · 1/2 盘在线 · 0%']);
+assert.deepEqual(text([{kind:'card',name:'Adaptec',level:'',state:'unsupported'}]),['检测到阵列卡 Adaptec，无法读取状态']);
+assert.match(raidHtml({status:'online',raid:[{...md,state:'failed'}]},'x'),/--critical/);
 """)
 
     def test_removed_node_scope_and_matrix_reset(self):
@@ -838,7 +853,8 @@ assert.equal($('kpi-high').textContent, '0');
         import re
         import subprocess
         html = (ROOT / "secwatch-hub/hub/static/index.html").read_text()
-        diag_fn = re.search(r"^  async function loadDiagnostics\([\s\S]*?^  }$", html, re.M)[0]
+        diag_fn = "\n".join(re.search(r"^  (?:async )?function " + name + r"\([\s\S]*?^  }$", html, re.M)[0]
+                            for name in ("raidLines", "raidHtml", "loadDiagnostics"))
         script = diag_fn + r"""
 const assert = require('node:assert/strict'), elements = {};
 const $ = id => elements[id] ||= {textContent:'',innerHTML:''};
@@ -1089,7 +1105,8 @@ assert.equal(
         import re
         import subprocess
         html = (ROOT / "secwatch-hub/hub/static/index.html").read_text()
-        diag_fn = re.search(r"^  async function loadDiagnostics\([\s\S]*?^  }$", html, re.M)[0]
+        diag_fn = "\n".join(re.search(r"^  (?:async )?function " + name + r"\([\s\S]*?^  }$", html, re.M)[0]
+                            for name in ("raidLines", "raidHtml", "loadDiagnostics"))
         script = diag_fn + """
 const assert = require('node:assert/strict'), elements = {}, toasts = [], marked = [];
 const document = {hidden:false}, requestAnimationFrame = fn => fn();
