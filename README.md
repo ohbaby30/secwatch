@@ -60,7 +60,7 @@ Requirements:
 
 - Debian / Ubuntu (AMD64 / ARM64) with root access, `curl` and Python 3.8+
 - A domain with an A record pointing to the server's public IP; on Cloudflare, use "DNS only"
-- TCP ports 80 and 443 unused and open to the public
+- TCP ports 80 and 443 open to the public; standalone Caddy mode also requires both ports to be unused. For an existing reverse proxy, see [Deployment modes](docs/install-hub.md#deployment-modes)
 
 Run as root in an empty directory:
 
@@ -68,13 +68,13 @@ Run as root in an empty directory:
 curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/install-hub -o install-hub && chmod +x ./install-hub && ./install-hub --lang en
 ```
 
-Select the **standalone Caddy** mode. The wizard installs the required Docker components, starts the Hub and obtains an HTTPS certificate.
+If ports 80 and 443 are unused, select the **standalone Caddy** mode. The wizard installs the required Docker components, starts the Hub and obtains an HTTPS certificate.
 
 > [!NOTE]
 > - The installation wizard is in beta. See [Verification scope](docs/install-hub.md#verification-scope).
 > - By default, the Hub sends public IPs to `ipwho.is` for geolocation. To disable this, append `--no-geoip` to the command.
 
-For an existing reverse proxy, see [Deployment modes](docs/install-hub.md#deployment-modes). To manage Compose directly, see [Manual deployment](docs/manual-deployment.md).
+To manage Compose directly, see [Manual deployment](docs/manual-deployment.md).
 
 ### 2. Sign in
 

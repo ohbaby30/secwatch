@@ -60,7 +60,7 @@ SecWatch 仅检测与告警，不封禁 IP，也不在节点上执行处置操�
 
 - Debian / Ubuntu（AMD64 / ARM64），root 权限，`curl` 与 Python 3.8+
 - 域名 A 记录指向本机公网 IP；使用 Cloudflare 时设为「仅 DNS」
-- TCP 80、443 未被占用，且已对公网放行
+- TCP 80、443 已对公网放行；使用独立 Caddy 模式时，这两个端口须未被占用。已有反向代理时，参阅[部署模式](docs/安装主控端.md#部署模式)
 
 以 root 身份在空目录中执行：
 
@@ -68,13 +68,13 @@ SecWatch 仅检测与告警，不封禁 IP，也不在节点上执行处置操�
 curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/install-hub -o install-hub && chmod +x ./install-hub && ./install-hub
 ```
 
-选择 **独立 Caddy** 模式。向导将安装所需的 Docker 组件，启动 Hub 并申请 HTTPS 证书。
+80、443 端口空闲时，选择 **独立 Caddy** 模式。向导将安装所需的 Docker 组件，启动 Hub 并申请 HTTPS 证书。
 
 > [!NOTE]
 > - 安装向导为测试版，验证范围见[安装主控端](docs/安装主控端.md#验证范围)。
 > - Hub 默认将待查询的公网 IP 发送至 `ipwho.is` 以获取归属地。如需关闭，请在命令末尾附加 `--no-geoip`。
 
-已有反向代理时，参阅[部署模式](docs/安装主控端.md#部署模式)；自行管理 Compose 时，参阅[手动部署](docs/手动部署.md)。
+自行管理 Compose 时，参阅[手动部署](docs/手动部署.md)。
 
 ### 2. 登录看板
 
