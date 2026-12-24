@@ -17,7 +17,7 @@ TOKEN="${SECWATCH_TOKEN:-}"
 unset SECWATCH_TOKEN
 TOKEN_ARG="0"
 TOKEN_STDIN="0"
-NODE_NAME="$(hostname)"
+NODE_NAME="$(hostname 2>/dev/null || uname -n)"
 WEB_LOGS=""
 FRP_LOGS=""
 WATCH_SERVICES=""
@@ -152,8 +152,16 @@ case "$HUB_URL" in
   *) echo "Hub 地址必须是有效的 HTTPS URL。" >&2; exit 1 ;;
 esac
 
+if command -v dnf >/dev/null 2>&1; then
+  PKG_INSTALL="dnf install -y"
+  SSH_CLIENT="openssh-clients"
+else
+  PKG_INSTALL="apt-get update && apt-get install -y"
+  SSH_CLIENT="openssh-client"
+fi
+
 if ! command -v python3 >/dev/null 2>&1; then
-  echo "未检测到 python3，请先安装 python3 (apt-get update && apt-get install -y python3)。" >&2
+  echo "未检测到 python3，请先安装 python3 (${PKG_INSTALL} python3)。" >&2
   exit 1
 fi
 
@@ -181,7 +189,7 @@ fetch_from_hub() {
     curl_flags+=(-k)
   fi
   if ! command -v curl >/dev/null 2>&1; then
-    echo "在线拉取需要 curl，请先安装 curl (apt-get update && apt-get install -y curl)。" >&2
+    echo "在线拉取需要 curl，请先安装 curl (${PKG_INSTALL} curl)。" >&2
     exit 1
   fi
   printf 'Authorization: Bearer %s\n' "$TOKEN" |
@@ -296,6 +304,6 @@ rm -f "$STATE_DIR/update-pending.json"
 systemctl status secwatch-agent.service --no-pager -l || true
 python3 "$UPDATER_PATH" --sync-disk-health || true
 if ! command -v ssh-keygen >/dev/null 2>&1; then
-  echo "[提示] 未找到 ssh-keygen，后续更新需要用它验证签名，请执行: apt-get install -y openssh-client"
+  echo "[提示] 未找到 ssh-keygen，后续更新需要用它验证签名，请执行: ${PKG_INSTALL} ${SSH_CLIENT}"
 fi
 echo "SecWatch Agent 安装完成并已启动。"

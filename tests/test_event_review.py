@@ -230,7 +230,7 @@ class EvidenceTests(unittest.TestCase):
                 self.assertEqual(agent.collect_fim(state,[pattern]), [])
             state.data = json.loads(json.dumps(state.data))
             self.assertTrue(state.data["fim"][str(old)]["hash_pending"])
-            self.assertTrue(set(agent.DEFAULT_FIM_PATTERNS[:-1]).issubset(state.data["fim_initialized_patterns"]))
+            self.assertTrue(set(agent.LEGACY_FIM_PATTERNS).issubset(state.data["fim_initialized_patterns"]))
             new = Path(tmp)/"new.timer"
             new.write_text("new")
             event, = agent.collect_fim(state,[pattern])

@@ -30,12 +30,12 @@
   <a href="#how-it-works">How It Works</a>
 </p>
 
-SecWatch is a self-hosted security dashboard for Linux servers, focused on spotting signs of intrusion and system faults. It currently supports Debian / Ubuntu. Each monitored server runs a lightweight Agent that reports security events and system status. The Hub runs as a single container and handles storage, correlation and alerting. You can review and act on alerts in the browser or in Telegram. **The dashboard never needs SSH keys to your servers.**
+SecWatch is a self-hosted security dashboard for Linux servers, focused on spotting signs of intrusion and system faults. It currently supports Debian / Ubuntu, with [beta support](docs/agent-setup.md#supported-systems) for the RHEL 9 / 10 family. Each monitored server runs a lightweight Agent that reports security events and system status. The Hub runs as a single container and handles storage, correlation and alerting. You can review and act on alerts in the browser or in Telegram. **The dashboard never needs SSH keys to your servers.**
 
 | Component | Runs on | Role |
 | :--- | :--- | :--- |
 | **Hub** | One Linux server with Docker | Serves the dashboard, stores and analyzes events, sends alerts |
-| **Agent** | Every monitored Debian / Ubuntu server | Collects security events and system status and reports them to the Hub over HTTPS |
+| **Agent** | Every monitored Linux server ([supported systems](docs/agent-setup.md#supported-systems)) | Collects security events and system status and reports them to the Hub over HTTPS |
 
 > [!NOTE]
 > The dashboard and notifications are currently in Chinese only. The installer and the documentation are available in both English and Chinese.
@@ -142,7 +142,7 @@ If you already run Nginx, Caddy or Nginx Proxy Manager, or if the installation f
 
 ### Add your first server
 
-Monitored servers need Python 3.8+ and systemd. Later updates also need `ssh-keygen` from OpenSSH 8.1 or later to verify signatures.
+Monitored servers need Python 3.8+ and systemd; see [supported systems](docs/agent-setup.md#supported-systems). Later updates also need `ssh-keygen` from OpenSSH 8.1 or later to verify signatures.
 
 1. In the dashboard, open **节点与系统设置 → 服务器节点** (Nodes & System Settings → Server Nodes) and create a node.
 2. Run the generated install command on the server you want to monitor.
