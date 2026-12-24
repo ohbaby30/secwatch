@@ -10,6 +10,8 @@ import shlex
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from hub.plain_text import cross_node_attack
+
 
 @dataclass(frozen=True)
 class RuleMeta:
@@ -499,9 +501,15 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
         method = {"publickey": "公钥", "password": "密码"}.get(_text(raw.get("method")), _text(raw.get("method")))
         summary = f"账号 {target} 已通过 SSH 认证" + (f"，使用{method}登录。" if method else "。")
         corr = raw.get("correlated_brute_force")
-        if isinstance(corr, dict) and type(corr.get("prior_explicit_fails")) is int and corr["prior_explicit_fails"] > 0:
+        brute = isinstance(corr, dict) and type(corr.get("prior_explicit_fails")) is int and corr["prior_explicit_fails"] > 0
+        if brute:
             title = f"疑似爆破后 SSH 登录成功 · {target}"
             summary += f" 此前 15 分钟内同源存在 {corr['prior_explicit_fails']} 次明确认证失败，请立即核实是否为暴力破解成功。"
+        attack = cross_node_attack(raw)
+        if attack:
+            title = f"攻击来源 SSH 登录成功 · {target}"
+            summary += f" 该 IP 24 小时内曾攻击{attack}。"
+        if attack or brute:
             steps = ["立即核实该会话是否为本人操作，排查活跃 SSH 会话及新植入公钥。", "如非授权登录，立即断开会话、修改密码并轮换密钥。"]
         else:
             steps = ["核对登录时间、来源和密钥指纹，确认是谁登录。", "若非本人或授权操作，检查会话和新增公钥，撤销泄露的凭据。"]

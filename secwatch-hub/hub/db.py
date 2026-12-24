@@ -14,8 +14,7 @@ import os
 import sqlite3
 import threading
 import time
-from typing import Any, Dict, Iterator, List, Optional, Tuple
-import urllib.parse
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from hub import collector_health, guests
 from hub.redaction import redact_fields, redact_node_secret
@@ -432,6 +431,23 @@ def _guest_filter(guest: bool) -> str:
     return " AND " + GUEST_EVENT_FILTER if guest else ""
 
 
+def _sum_ssh_fails(rows: Iterable[sqlite3.Row]) -> Dict[str, int]:
+    """Add up the explicit password and public key failures recorded in SSH-101 events."""
+    total = pwd_fails = pub_fails = 0
+    for row in rows:
+        raw = _safe_json_loads(row["raw_json"], {})
+        if not isinstance(raw, dict):
+            continue
+        reasons = raw.get("reasons") if isinstance(raw.get("reasons"), dict) else {}
+        pf, pkf = (value if type(value) is int and value > 0 else 0
+                   for value in (reasons.get("password_fail"), reasons.get("pubkey_fail")))
+        exp = raw.get("explicit_fail_count")
+        total += exp if type(exp) is int and exp >= 0 else pf + pkf
+        pwd_fails += pf
+        pub_fails += pkf
+    return {"total": total, "password_fail": pwd_fails, "pubkey_fail": pub_fails}
+
+
 class Database:
     """Thread-safe SQLite database wrapper for SecWatch Hub."""
 
@@ -443,18 +459,13 @@ class Database:
         if parent:
             os.makedirs(parent, exist_ok=True)
         self._lock = threading.RLock()
-        self._analytics_sem = threading.BoundedSemaphore(2)
-        self._analytics_cache_lock = threading.Lock()
         self._totp_challenge_lock = threading.Lock()
         self._totp_challenge_ip: OrderedDict[Tuple[str, str], List[Any]] = OrderedDict()
         self._totp_challenge_user: OrderedDict[str, List[Any]] = OrderedDict()
-        self._cache_generation = 0
-        self._invalidate_pending = False
         self._after_commit = []
         self._summary_cache: Dict[tuple, Tuple[int, int, Dict[str, Any]]] = {}
         # Only valid recovery codes use this lane. Never wait for it inside tx().
         self.recovery_verify_lock = threading.Lock()
-        self._analytics_cache: OrderedDict[tuple, Tuple[float, Dict[str, Any]]] = OrderedDict()
         self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
         with self._lock:
@@ -663,20 +674,12 @@ class Database:
             try:
                 self._conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
                 yield self._conn
-                if self._invalidate_pending:
-                    # Prevent cache hits or old-snapshot writes across the commit boundary.
-                    with self._analytics_cache_lock:
-                        self._conn.commit()
-                        self._cache_generation += 1
-                        self._analytics_cache.clear()
-                else:
-                    self._conn.commit()
+                self._conn.commit()
                 callbacks = self._after_commit
             except BaseException:
                 self._conn.rollback()
                 raise
             finally:
-                self._invalidate_pending = False
                 self._after_commit = []
         for callback in callbacks:
             callback()
@@ -1687,8 +1690,6 @@ class Database:
             conn.execute("DELETE FROM node_traffic_5m WHERE node_id = ?", (node_id,))
             cur = conn.execute("DELETE FROM nodes WHERE id = ?", (node_id,))
             deleted = cur.rowcount > 0
-            if deleted:
-                self.invalidate_analytics_cache()
         return deleted
 
     def record_node_heartbeat(
@@ -2773,7 +2774,6 @@ class Database:
             if not self.update_event_status_if_open(event_id, "ignored"):
                 raise RuntimeError("Event whitelist status update failed")
             conn.execute("UPDATE events SET whitelisted=1 WHERE id=?", (event_id,))
-            self.invalidate_analytics_cache()
             return "ok", self.get_event(event_id), matched
 
     def batch_update_event_status(
@@ -2815,26 +2815,26 @@ class Database:
             params.append(int(max_id))
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-        pwd_fails = 0
-        pub_fails = 0
-        total_explicit = 0
-        for r in rows:
-            raw = _safe_json_loads(r["raw_json"], {})
-            if not isinstance(raw, dict):
-                continue
-            reasons = raw.get("reasons") if isinstance(raw.get("reasons"), dict) else {}
-            pf = reasons.get("password_fail") if type(reasons.get("password_fail")) is int and reasons.get("password_fail") > 0 else 0
-            pkf = reasons.get("pubkey_fail") if type(reasons.get("pubkey_fail")) is int and reasons.get("pubkey_fail") > 0 else 0
-            exp = raw.get("explicit_fail_count")
-            if type(exp) is int and exp >= 0:
-                total_explicit += exp
-                pwd_fails += pf
-                pub_fails += pkf
-            else:
-                total_explicit += pf + pkf
-                pwd_fails += pf
-                pub_fails += pkf
-        return {"total": total_explicit, "password_fail": pwd_fails, "pubkey_fail": pub_fails}
+        return _sum_ssh_fails(rows)
+
+    def ssh_fails_on_other_nodes(
+        self, node_id: str, src_ip: str, since_ts: int, until_ts: int,
+    ) -> Tuple[Dict[str, int], List[str]]:
+        """Sum explicit SSH failures from one source on every other node, with the most attacked first."""
+        with self._lock:
+            rows = self._conn.execute(
+                """SELECT e.node_id, COALESCE(n.name, e.node_name) AS name, e.raw_json
+                   FROM events e LEFT JOIN nodes n ON n.id = e.node_id
+                   WHERE e.rule_id = 'SSH-101' AND e.src_ip = ? AND e.ts BETWEEN ? AND ?
+                     AND e.node_id != ? AND e.status != 'ignored' AND e.whitelisted = 0""",
+                (src_ip, since_ts, until_ts, node_id),
+            ).fetchall()
+        by_node: Dict[str, List[sqlite3.Row]] = {}
+        for row in rows:
+            by_node.setdefault(row["node_id"], []).append(row)
+        totals = {nid: _sum_ssh_fails(items)["total"] for nid, items in by_node.items()}
+        ranked = sorted((nid for nid in by_node if totals[nid]), key=lambda nid: -totals[nid])
+        return _sum_ssh_fails(rows), [by_node[nid][0]["name"] for nid in ranked]
 
     @staticmethod
     def _serialize_event(row: sqlite3.Row) -> Dict[str, Any]:
@@ -2919,7 +2919,6 @@ class Database:
                 ),
             )
             rid = int(cur.lastrowid)
-            self.invalidate_analytics_cache()
         with self._lock:
             row = self._conn.execute("SELECT * FROM whitelist_rules WHERE id = ?", (rid,)).fetchone()
             assert row is not None
@@ -2929,18 +2928,7 @@ class Database:
         with self.tx() as conn:
             cur = conn.execute("DELETE FROM whitelist_rules WHERE id = ?", (rule_db_id,))
             deleted = cur.rowcount > 0
-            if deleted:
-                self.invalidate_analytics_cache()
         return deleted
-
-    def invalidate_analytics_cache(self) -> None:
-        with self._lock:
-            if self._conn.in_transaction:
-                self._invalidate_pending = True
-                return
-            with self._analytics_cache_lock:
-                self._cache_generation += 1
-                self._analytics_cache.clear()
 
     # --- GeoIP Cache ---
 
@@ -3207,152 +3195,6 @@ class Database:
             "top_ips": top_ips,
             "active_service_visitors": active_visitors,
         }
-
-    CROSS_NODE_WINDOWS = {"24h": 24 * 3600, "7d": 7 * 24 * 3600}
-    CROSS_NODE_ATTACK_RULES = (
-        "'SSH-101','SSH-102','PRIV-103','ACCT-104','FIM-201',"
-        "'PROC-301','PROC-302','FW-401','FW-402','WEB-401','WEB-402','WEB-403',"
-        "'DOCK-501','FRP-601','HUB-901'"
-    )
-
-    @classmethod
-    def cross_node_ips_sql(cls, *, guest: bool = False) -> str:
-        return f"""
-            SELECT e.src_ip,
-                   COUNT(DISTINCT e.node_id) AS node_count,
-                   GROUP_CONCAT(DISTINCT e.node_id) AS node_ids,
-                   COUNT(*) AS event_count,
-                   COALESCE(SUM({_event_count_sql('e.count')}), 0) AS hits,
-                   GROUP_CONCAT(DISTINCT e.rule_id) AS rules,
-                   MIN(CASE e.severity WHEN 'critical' THEN 1 WHEN 'high' THEN 2 WHEN 'medium' THEN 3 ELSE 4 END) AS sev_rank,
-                   MIN(e.ts) AS first_ts,
-                   MAX(e.ts) AS last_ts,
-                   g.country_code, g.country_name, g.city, g.asn, g.org, g.is_private
-            FROM events e
-            LEFT JOIN geoip_cache g ON g.ip = e.src_ip
-            WHERE e.ts BETWEEN ? AND ?
-              AND e.src_ip != ''
-              AND e.whitelisted = 0
-              AND e.status != 'ignored'
-              AND e.severity != 'info'
-              AND NOT (e.rule_id = 'SSH-102' AND e.status = 'resolved')
-              AND +e.rule_id IN ({cls.CROSS_NODE_ATTACK_RULES})
-              {EXCLUDE_UNBAN_SQL}{_guest_filter(guest)}
-            GROUP BY e.src_ip
-            HAVING COUNT(DISTINCT e.node_id) >= ?
-            ORDER BY node_count DESC, sev_rank ASC, hits DESC, last_ts DESC
-            LIMIT ?
-        """
-
-    def query_cross_node_ips(
-        self,
-        *,
-        window: str = "24h",
-        min_nodes: int = 2,
-        limit: int = 200,
-        timeout_seconds: float = 3.0,
-        bypass_cache: bool = False,
-        guest: bool = False,
-    ) -> Dict[str, Any]:
-        """Aggregate cross-node attacking IPs on a short-lived read-only SQLite connection."""
-        win_sec = self.CROSS_NODE_WINDOWS.get(window)
-        if win_sec is None:
-            raise ValueError("仅支持 24h 或 7d 时间窗口")
-        min_nodes = max(2, min(100, int(min_nodes)))
-        limit = max(1, min(200, int(limit)))
-        cache_key = (window, min_nodes, limit, guest)
-
-        if not bypass_cache:
-            now_mono = time.monotonic()
-            with self._analytics_cache_lock:
-                generation = self._cache_generation
-                cached = self._analytics_cache.get(cache_key)
-                if cached and (now_mono - cached[0]) < 60.0:
-                    self._analytics_cache.move_to_end(cache_key)
-                    return {**cached[1], "cached": True}
-
-        if not self._analytics_sem.acquire(blocking=False):
-            return {"busy": True, "items": []}
-
-        ro_conn: Optional[sqlite3.Connection] = None
-        try:
-            now = int(time.time())
-            since_ts = now - win_sec
-            latest_ts = now + 300
-            abs_path = os.path.abspath(self.db_path)
-            uri = f"file:{urllib.parse.quote(abs_path, safe='/')}?mode=ro"
-            ro_conn = sqlite3.connect(uri, uri=True, timeout=2.0)
-            ro_conn.row_factory = sqlite3.Row
-            ro_conn.execute("PRAGMA query_only = ON")
-            ro_conn.execute("PRAGMA busy_timeout = 2000")
-
-            deadline = time.monotonic() + max(0.2, float(timeout_seconds))
-            ro_conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
-
-            rows = ro_conn.execute(
-                self.cross_node_ips_sql(guest=True) if guest else self.cross_node_ips_sql(),
-                (since_ts, latest_ts, min_nodes, limit + 1),
-            ).fetchall()
-            node_name_map = {
-                nr["id"]: nr["name"]
-                for nr in ro_conn.execute("SELECT id, name FROM nodes").fetchall()
-            }
-
-            truncated = len(rows) > limit
-            rows = rows[:limit]
-            sev_map = {1: "critical", 2: "high", 3: "medium", 4: "info"}
-            items: List[Dict[str, Any]] = []
-            for r in rows:
-                resolved_nodes = sorted({
-                    node_name_map.get(nid, "SecWatch Hub" if nid == "hub" else nid)
-                    for nid in (r["node_ids"] or "").split(",")
-                    if nid
-                })
-                items.append({
-                    "ip": r["src_ip"],
-                    "node_count": int(r["node_count"]),
-                    "nodes": resolved_nodes,
-                    "event_count": int(r["event_count"]),
-                    "hits": int(r["hits"]),
-                    "rules": sorted({x for x in (r["rules"] or "").split(",") if x}),
-                    "max_severity": sev_map.get(int(r["sev_rank"] or 4), "medium"),
-                    "first_ts": int(r["first_ts"]),
-                    "last_ts": int(r["last_ts"]),
-                    "country_code": r["country_code"] or "",
-                    "country_name": r["country_name"] or "",
-                    "city": r["city"] or "",
-                    "asn": r["asn"] or "",
-                    "org": r["org"] or "",
-                    "is_private": bool(r["is_private"]) if r["is_private"] is not None else False,
-                })
-            result = {
-                "window": window,
-                "min_nodes": min_nodes,
-                "generated_at": now,
-                "truncated": truncated,
-                "cached": False,
-                "items": items,
-            }
-            if not bypass_cache:
-                with self._analytics_cache_lock:
-                    if generation != self._cache_generation:
-                        return result
-                    self._analytics_cache[cache_key] = (time.monotonic(), result)
-                    self._analytics_cache.move_to_end(cache_key)
-                    while len(self._analytics_cache) > 16:
-                        self._analytics_cache.popitem(last=False)
-            return result
-        except sqlite3.OperationalError as exc:
-            if "interrupted" in str(exc).lower():
-                return {"timeout": True, "items": []}
-            raise
-        finally:
-            if ro_conn is not None:
-                try:
-                    ro_conn.close()
-                except Exception:
-                    pass
-            self._analytics_sem.release()
 
     def cleanup_expired(
         self,

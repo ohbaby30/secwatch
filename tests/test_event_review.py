@@ -2391,7 +2391,7 @@ class RecoveryNotificationAndSuspectedIpsTests(unittest.TestCase):
                 httpd.server_close()
                 runtime.stop()
 
-    def test_geoip_city_returned_in_visitors_top_ips_and_cross_node_ips(self):
+    def test_geoip_city_returned_in_visitors_and_top_ips(self):
         with tempfile.TemporaryDirectory() as tmp:
             store = db.Database(str(Path(tmp) / "hub.db"))
             self.addCleanup(store.close)
@@ -2421,5 +2421,3 @@ class RecoveryNotificationAndSuspectedIpsTests(unittest.TestCase):
             summary = store.get_dashboard_summary()
             self.assertEqual(summary["active_service_visitors"][0]["geo"]["city"], "Nanjing")
             self.assertEqual(summary["top_ips"][0]["city"], "Nanjing")
-            cross = store.query_cross_node_ips(window="24h", min_nodes=2, bypass_cache=True)
-            self.assertEqual(cross["items"][0]["city"], "Nanjing")

@@ -900,25 +900,6 @@
           <div id="top-ips-list" class="side-body"></div>
         </div>
 
-        <div class="panel">
-          <div class="panel-head">
-            <span style="font-weight:600">跨节点异常 IP 聚合</span>
-            <div style="display:flex;gap:4px;align-items:center">
-              <select id="cn-window" class="select" style="width:auto;padding:2px 6px;font-size:11px"><option value="24h">24h</option><option value="7d">7d</option></select>
-              <select id="cn-min-nodes" class="select" style="width:auto;padding:2px 6px;font-size:11px"><option value="2">≥2台</option><option value="3">≥3台</option></select>
-              <button id="btn-cn-load" class="btn btn-sm" type="button">查询</button>
-            </div>
-          </div>
-          <div id="cn-ips-list" class="side-body"><div class="muted">点击「查询」按需聚合跨多台服务器的异常来源 IP。</div></div>
-          <div id="cn-export-bar" class="panel-head hidden" style="border-top:1px solid var(--border);border-bottom:none;padding:8px 14px">
-            <span id="cn-meta" class="muted"></span>
-            <div style="display:flex;gap:6px">
-              <a id="cn-export-txt" class="btn btn-sm" href="#" download>导出 TXT</a>
-              <a id="cn-export-csv" class="btn btn-sm" href="#" download>导出 CSV</a>
-            </div>
-          </div>
-        </div>
-
         <details class="panel">
           <summary class="panel-head extra-head"><span style="font-weight:600">附加监控 · Xray 等服务访客</span><span id="visitors-count" class="muted">0</span></summary>
           <div id="visitors-list" class="side-body" style="max-height:360px;overflow-y:auto"></div>
@@ -3075,7 +3056,9 @@
     $("d-time").textContent = fmtTime(ev.ts);
     const corrBadge = (ev.raw && ev.raw.correlated_brute_force)
       ? ' <span class="badge sev-critical">同源爆破后登录</span>' : "";
-    $("d-sev").innerHTML = `<span class="badge sev-${esc(ev.severity)}">${esc(severityLabel(ev.severity))}</span>${corrBadge}`;
+    const attackBadge = (ev.raw && ev.raw.cross_node_attack)
+      ? ' <span class="badge sev-critical">曾攻击其他服务器</span>' : "";
+    $("d-sev").innerHTML = `<span class="badge sev-${esc(ev.severity)}">${esc(severityLabel(ev.severity))}</span>${corrBadge}${attackBadge}`;
     $("d-status").textContent = ev.status_badge || (ev.status === "open" ? "待审核" : (ev.status === "resolved" ? "已处理" : "已忽略"));
     if (ev.src_ip && !(ev.geo && ev.geo.is_private)) {
       const ipEnc = encodeURIComponent(ev.src_ip);
@@ -4298,68 +4281,6 @@
       showToast(err.message);
     }
   });
-
-  async function loadCrossNodeIps() {
-    const win = $("cn-window").value;
-    const minNodes = $("cn-min-nodes").value;
-    const box = $("cn-ips-list");
-    const btn = $("btn-cn-load");
-    btn.disabled = true;
-    box.innerHTML = '<div class="muted">查询中…</div>';
-    try {
-      const qs = `window=${encodeURIComponent(win)}&min_nodes=${encodeURIComponent(minNodes)}`;
-      const data = await api(`/api/analytics/cross-node-ips?${qs}`);
-      const items = data.items || [];
-      $("cn-export-txt").href = `/api/analytics/cross-node-ips/export?${qs}&format=txt`;
-      $("cn-export-csv").href = `/api/analytics/cross-node-ips/export?${qs}&format=csv`;
-      $("cn-meta").textContent = `${items.length} 个 IP${data.truncated ? "（已截断前 200）" : ""}${data.cached ? " · 缓存" : ""}`;
-      $("cn-export-bar").classList.toggle("hidden", !items.length);
-      if (!items.length) {
-        box.innerHTML = `<div class="muted">近 ${esc(win)} 内暂无跨 ≥${esc(minNodes)} 台主机的异常来源 IP</div>`;
-        return;
-      }
-      box.innerHTML = items.slice(0, 30).map((item) => `
-        <div class="list-item list-item-clickable" data-cn-ip="${esc(item.ip)}">
-          <div class="list-main">
-            <div class="mono">${esc(item.ip)} <span class="badge sev-${esc(item.max_severity || "medium")}">波及 ${item.node_count} 台</span></div>
-            <div class="muted">${esc(fmtGeo(item) || "未知归属")} · ${esc((item.rules || []).slice(0, 3).join(", "))}</div>
-          </div>
-          <span class="badge sev-high" style="flex-shrink:0">×${item.hits}</span>
-        </div>
-      `).join("");
-      box.querySelectorAll("[data-cn-ip]").forEach((el) => {
-        el.addEventListener("click", () => {
-          const ip = el.getAttribute("data-cn-ip") || "";
-          $("view-tabs").querySelectorAll("[data-view]").forEach((b) => {
-            b.classList.toggle("active", b.getAttribute("data-view") === "all");
-          });
-          state.viewRuleIds = "";
-          state.selectedNodeId = "";
-          $("f-node").value = "";
-          $("btn-clear-node").classList.add("hidden");
-          $("f-sev").value = "";
-          $("f-cat").value = "";
-          $("f-rule").value = "";
-          $("f-status").value = "";
-          $("f-q").value = ip;
-          state.offset = 0;
-          clearEventSelection();
-          syncNodeSelection();
-          syncTopIpActive();
-          refreshAll().catch((err) => {
-            if (err && err.name !== "AbortError") showToast(err.message || "加载失败");
-          });
-          showToast(`已按跨节点 IP 筛选: ${ip}`);
-        });
-      });
-    } catch (err) {
-      box.innerHTML = `<div class="muted" style="color:var(--critical)">${esc(err.message)}</div>`;
-      $("cn-export-bar").classList.add("hidden");
-    } finally {
-      btn.disabled = false;
-    }
-  }
-  $("btn-cn-load").addEventListener("click", loadCrossNodeIps);
 
   async function loadDiagnostics(gapKeys = null) {
     const box = $("diag-matrix");

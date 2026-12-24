@@ -2,12 +2,10 @@
 
 from __future__ import annotations
 
-import csv
 import gzip
 import hashlib
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-import io
 import ipaddress
 import json
 import logging
@@ -24,7 +22,6 @@ import stat
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
-import unicodedata
 import urllib.parse
 import zlib
 
@@ -99,6 +96,9 @@ MAX_SQLITE_ID = 2**63 - 1
 BACKLOG_ALERTS = 100
 BACKLOG_DB_BYTES = 500 * 1024**2
 BACKLOG_NOTICE_SECONDS = 7 * 86400
+# A login is critical when its source failed this often on other nodes within the window.
+CROSS_NODE_SECONDS = 86400
+CROSS_NODE_FAILS = 10
 LOG = logging.getLogger(__name__)
 HTTP_HEADER_SECONDS = 10.0
 HTTP_BODY_SECONDS = 10.0
@@ -125,27 +125,6 @@ SSE_PING_INTERVAL = 10.0
 LOCAL_PROXY_NETWORKS = tuple(
     ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
 )
-
-
-def _csv_safe_cell(value: Any) -> str:
-    """Neutralize spreadsheet formula injection on exported CSV text cells."""
-    s = "" if value is None else str(value)
-    if not s:
-        return s
-    idx = 0
-    n = len(s)
-    while idx < n and (
-        s[idx].isspace() or ord(s[idx]) < 0x20 or ord(s[idx]) == 0x7F
-        or unicodedata.category(s[idx]) == "Cf"
-    ):
-        idx += 1
-    first_sig = s[idx] if idx < n else ""
-    if (
-        ord(s[0]) < 0x20 or ord(s[0]) == 0x7F or unicodedata.category(s[0]) == "Cf"
-        or s[0] in ("=", "+", "-", "@") or first_sig in ("=", "+", "-", "@")
-    ):
-        return "'" + s
-    return s
 
 
 def _match_row_id(path: str, prefix: str) -> Optional[int]:
@@ -900,16 +879,6 @@ def make_handler(runtime: HubRuntime):
                 if "X-SecWatch-Base" in self.headers:
                     transfer.compact_nodes(summary["nodes"])
                 self._send_dashboard(summary)
-                return
-            if path == "/api/analytics/cross-node-ips":
-                if not self._require_reader():
-                    return
-                self._handle_cross_node_ips(qs)
-                return
-            if path == "/api/analytics/cross-node-ips/export":
-                if not self._require_reader():
-                    return
-                self._handle_cross_node_ips_export(qs)
                 return
             if path == "/api/events":
                 if not self._require_reader():
@@ -2130,6 +2099,7 @@ def make_handler(runtime: HubRuntime):
                         rule_id = norm["rule_id"]
                         raw = dict(norm["raw"])
                         raw.pop("target_gone_at_ingest", None)
+                        raw.pop("cross_node_attack", None)
                         if rule_id == "DOCK-502" and status == "open" and wl_flag == 0:
                             sev = node_alerts.container_severity(runtime.db, norm, node_id, ev_ts)
                         # Correlate SSH-102 with prior 15-minute SSH-101 explicit auth failures from same source.
@@ -2183,6 +2153,18 @@ def make_handler(runtime: HubRuntime):
                                     "prior_explicit_fails": total_exp,
                                     "password_fail": pwd_fails,
                                     "pubkey_fail": pub_fails,
+                                }
+                            other, nodes = runtime.db.ssh_fails_on_other_nodes(
+                                node_id, norm["src_ip"], ev_ts - CROSS_NODE_SECONDS, ev_ts,
+                            )
+                            # A stored key can be rejected often on healthy hosts, so only passwords count there.
+                            if other["password_fail" if method == "publickey" else "total"] >= CROSS_NODE_FAILS:
+                                sev = "critical"
+                                raw["cross_node_attack"] = {
+                                    "window_seconds": CROSS_NODE_SECONDS,
+                                    "fails": other["total"],
+                                    "node_count": len(nodes),
+                                    "nodes": nodes[:3],
                                 }
                         target_gone = recovered and sev in {"critical", "high"}
                         web_success = rule_id == "WEB-401" and web_probe_succeeded(raw)
@@ -2300,94 +2282,6 @@ def make_handler(runtime: HubRuntime):
             runtime.sse.publish("event_update", {"id": event_id, "status": status, "notify": False})
             runtime.notifier.request_sync()
             self._send_json(200, {"ok": True, "status": status})
-
-        def _handle_cross_node_ips(self, qs: Dict[str, List[str]]) -> None:
-            window = (qs.get("window", ["24h"])[0] or "24h").strip().lower()
-            if window not in runtime.db.CROSS_NODE_WINDOWS:
-                self._send_json(400, {"error": "仅支持 24h 或 7d 时间窗口"})
-                return
-            try:
-                min_nodes = int((qs.get("min_nodes", ["2"])[0] or "2").strip())
-            except ValueError:
-                self._send_json(400, {"error": "min_nodes 参数无效"})
-                return
-            data = runtime.db.query_cross_node_ips(window=window, min_nodes=min_nodes, guest=bool(self.guest))
-            if data.get("busy"):
-                self._send_json(429, {"error": "跨节点分析查询并发已满，请稍后重试"})
-                return
-            if data.get("timeout"):
-                self._send_json(504, {"error": "跨节点分析查询超时，请缩小时间窗口后重试"})
-                return
-            self._send_json(200, data)
-
-        def _handle_cross_node_ips_export(self, qs: Dict[str, List[str]]) -> None:
-            window = (qs.get("window", ["24h"])[0] or "24h").strip().lower()
-            fmt = (qs.get("format", ["txt"])[0] or "txt").strip().lower()
-            if window not in runtime.db.CROSS_NODE_WINDOWS:
-                self._send_json(400, {"error": "仅支持 24h 或 7d 时间窗口"})
-                return
-            if fmt not in {"txt", "csv"}:
-                self._send_json(400, {"error": "导出格式仅支持 txt 或 csv"})
-                return
-            try:
-                min_nodes = int((qs.get("min_nodes", ["2"])[0] or "2").strip())
-            except ValueError:
-                self._send_json(400, {"error": "min_nodes 参数无效"})
-                return
-            data = runtime.db.query_cross_node_ips(window=window, min_nodes=min_nodes, guest=bool(self.guest))
-            if data.get("busy"):
-                self._send_json(429, {"error": "跨节点分析查询并发已满，请稍后重试"})
-                return
-            if data.get("timeout"):
-                self._send_json(504, {"error": "跨节点分析查询超时，请缩小时间窗口后重试"})
-                return
-            items = data.get("items", [])
-            if fmt == "txt":
-                lines = []
-                for item in items:
-                    addr = parse_ip(item.get("ip"))
-                    if addr is not None:
-                        lines.append(str(addr))
-                payload = ("\n".join(lines) + ("\n" if lines else "")).encode("utf-8")
-                ctype = "text/plain; charset=utf-8"
-                fname = f"secwatch-cross-node-ips-{window}.txt"
-            else:
-                buf = io.StringIO()
-                writer = csv.writer(buf, lineterminator="\n")
-                writer.writerow(["ip", "node_count", "nodes", "hits", "event_count", "max_severity", "rules", "country", "asn", "org", "first_ts", "last_ts"])
-                for item in items:
-                    addr = parse_ip(item.get("ip"))
-                    if addr is None:
-                        continue
-                    writer.writerow([
-                        _csv_safe_cell(str(addr)),
-                        int(item.get("node_count", 0)),
-                        _csv_safe_cell("; ".join(item.get("nodes") or [])),
-                        int(item.get("hits", 0)),
-                        int(item.get("event_count", 0)),
-                        _csv_safe_cell(item.get("max_severity", "")),
-                        _csv_safe_cell("; ".join(item.get("rules") or [])),
-                        _csv_safe_cell(item.get("country_name") or item.get("country_code") or ""),
-                        _csv_safe_cell(item.get("asn", "")),
-                        _csv_safe_cell(item.get("org", "")),
-                        int(item.get("first_ts", 0)),
-                        int(item.get("last_ts", 0)),
-                    ])
-                payload = buf.getvalue().encode("utf-8")
-                ctype = "text/csv; charset=utf-8"
-                fname = f"secwatch-cross-node-ips-{window}.csv"
-            if self.guest:
-                payload = guests.redact(runtime.db, payload.decode()).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("X-Content-Type-Options", "nosniff")
-            if self.close_connection:
-                self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(payload)
 
         def _handle_batch_status(self) -> None:
             body, code = self._read_json_body()

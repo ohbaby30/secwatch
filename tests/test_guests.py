@@ -100,8 +100,7 @@ class GuestTests(unittest.TestCase):
             target="192.0.2.1", count=1, status="open", whitelisted=0, raw={"node_ip":"192.0.2.99"})
         detail = "/api/events/" + str(ev["id"])
         for path in ("/", "/api/auth/me", "/api/rules", "/api/dashboard/summary", "/api/nodes", "/api/events",
-                     detail, "/api/analytics/cross-node-ips", "/api/analytics/cross-node-ips/export",
-                     "/api/analytics/cross-node-ips/export?format=csv", "/api/traffic/today",
+                     detail, "/api/traffic/today",
                      "/api/nodes/" + node + "/traffic/today"):
             code, _, raw = self.h.request("GET", path, cookie=cookie)
             self.assertEqual(code, 200, path)
@@ -300,9 +299,3 @@ class GuestTests(unittest.TestCase):
             self.assertIn(ip, json.dumps(packet["full"]))
             result = json.loads(get(path, headers={"X-SecWatch-Base": packet["revision"]}))
             self.assertIn("full", result)
-        analytics = "/api/analytics/cross-node-ips"
-        self.assertIn(ip.encode(), get(analytics, self.admin))
-        self.assertEqual(json.loads(get(analytics))["items"], [])
-        for suffix in ("/export", "/export?format=csv"):
-            get(analytics + suffix)
-            self.assertIn(ip.encode(), get(analytics + suffix, self.admin))
