@@ -30,7 +30,7 @@
   <a href="#how-it-works">How It Works</a>
 </p>
 
-SecWatch is a self-hosted security dashboard for Debian / Ubuntu servers. Each monitored server runs a lightweight Agent that reports security events and system status. The Hub runs as a single container and handles storage, correlation and alerting. You can review and act on alerts in the browser or in Telegram. **The dashboard never needs SSH keys to your servers.**
+SecWatch is a self-hosted security dashboard for Linux servers, focused on spotting signs of intrusion and system faults. It currently supports Debian / Ubuntu. Each monitored server runs a lightweight Agent that reports security events and system status. The Hub runs as a single container and handles storage, correlation and alerting. You can review and act on alerts in the browser or in Telegram. **The dashboard never needs SSH keys to your servers.**
 
 | Component | Runs on | Role |
 | :--- | :--- | :--- |
@@ -52,7 +52,6 @@ SecWatch is a self-hosted security dashboard for Debian / Ubuntu servers. Each m
 | **Listening ports** | New listening ports; critical ports you specify that stop listening, and their recovery |
 | **Web and firewall** | Sensitive path probes, injection and path traversal in Caddy / Nginx logs; Fail2ban bans and frequent firewall blocks |
 | **Containers** | Abnormal exits, out-of-memory kills and restart loops; privileged containers and host root mounts |
-| **Proxies and FRP** | Active connection sources for Xray, sing-box, v2ray, frps and similar services; FRP authentication failures and tunnel errors |
 
 ### System status
 
@@ -63,6 +62,8 @@ SecWatch is a self-hosted security dashboard for Debian / Ubuntu servers. Each m
 | **Disk health** | Optional, for machines with direct access to their disks: reads SMART data to find failed self-checks, bad sectors, worn-out SSDs and overheating. [How to enable](docs/operations.md#enable-disk-health-checks) |
 | **Traffic** | Usage for today and the current billing cycle; alerts for monthly quotas and high daily traffic |
 | **Nodes and collection** | Offline nodes, failing collectors, missing permissions or logs, so that "no alerts" is never confused with "not collecting" |
+
+Additional monitoring: on servers running Xray, frps or similar services, you can also see their active connection sources, and FRP authentication failures and tunnel errors are recorded.
 
 ### Notifications
 
