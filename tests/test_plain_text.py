@@ -8,7 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "secwatch-hub"))
 
 from hub.notifier import TELEGRAM_MESSAGE_LIMIT, format_event_text  # noqa: E402
 from hub.plain_text import describe  # noqa: E402
-from hub.rules import RULE_CATALOG  # noqa: E402
+from hub.rules import RULE_CATALOG, event_presentation  # noqa: E402
 
 # Rules that can reach a push channel: high or critical, plus paired recoveries.
 PUSHED = ("SSH-102", "PRIV-103", "ACCT-104", "FIM-201", "PROC-301", "PROC-302", "NET-304", "NET-305",
@@ -56,6 +56,11 @@ class PlainTextTests(unittest.TestCase):
         self.assertIn("失败", describe(event("PRIV-103", target="root", raw={"line": "su: FAILED SU"})).headline)
         self.assertIn("失败", describe(event("PRIV-103", raw={"outcome": "auth_failed", "command": "/bin/ls"})).headline)
         self.assertIn("/bin/ls", describe(event("PRIV-103", raw={"outcome": "command", "command": "/bin/ls"})).what)
+        failed = event("PRIV-103", target="bob", raw={"su_target": "root", "outcome": "auth_failed"})
+        self.assertEqual(describe(failed)[:2], ("su 切换失败", "账号 bob 尝试切换到 root，认证失败。"))
+        self.assertEqual(event_presentation(failed)["display_summary"], "bob 使用 su 切换到 root 账号时认证失败。")
+        switched = event("PRIV-103", target="bob", raw={"su_target": "root", "outcome": "su"})
+        self.assertEqual(describe(switched)[:2], ("su 切换账号", "账号 bob 切换到 root。"))
 
     def test_recovery_reports_duration(self):
         text = format_event_text(event("NODE-902", severity="info", raw={"recovered": True, "offline_seconds": 5400}))

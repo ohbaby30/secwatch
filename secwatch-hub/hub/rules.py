@@ -441,6 +441,9 @@ def _privilege_summary(raw, target):
     command = _text(raw.get("command"))
     line = _text(raw.get("line")).rstrip("\r\n")
     outcome = _text(raw.get("outcome"))
+    account = _text(raw.get("su_target"))
+    if account:
+        return f"{target} 使用 su 切换到 {account} 账号" + ("时认证失败。" if outcome == "auth_failed" else "。")
     result = re.split(r"\b(?:COMMAND|TTY|PWD|USER|TSID|ENV)=", line, maxsplit=1)[0]
     if outcome in ("auth_failed", "not_in_sudoers") or (outcome != "command" and _SUDO_FAIL_LINE_RE.search(result)):
         if "su[" in line and ("FAILED SU" in line or "authentication failure" in line):

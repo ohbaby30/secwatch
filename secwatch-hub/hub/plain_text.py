@@ -119,6 +119,12 @@ def describe(event: dict, *, recovered: bool = False) -> Notice:
         return Notice("SSH 登录成功", f"{account}{way}。", "非本人操作请立即排查。")
     if rule == "PRIV-103":
         command = _clean(raw.get("command"), 200)
+        switched = _clean(raw.get("su_target"))
+        if switched:
+            failed = raw.get("outcome") == "auth_failed"
+            return Notice("su 切换失败" if failed else "su 切换账号",
+                          f"{account} 尝试切换到 {switched}，认证失败。" if failed else f"{account} 切换到 {switched}。",
+                          "非本人操作请排查近期登录。")
         if raw.get("outcome") == "command" or command and not raw.get("outcome"):
             return Notice("sudo 提权执行", f"{account} 执行：{command or '未记录'}", "非预期操作请排查。")
         return Notice("提权失败", f"{account}，认证失败或权限不足。", "非本人操作请排查近期登录。")

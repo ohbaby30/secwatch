@@ -50,6 +50,82 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(exe=exe):
                 self.assertIsNone(agent._trusted_auth_line(dict(item, _EXE=exe)))
 
+    def test_su_attempts_are_reported_once_with_both_accounts(self):
+        # Messages as written by util-linux on Debian 12, Debian 13 and Ubuntu 24.04.
+        pam = "pam_unix(%s:auth): authentication failure; logname= uid=1000 euid=0 tty=/dev/pts/0 ruser=bob rhost=  user=root"
+        item = dict(SYSLOG_IDENTIFIER="su", _UID="1000", _EXE="/usr/bin/su", _PID="7")
+
+        def parse(*messages, source="journald", **fields):
+            lines = [agent._trusted_auth_line(dict(item, MESSAGE=text, **fields)) for text in messages]
+            return [(e["rule_id"], e["severity"], e["target"], e["raw"]["su_target"], e["raw"]["outcome"])
+                    for e in agent.parse_ssh_auth_lines([line for line in lines if line], batch_source=source)]
+
+        failed = ("PRIV-103", "high", "bob", "root", "auth_failed")
+        for service in ("su", "su-l"):
+            self.assertEqual(parse(pam % service, "FAILED SU (to root) bob on pts/0"), [failed])
+        self.assertEqual(parse("(to root) bob on pts/0",
+                               "pam_unix(su-l:session): session opened for user root(uid=0) by (uid=1000)"),
+                         [("PRIV-103", "high", "bob", "root", "su")])
+        self.assertEqual(parse("(to amy) bob on pts/0"), [("PRIV-103", "medium", "bob", "amy", "su")])
+        # The line names the login account, so the real UID decides who called su.
+        self.assertEqual(parse("FAILED SU (to root) root on pts/0"), [("PRIV-103", "high", "root", "root", "auth_failed")])
+        self.assertEqual(parse("(to amy) bob on pts/0", _UID="0"), [])
+        self.assertEqual(parse("(to root) bob on pts/0", _EXE="/usr/bin/logger"), [])
+        prefix = "2026-12-24T10:00:00+08:00 host su[7]: "
+        event, = agent.parse_ssh_auth_lines([prefix + "FAILED SU (to root) bob on pts/0", prefix + "(to amy) root on none"],
+                                            batch_source="/var/log/auth.log")
+        self.assertEqual((event["target"], event["raw"]["su_target"]), ("bob", "root"))
+
+    def test_users_changing_their_own_password_are_reported(self):
+        item = dict(SYSLOG_IDENTIFIER="passwd", _UID="1000", _EXE="/usr/bin/passwd", _PID="7",
+                    MESSAGE="pam_unix(passwd:chauthtok): password changed for bob")
+        event, = agent.parse_ssh_auth_lines([agent._trusted_auth_line(item)], batch_source="journald")
+        self.assertEqual((event["rule_id"], event["severity"], event["target"]), ("ACCT-104", "high", "bob"))
+        failure = "pam_unix(passwd:chauthtok): authentication failure; logname= uid=1000 euid=0 tty= ruser= rhost=  user=bob"
+        for change in (dict(MESSAGE=failure), dict(_EXE="/usr/bin/logger")):
+            with self.subTest(change=change):
+                self.assertIsNone(agent._trusted_auth_line(dict(item, **change)))
+
+    def test_firewall_blocks_come_from_journald_without_log_files(self):
+        lines = [json.dumps({"__CURSOR": f"k{port}", "MESSAGE":
+                 f"[UFW BLOCK] IN=eth0 OUT= SRC=203.0.113.9 DST=192.0.2.1 PROTO=TCP SPT=1 DPT={port}"}).encode()
+                 for port in range(20, 26)]
+        commands, result, existing = [], "ok", set()
+
+        def stream(cmd, accept, **_kw):
+            commands.append(cmd)
+            for line in lines if result == "ok" else ():
+                accept(line)
+            return result
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.object(agent.shutil, "which", return_value="/usr/bin/journalctl"), \
+             patch.object(agent.os.path, "exists", side_effect=lambda path: path in existing), \
+             patch.object(agent, "read_incremental_lines", return_value=([], False)) as files, \
+             patch.object(agent, "_stream_log_lines", side_effect=stream):
+            state = agent.StateStore(tmp)
+            state.data["journal_kernel_cursor"] = "k0"
+
+            def collect():
+                issues = []
+                events, active = agent.collect_firewall(state, 100, issues=issues)
+                return [(e["rule_id"], e["count"]) for e in events], active, issues
+
+            existing.add("/var/log/kern.log")  # The same blocks in a file must not be counted twice.
+            self.assertEqual(collect(), ([("FW-402", 6)], True, []))
+            self.assertIn("_TRANSPORT=kernel", commands[-1])
+            files.assert_not_called()
+            result = "error"
+            self.assertEqual(collect(), ([], True, []))
+            files.assert_called_once()
+            existing.clear()
+            self.assertEqual(collect(), ([], False, ["command_failed"]))
+            # A container cannot see kernel messages, so it must not claim coverage.
+            existing.add("/run/systemd/container")
+            commands.clear()
+            self.assertEqual(collect(), ([], False, []))
+            self.assertEqual(commands, [])
+
     def test_auth_program_and_peer_boundaries(self):
         for prefix, ssh in (("", "sshd:"), ("Dec  3 10:00:00 host ", "sshd[1]:"),
                             ("2026-12-03T10:00:00.123+08:00 host-1 ", "sshd-session[2]:")):
