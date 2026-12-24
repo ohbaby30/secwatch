@@ -1796,7 +1796,7 @@ def parse_ss_output(
     return listening, service_clients
 
 
-SYSTEM_BIN_PREFIXES = ("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/lib/", "/lib/")
+SYSTEM_BIN_PREFIXES = ("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/lib/", "/lib/", "/usr/libexec/")
 
 
 def scan_proc_anomalies(
@@ -1841,7 +1841,7 @@ def scan_proc_anomalies(
         is_deleted = bool(exe_path and exe_path.endswith(" (deleted)"))
         if is_deleted and not is_tmp_exec:
             orig_path = exe_path[:-10]
-            # Skip normal apt/dpkg system upgrades where the upgraded binary exists at the same path
+            # Skip normal package upgrades where the upgraded binary exists at the same path
             if orig_path.startswith(system_prefixes) and os.path.exists(orig_path):
                 is_deleted = False
 
