@@ -239,6 +239,7 @@ def attempt_login(
     on_lockout: Optional[Callable[[str, int], None]] = None,
     stage_lockout: Optional[Callable[[str, int, str], None]] = None,
     skip_global_limit: bool = False,
+    initial_language: str = "zh",
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> Dict[str, Any]:
     """Authenticate user with optional TOTP 2FA or single-use recovery code."""
@@ -403,6 +404,7 @@ def attempt_login(
             ip, success=True, username=username, user_agent=user_agent,
             reason="ok_recovery" if used_recovery else "ok",
         )
+        db.initialize_language(initial_language)
         db.clear_totp_challenge(ip, username)
 
         return {

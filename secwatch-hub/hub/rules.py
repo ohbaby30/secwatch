@@ -10,6 +10,7 @@ import shlex
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
+from hub.collector_health import LOG_SOURCES
 from hub.plain_text import cross_node_attack
 
 
@@ -378,22 +379,27 @@ def _values(raw, key):
 
 
 def gap_source(event, raw):
+    code, path = gap_source_code(event, raw)
+    return LOG_SOURCES[code], path
+
+
+def gap_source_code(event, raw):
     path = _text(raw.get("path") or event.get("target"))
     name = path.lower()
-    source = {"web": "Web", "ssh": "SSH", "firewall": "防火墙", "frp": "FRP"}.get(_text(raw.get("collector")))
-    if source:
+    source = _text(raw.get("collector"))
+    if source in ("ssh", "web", "firewall", "frp"):
         return source, path
     if "Web" in _text(event.get("title")):
-        return "Web", path
+        return "web", path
     if any(s in name for s in ("ufw.log", "kern.log", "fail2ban.log")):
-        return "防火墙", path
+        return "firewall", path
     if "frp" in name:
-        return "FRP", path
+        return "frp", path
     if name == "journald" or name.endswith(("auth.log", "/secure")) or "ssh" in name:
-        return "SSH", path
+        return "ssh", path
     if any(s in name for s in ("nginx", "caddy", "access.log")):
-        return "Web", path
-    return "系统", path
+        return "web", path
+    return "system", path
 
 
 def _oracle_operation(raw, target):

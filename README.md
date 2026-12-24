@@ -32,8 +32,7 @@ SecWatch consists of a central **Hub** and an **Agent** on each monitored server
 
 **Supported systems**: Debian / Ubuntu, with beta support for the RHEL 9 / 10 family. See [Supported systems](docs/agent-setup.md#supported-systems).
 
-> [!NOTE]
-> The dashboard and notifications are available in Chinese only. The installer and documentation are available in English and Chinese.
+**Languages**: English and Simplified Chinese for the dashboard, notifications, installer and documentation. See [Language](docs/operations.md#language).
 
 ## Capabilities
 
@@ -91,10 +90,10 @@ After signing in, immediately change the password, delete this file and enable t
 
 Monitored servers require Python 3.8+, systemd, `curl`, and `ssh-keygen` from OpenSSH 8.1+ for update verification.
 
-1. Create a node under **节点与系统设置 → 服务器节点** (Nodes & System Settings → Server Nodes).
+1. Create a node under **Settings → Nodes**.
 2. Run the generated installation command on the target server.
 3. Confirm that the node is online and its collectors are healthy.
-4. Configure Telegram or a webhook under **告警推送** (Notifications) and send a test message.
+4. Configure Telegram or a webhook under **Settings → Notifications** and send a test message.
 
 > [!IMPORTANT]
 > The installation command contains the node token and is shown only once. Do not disclose it.

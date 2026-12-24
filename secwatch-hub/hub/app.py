@@ -25,7 +25,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import urllib.parse
 import zlib
 
-from hub import transfer, guests
+from hub import transfer, guests, i18n
 
 from hub.auth import (
     RECOVERY_SESSION_TTL_SECONDS,
@@ -56,15 +56,12 @@ from hub.rules import (
     MAX_SAFE_INTEGER,
     VALID_STATUSES,
     apply_whitelist,
-    build_remediation_commands,
     can_whitelist_source,
     is_valid_listening_port,
-    event_presentation,
     is_valid_metric,
     normalize_raid,
     normalize_smart,
     is_valid_service_client,
-    list_rules_dict,
     normalize_event,
     parse_ip,
     web_probe_succeeded,
@@ -292,6 +289,8 @@ class HubRuntime:
 
     def publish_event(self, event, notify):
         alert = bool(notify and event.get("status") == "open" and event.get("severity") in ("critical", "high"))
+        if event.get("rule_id"):
+            event = i18n.broadcast(event, self.db.ui_language())
         self.sse.publish("event", {**event, "notify": alert})
 
     def start_background(self) -> None:
@@ -356,15 +355,7 @@ class HubRuntime:
             last = int(self.db.get_settings().get("backlog_notified_at", 0))
         if not info or now - last < BACKLOG_NOTICE_SECONDS:
             return False
-        lines = ["SecWatch · 数据积压提醒"]
-        if info["db_mb"]:
-            lines.append(f"数据库 {info['db_mb']} MB")
-        if info["stale"]:
-            lines.append(f"{info['stale']} 条高危告警超过 {info['days']} 天未处理，不会自动清理")
-            lines.append("请在看板顶部确认并批量处理")
-        else:
-            lines.append("可调低 SECWATCH_RETENTION_* 保留天数")
-        if not self.notifier.send_notice("\n".join(lines)):
+        if not self.notifier.send_notice(lambda lang: i18n.backlog(info, lang)):
             return False
         with self.db.active(self._stop) as active:
             if active:
@@ -432,8 +423,8 @@ def get_latest_agent_version() -> str:
     return match[1].strip() if match else HUB_VERSION
 
 
-def _visitor_service(name):
-    return "未知服务" if re.fullmatch(r"port-[0-9]+", name or "") else name
+def _visitor_service(name, lang="zh"):
+    return i18n.tr(lang, "未知服务") if re.fullmatch(r"port-[0-9]+", name or "") else name
 
 
 def _public_node(node):
@@ -456,10 +447,10 @@ def _public_node(node):
     return node
 
 
-def _public_visitors(visitors):
+def _public_visitors(visitors, lang="zh"):
     grouped = {}
     for row in visitors:
-        service = _visitor_service(row["service"])
+        service = _visitor_service(row["service"], lang)
         key = (row["node_id"], row["ip"], service)
         if key in grouped:
             grouped[key]["connections"] += row["connections"]
@@ -655,12 +646,22 @@ def make_handler(runtime: HubRuntime):
                 return None, 400
             return data, 200
 
+        def _request_language(self, guest=None):
+            with runtime.db.active(runtime._stop) as active:
+                return i18n.request_language(runtime.db, self.headers, guest) if active else "zh"
+
+        @property
+        def lang(self):
+            return self._request_language(self.guest)
+
         def _send_json(
             self,
             status: int,
             payload: Any,
             extra_headers: Optional[Dict[str, str]] = None,
         ) -> None:
+            if isinstance(payload, dict) and "error" in payload:
+                payload = dict(payload, error=i18n.error_message(payload["error"], self.lang))
             if self.guest and status == 200:
                 payload = guests.redact(runtime.db, payload)
             body = json.dumps(payload, allow_nan=False).encode("utf-8")
@@ -702,7 +703,9 @@ def make_handler(runtime: HubRuntime):
 
         def _send_html(self, body: bytes) -> None:
             self.send_response(200)
-            self.send_header("Vary", "Accept-Encoding")
+            self.send_header("Vary", "Accept-Encoding, Accept-Language")
+            if self._request_language() == "en":
+                body = body.replace(b'<html lang="zh-CN"', b'<html lang="en"', 1)
             if transfer.accepts_gzip(self.headers.get("Accept-Encoding", "")):
                 body = gzip.compress(body, compresslevel=3)
                 self.send_header("Content-Encoding", "gzip")
@@ -844,20 +847,21 @@ def make_handler(runtime: HubRuntime):
                     self._send_json(200, dict(data, access=guest))
                     return
                 if guest:
-                    self._send_json(200, guest)
+                    self._send_json(200, dict(guest, lang=self.lang))
                     return
                 user = self._require_user(check_csrf=False, allow_recovery=True)
                 if user:
                     self._send_json(200, {
                         "username": user["username"],
                         "user_id": user["user_id"],
+                        "lang": self.lang,
                         "via_recovery": bool(user.get("via_recovery")),
                     })
                 return
             if path == "/api/rules":
                 if not self._require_reader():
                     return
-                self._send_json(200, {"rules": list_rules_dict()})
+                self._send_json(200, {"rules": i18n.catalog(self.lang)})
                 return
             if path == "/api/dashboard/summary":
                 if not self._require_reader():
@@ -870,7 +874,8 @@ def make_handler(runtime: HubRuntime):
                 )
                 latest_ver = get_latest_agent_version()
                 _annotate_nodes_version(summary.get("nodes", []), latest_ver)
-                summary["active_service_visitors"] = _public_visitors(summary["active_service_visitors"])
+                summary["lang"] = self.lang
+                summary["active_service_visitors"] = _public_visitors(summary["active_service_visitors"], summary["lang"])
                 summary["generated_at"] = int(time.time())
                 summary["hub_version"] = HUB_VERSION
                 summary["latest_agent_version"] = latest_ver
@@ -1095,6 +1100,21 @@ def make_handler(runtime: HubRuntime):
                 if self._require_user(check_csrf=True):
                     self._handle_create_whitelist()
                 return
+            if path == "/api/settings/language":
+                if not self._require_user(check_csrf=True):
+                    return
+                body, code = self._read_json_body()
+                if body is None:
+                    self._send_json(code, {"error": "无效请求体"})
+                    return
+                lang = body.get("lang")
+                if lang not in i18n.LANGUAGES:
+                    self._send_json(400, {"error": "语言必须为 zh 或 en"})
+                    return
+                self._admin_write(runtime.db.set_settings, {"ui_lang": lang})
+                runtime.sse.publish("node_update", {"language": True})
+                self._send_json(200, {"ok": True, "lang": lang})
+                return
             if path == "/api/settings/notifications/test":
                 if self._require_user(check_csrf=True):
                     self.server.mark_network_only(self.connection)
@@ -1290,6 +1310,7 @@ def make_handler(runtime: HubRuntime):
                 recovery_code=recovery_code,
                 stage_lockout=runtime.emit_hub_lockout_event,
                 skip_global_limit=has_valid_session,
+                initial_language=i18n.accept_language(self.headers.get("Accept-Language", "")),
             )
             if not res["ok"]:
                 if client_ip:
@@ -1368,7 +1389,7 @@ def make_handler(runtime: HubRuntime):
             try:
                 payload["qr_svg"] = make_qr_svg(uri, module_px=5, quiet=4)
             except ValueError:
-                payload["qr_hint"] = "账号名称过长，无法显示二维码。请在验证器中手动输入密钥。"
+                payload["qr_hint"] = i18n.tr(self.lang, "账号名称过长，无法显示二维码。请在验证器中手动输入密钥。")
             if not self._admin_write(
                 runtime.db.set_pending_user_totp, db_user["id"], secret, user["auth_version"], sha256_hex(setup_token),
             ):
@@ -1586,7 +1607,7 @@ def make_handler(runtime: HubRuntime):
             try:
                 payload["qr_svg"] = make_qr_svg(uri, module_px=5, quiet=4)
             except ValueError:
-                payload["qr_hint"] = "账号名称过长，无法显示二维码。请在验证器中手动输入密钥。"
+                payload["qr_hint"] = i18n.tr(self.lang, "账号名称过长，无法显示二维码。请在验证器中手动输入密钥。")
             token = self._get_session_token() or ""
             if not self._admin_write(
                 runtime.db.set_session_pending_totp, sha256_hex(token), secret, allow_recovery=True,
@@ -2242,13 +2263,11 @@ def make_handler(runtime: HubRuntime):
                 limit=_qi("limit", 50),
                 offset=_qi("offset", 0),
             )
+            lang = self.lang
             for item in items:
-                presentation = event_presentation(item)
-                if "oracle_action" in presentation:
-                    item["oracle_action"] = presentation["oracle_action"]
-                    item["oracle_revision"] = presentation["oracle_revision"]
-                item["display_title"] = presentation["display_title"]
-                item["display_summary"] = presentation["display_summary"]
+                view = i18n.presentation(item, lang)
+                view.pop("action_steps")
+                item.update(view)
                 if "X-SecWatch-Base" in self.headers:
                     for key in ("raw", "first_raw", "instance_samples"):
                         item.pop(key, None)
@@ -2259,12 +2278,13 @@ def make_handler(runtime: HubRuntime):
             if not ev:
                 self._send_json(404, {"error": "事件不存在"})
                 return
-            ev.update(event_presentation(ev))
-            ev["recent_clues"] = runtime.db.recent_clues(ev, guest=bool(self.guest))
+            lang = self.lang
+            ev.update(i18n.presentation(ev, lang))
+            ev["recent_clues"] = i18n.clues(runtime.db.recent_clue_data(ev, guest=bool(self.guest)), lang)
             ev["can_whitelist"] = ev["status"] == "open" and can_whitelist_source(
                 ev["node_id"], ev["rule_id"], ev["src_ip"]
             )
-            ev["remediation_commands"] = build_remediation_commands(ev)
+            ev["remediation_commands"] = i18n.commands(ev, lang)
             self._send_json(200, {"event": ev})
 
         def _handle_patch_event(self, event_id: int) -> None:
@@ -2453,7 +2473,7 @@ def make_handler(runtime: HubRuntime):
 
         def _handle_event_whitelist(self, event_id: int) -> None:
             outcome, ev, rule = self._admin_write(
-                runtime.db.whitelist_event_source, event_id, note=f"从事件 #{event_id} 一键加白",
+                runtime.db.whitelist_event_source, event_id, note=i18n.tr(self.lang, "从事件 #{id} 一键加白", id=event_id),
             )
             if outcome == "not_found":
                 self._send_json(404, {"error": "事件不存在"})

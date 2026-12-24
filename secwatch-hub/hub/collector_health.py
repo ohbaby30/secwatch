@@ -161,12 +161,19 @@ def merge(previous, incoming, now, *, started_at=0):
     return result
 
 
+LOG_SOURCES = {"ssh": "SSH", "firewall": "防火墙", "web": "Web", "frp": "FRP", "system": "系统"}
+
+
 def log_issues_at(records, ts):
+    return [LOG_SOURCES[key] for key in log_issue_codes_at(records, ts)]
+
+
+def log_issue_codes_at(records, ts):
     """A latest snapshot is evidence only inside a confirmed issue interval."""
     issues = []
     if not isinstance(records, dict):
         return issues
-    for key, label in (("ssh", "SSH"), ("firewall", "防火墙"), ("web", "Web"), ("frp", "FRP")):
+    for key in ("ssh", "firewall", "web", "frp"):
         record = records.get(key)
         if not isinstance(record, dict):
             continue
@@ -176,11 +183,11 @@ def log_issues_at(records, ts):
         end = record.get("recovered_at")
         if type(end) is int:
             if ts < end:
-                issues.append(label)
+                issues.append(key)
         elif record.get("status") in ("partial", "failed", "unavailable"):
             run, received = record.get("last_run_ts"), record.get("received_at")
             if type(run) is int and type(received) is int and ts <= min(run, received):
-                issues.append(label)
+                issues.append(key)
     return issues
 
 

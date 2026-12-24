@@ -16,12 +16,12 @@ import threading
 import time
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
-from hub import collector_health, guests
+from hub import collector_health, guests, i18n
 from hub.redaction import redact_fields, redact_node_secret
 from hub.rules import (
-    AUTO_RESOLVED_PERIMETER_RULES, MAX_EVENT_COUNT, MAX_SAFE_INTEGER, RULE_CATALOG,
+    AUTO_RESOLVED_PERIMETER_RULES, MAX_EVENT_COUNT, MAX_SAFE_INTEGER,
     TARGET_GONE_HINT, describe_event_resolution, is_valid_metric, is_valid_service_client,
-    NODE_STATE_RULES, can_whitelist_source, gap_source, parse_ip, web_probe_succeeded,
+    NODE_STATE_RULES, can_whitelist_source, gap_source_code, parse_ip, web_probe_succeeded,
 )
 
 
@@ -484,6 +484,10 @@ class Database:
                 conn.execute("""INSERT OR IGNORE INTO settings(key,value,updated_at)
                                 SELECT 'admin_login_seen','1',? WHERE EXISTS (SELECT 1 FROM users)
                                 OR EXISTS (SELECT 1 FROM known_login_ips)""", (int(time.time()),))
+
+            conn.execute("""INSERT OR IGNORE INTO settings(key,value,updated_at)
+                            SELECT 'ui_lang','zh',? WHERE EXISTS
+                            (SELECT 1 FROM settings WHERE key='admin_login_seen')""", (int(time.time()),))
 
         user_cols = {
             r["name"] for r in self._conn.execute("PRAGMA table_info(users)").fetchall()
@@ -2596,6 +2600,9 @@ class Database:
             return self._serialize_event(row) if row else None
 
     def recent_clues(self, event: Dict[str, Any], *, guest: bool = False) -> Optional[Dict[str, Any]]:
+        return i18n.clues(self.recent_clue_data(event, guest=guest), "zh")
+
+    def recent_clue_data(self, event: Dict[str, Any], *, guest: bool = False) -> Optional[Dict[str, Any]]:
         """Only called for one drawer. Group by rule so bursts cannot bury a successful login."""
         if not event.get("src_ip") or not event.get("node_id"):
             return None
@@ -2620,23 +2627,15 @@ class Database:
                 "SELECT collector_health_json FROM nodes WHERE id=?", (node,)
             ).fetchone()
 
-        events = []
-        for row in rows:
-            meta = RULE_CATALOG.get(row["rule_id"])
-            name = meta.name if meta else row["rule_id"]
-            if row["rule_id"] == "FW-401":
-                name = {"ban": "Fail2ban 封禁记录", "unban": "Fail2ban 解封记录"}.get(row["action"], name)
-            events.append(dict(rule_id=row["rule_id"], name=name, count=row["count"],
-                               first_ts=row["first_ts"], last_ts=row["last_ts"]))
+        events = [dict(row) for row in rows]
         records = _safe_json_loads(health[0], {}) if health else {}
         covered = set()
         for gap in gaps:
             raw = _safe_json_loads(gap["raw_json"], {})
-            source, _ = gap_source(dict(gap), raw if isinstance(raw, dict) else {})
+            source, _ = gap_source_code(dict(gap), raw if isinstance(raw, dict) else {})
             covered.add(source)
-        degraded = [label for label in collector_health.log_issues_at(records, ts) if label not in covered]
-        return {"events": events, "gaps": [dict(target=g["target"], ts=g["ts"]) for g in gaps], "degraded": degraded,
-                "note": "仅基于当前已采集记录，未发现相关记录不代表未发生，同 IP 不代表同一人"}
+        degraded = [key for key in collector_health.log_issue_codes_at(records, ts) if key not in covered]
+        return {"events": events, "gaps": [dict(target=g["target"], ts=g["ts"]) for g in gaps], "degraded": degraded}
 
     def query_events(
         self,
@@ -3000,6 +2999,16 @@ class Database:
             return bool(inserted)
 
     # --- Settings ---
+
+    def ui_language(self) -> str:
+        with self._lock:
+            row = self._conn.execute("SELECT value FROM settings WHERE key='ui_lang'").fetchone()
+            return row[0] if row and row[0] in i18n.LANGUAGES else ""
+
+    def initialize_language(self, lang: str) -> None:
+        with self.tx() as conn:
+            conn.execute("INSERT OR IGNORE INTO settings(key,value,updated_at) VALUES ('ui_lang',?,?)",
+                         (lang if lang in i18n.LANGUAGES else 'zh', int(time.time())))
 
     def get_settings(self) -> Dict[str, str]:
         with self._lock:
