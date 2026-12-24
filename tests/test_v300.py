@@ -140,7 +140,7 @@ class TotpRecoveryAndRebindTests(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertTrue(json.loads(me_raw)["via_recovery"])
 
-        for blocked in ("/api/dashboard/summary", "/api/events", "/api/nodes", "/api/analytics/cross-node-ips"):
+        for blocked in ("/api/dashboard/summary", "/api/events", "/api/nodes"):
             st, _, err_raw = self.h.request("GET", blocked, cookie=rc_cookie)
             self.assertEqual(st, 403, blocked)
             self.assertTrue(json.loads(err_raw).get("recovery_rebind_required"), blocked)
@@ -242,47 +242,6 @@ class BatchOptimisticAndCrossNodeTests(unittest.TestCase):
         self.assertEqual(self.h.runtime.db.get_event(e1["id"])["status"], "resolved")
         self.assertEqual(self.h.runtime.db.get_event(e2["id"])["status"], "ignored")
 
-    def test_cross_node_ips_query_and_safe_exports(self) -> None:
-        now = int(time.time())
-        for nid, nname in (("n1", "node-one"), ("n2", "=CMD|node-two")):
-            self.h.runtime.db.insert_event(
-                node_id=nid, node_name=nname, rule_id="SSH-101", ts=now, severity="medium",
-                category="ssh", title="t", summary="s", src_ip="203.0.113.55", target="sshd",
-                count=3, status="open", whitelisted=0, raw={},
-            )
-        # Single-node IP should not appear with min_nodes=2.
-        self.h.runtime.db.insert_event(
-            node_id="n1", node_name="node-one", rule_id="SSH-101", ts=now, severity="medium",
-            category="ssh", title="t", summary="s", src_ip="203.0.113.99", target="sshd",
-            count=5, status="open", whitelisted=0, raw={},
-        )
-
-        # Reject unsupported windows and formats.
-        st, _, _ = self.h.request("GET", "/api/analytics/cross-node-ips?window=30d", cookie=self.cookie)
-        self.assertEqual(st, 400)
-        st, _, _ = self.h.request("GET", "/api/analytics/cross-node-ips/export?window=24h&format=json", cookie=self.cookie)
-        self.assertEqual(st, 400)
-
-        # Valid 24h query.
-        st, _, raw = self.h.request("GET", "/api/analytics/cross-node-ips?window=24h&min_nodes=2", cookie=self.cookie)
-        self.assertEqual(st, 200)
-        data = json.loads(raw)
-        self.assertEqual(len(data["items"]), 1)
-        self.assertEqual(data["items"][0]["ip"], "203.0.113.55")
-        self.assertEqual(data["items"][0]["node_count"], 2)
-
-        # TXT export contains only validated IP.
-        st, _, txt = self.h.request("GET", "/api/analytics/cross-node-ips/export?window=24h&format=txt", cookie=self.cookie)
-        self.assertEqual(st, 200)
-        self.assertEqual(txt.decode("utf-8").strip(), "203.0.113.55")
-
-        # CSV export neutralizes formula injection in node names.
-        st, _, csv_bytes = self.h.request("GET", "/api/analytics/cross-node-ips/export?window=24h&format=csv", cookie=self.cookie)
-        self.assertEqual(st, 200)
-        csv_text = csv_bytes.decode("utf-8")
-        self.assertIn("203.0.113.55", csv_text)
-        self.assertEqual(hub_app._csv_safe_cell("=CMD|calc"), "'=CMD|calc")
-        self.assertEqual(hub_app._csv_safe_cell(" +SUM(A1)"), "' +SUM(A1)")
 
 
 class CriticalPortsAndDockerForensicsTests(unittest.TestCase):
@@ -608,40 +567,6 @@ class ReviewFixRegressionTests(unittest.TestCase):
         lockouts, _ = self.h.runtime.db.query_events(rule_id="HUB-901", limit=5)
         self.assertTrue(len(lockouts) >= 1)
 
-    def test_cross_node_ips_index_plan_comma_node_name_and_cached_flag(self) -> None:
-        import sqlite3
-        _, cookie, _ = self.h.login()
-        self.h.runtime.db.create_node("nc1", "Tokyo, JP", "hc1")
-        self.h.runtime.db.create_node("nc2", "Frankfurt, DE", "hc2")
-        now = int(time.time())
-        for nid, nname in (("nc1", "Tokyo, JP"), ("nc2", "Frankfurt, DE")):
-            self.h.runtime.db.insert_event(
-                node_id=nid, node_name=nname, rule_id="SSH-101", ts=now, severity="medium",
-                category="ssh", title="t", summary="s", src_ip="198.51.100.200", target="sshd",
-                count=2, status="open", whitelisted=0, raw={},
-            )
-
-        # Verify EXPLAIN QUERY PLAN on fresh un-ANALYZEd DB uses idx_events_ts.
-        with sqlite3.connect(self.h.cfg.db_path) as ro:
-            plan_rows = ro.execute(
-                "EXPLAIN QUERY PLAN " + db.Database.cross_node_ips_sql(),
-                (now - 3600, now + 300, 2, 100),
-            ).fetchall()
-        plan_text = " ".join(str(r[3]) for r in plan_rows)
-        self.assertIn("idx_events_ts", plan_text)
-        self.assertNotIn("idx_events_rule_ip", plan_text)
-
-        st1, _, raw1 = self.h.request("GET", "/api/analytics/cross-node-ips?window=24h&min_nodes=2", cookie=cookie)
-        self.assertEqual(st1, 200)
-        d1 = json.loads(raw1)
-        self.assertFalse(d1["cached"])
-        self.assertEqual(sorted(d1["items"][0]["nodes"]), ["Frankfurt, DE", "Tokyo, JP"])
-
-        st2, _, raw2 = self.h.request("GET", "/api/analytics/cross-node-ips?window=24h&min_nodes=2", cookie=cookie)
-        self.assertEqual(st2, 200)
-        d2 = json.loads(raw2)
-        self.assertTrue(d2["cached"])
-
     def test_docker_inspect_failure_preserves_running_state_for_next_tick_exit_alert(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             state = agent.StateStore(tmp)
@@ -677,7 +602,7 @@ class ReviewFixRegressionTests(unittest.TestCase):
             self.assertEqual(evs2[0]["raw"]["event_kind"], "abnormal_exit")
             self.assertTrue(evs2[0]["raw"]["oom_killed"])
 
-    def test_dock502_new_exited_info_presentation_csv_unicode_and_batch_dedup(self) -> None:
+    def test_dock502_new_exited_info_presentation_and_batch_dedup(self) -> None:
         # P2-1: Newly discovered exited container (severity=info) must not render as abnormal exit.
         pres = rules.event_presentation({
             "rule_id": "DOCK-502",
@@ -689,11 +614,6 @@ class ReviewFixRegressionTests(unittest.TestCase):
         })
         self.assertIn("发现新容器", pres["display_summary"])
         self.assertNotIn("异常退出", pres["display_summary"])
-
-        # P2-4: Unicode whitespace & ASCII control chars neutralized in CSV export.
-        self.assertEqual(hub_app._csv_safe_cell("\u00a0=CMD()"), "'\u00a0=CMD()")
-        self.assertEqual(hub_app._csv_safe_cell("\u3000+1"), "'\u3000+1")
-        self.assertEqual(hub_app._csv_safe_cell("\x1f=1"), "'\x1f=1")
 
         # P2-4: Duplicate IDs in batch-status are deduplicated before skipped count.
         _, cookie, _ = self.h.login()

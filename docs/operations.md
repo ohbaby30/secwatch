@@ -105,6 +105,17 @@ High and critical events are sent to the configured channels; other events are r
 | Monthly traffic quota | 85%, 95% and 100% reached | Not sent |
 | Daily traffic | More than 100 GB in both directions combined; once per node per day | Not sent |
 
+### SSH login correlation
+
+Successful SSH logins are high severity by default. A login is raised to critical when its source IP meets either condition:
+
+| Scope | Password login | Public key login |
+| :--- | :--- | :--- |
+| Same node, 15 minutes before login | ≥ 10 failed attempts | ≥ 10 password failures, ≥ 15 public key failures, or ≥ 10 in total including a password failure |
+| Other nodes, 24 hours before login | ≥ 10 failed attempts in total | ≥ 10 password failures in total |
+
+The alert lists the attacked nodes and the number of failures. Allowlisted sources are excluded, and the thresholds are fixed.
+
 ### Adjust thresholds
 
 Set the following variables in the Hub's `.env`. They apply to all nodes, and `0` disables the corresponding alert. Run `docker compose up -d` to apply changes.

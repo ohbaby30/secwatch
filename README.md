@@ -39,7 +39,7 @@ SecWatch consists of a central **Hub** and an **Agent** on each monitored server
 
 | Category | Coverage | Alerts sent |
 | :--- | :--- | :--- |
-| **Identity and privilege** | SSH logins, `sudo` / `su`, account and password changes, dashboard sign-ins | Successful logins, successful privilege escalation, account changes, dashboard sign-ins from new IPs; a login after repeated failures is raised to critical |
+| **Identity and privilege** | SSH logins, `sudo` / `su`, account and password changes, dashboard sign-ins | Successful logins, successful privilege escalation, account changes, dashboard sign-ins from new IPs; a login from an attacking source is raised to critical |
 | **Critical files** | Accounts and `sudoers`, SSH configuration and keys, scheduled jobs, systemd units | Additions, changes and deletions |
 | **Processes and ports** | Processes running from temporary directories or deleted files, reverse shell and mining patterns, listening ports | Suspicious processes; designated critical ports that stop listening |
 | **Network attacks** | Caddy / Nginx logs, Fail2ban, firewall blocks | Injection and path traversal; other events are recorded only |
@@ -47,7 +47,7 @@ SecWatch consists of a central **Hub** and an **Agent** on each monitored server
 | **Resources and hardware** | Disk, memory, load, traffic, software RAID / ZFS / Btrfs, SMART | Threshold breaches; array or disk faults |
 | **Monitoring availability** | Node heartbeats and collector status | Offline nodes; persistent collection failures |
 
-- **Correlation**: Traces failed attempts that preceded a login and aggregates activity from the same source IP across nodes.
+- **Correlation**: Checks the source IP of each successful SSH login against failed attempts on the same node and all other nodes, and raises matches to critical.
 - **Alert triage**: Delivers alerts to Telegram and webhooks. Alerts can be handled directly in Telegram, with status synchronized with the dashboard in both directions.
 - **Additional monitoring**: Optionally shows active connection sources for services such as Xray and frps.
 

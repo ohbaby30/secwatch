@@ -502,7 +502,7 @@ class SensitiveAuthAndTotpReplayTests(unittest.TestCase):
             self.assertEqual(st3, 400)
 
 
-class IngestWebhookCsvCspTests(unittest.TestCase):
+class IngestWebhookCspTests(unittest.TestCase):
     def test_collectors_cap_and_listening_ports_validation(self) -> None:
         h = _HubTestHarness()
         self.addCleanup(h.close)
@@ -557,12 +557,6 @@ class IngestWebhookCsvCspTests(unittest.TestCase):
             with self.assertRaises(OSError):
                 notifier._resolve_public_webhook_addrs("evil.example.com", 443)
 
-    def test_csv_zero_width_cf_neutralization(self) -> None:
-        for sample in ("\u200b=1+1", "\ufeff@x", "\u200d-2", "\u2060+1"):
-            out = hub_app._csv_safe_cell(sample)
-            self.assertTrue(out.startswith("'"), repr(sample))
-        self.assertEqual(hub_app._csv_safe_cell("normal"), "normal")
-
     def test_csp_header_and_compose_hardening(self) -> None:
         h = _HubTestHarness()
         self.addCleanup(h.close)
@@ -583,19 +577,6 @@ class IngestWebhookCsvCspTests(unittest.TestCase):
         for needle in ("read_only: true", "tmpfs:", "cap_drop:", "- ALL", "no-new-privileges:true"):
             self.assertIn(needle, compose)
 
-    def test_analytics_cache_invalidated_on_node_and_whitelist_mutation(self) -> None:
-        h = _HubTestHarness()
-        self.addCleanup(h.close)
-        h.runtime.db.create_node("n1", "n1", "h1")
-        h.runtime.db._analytics_cache[("k",)] = (time.monotonic(), {"cached": True})
-        wl = h.runtime.db.create_whitelist(src_ip_or_cidr="203.0.113.10")
-        self.assertEqual(len(h.runtime.db._analytics_cache), 0)
-        h.runtime.db._analytics_cache[("k",)] = (time.monotonic(), {"cached": True})
-        self.assertTrue(h.runtime.db.delete_whitelist(wl["id"]))
-        self.assertEqual(len(h.runtime.db._analytics_cache), 0)
-        h.runtime.db._analytics_cache[("k",)] = (time.monotonic(), {"cached": True})
-        self.assertTrue(h.runtime.db.delete_node("n1"))
-        self.assertEqual(len(h.runtime.db._analytics_cache), 0)
 
 
 class FinalAuthTests(unittest.TestCase):
@@ -725,35 +706,6 @@ class FinalAuthTests(unittest.TestCase):
             self.assertCountEqual(pool.map(regenerate, [101, 101]), ["ok", "replay"])
         self.assertEqual(self.db.disable_user_totp_with_step(self.uid, auth_version=version, matched_step=102), "ok")
         self.assertEqual(self.db.get_user_by_id(self.uid)["totp_last_step"], -1)
-
-    def test_cache_generation_nested_rollback_and_inflight_query(self):
-        self.db.query_cross_node_ips()
-        gen = self.db._cache_generation
-        with self.assertRaises(RuntimeError), self.db.tx():
-            self.db.create_whitelist(src_ip_or_cidr="192.0.2.8")
-            self.assertTrue(self.db._analytics_cache)
-            raise RuntimeError("rollback")
-        self.assertEqual(self.db._cache_generation, gen)
-        self.assertTrue(self.db._analytics_cache)
-        original = self.db.cross_node_ips_sql
-        started, resume = threading.Event(), threading.Event()
-        def pause():
-            started.set()
-            self.assertTrue(resume.wait(5))
-            return original()
-        with patch.object(self.db, "cross_node_ips_sql", side_effect=pause), ThreadPoolExecutor(1) as pool:
-            pending = pool.submit(self.db.query_cross_node_ips, window="7d")
-            self.assertTrue(started.wait(5))
-            try:
-                with self.db.tx():
-                    wl = self.db.create_whitelist(src_ip_or_cidr="192.0.2.8")
-                    self.db.delete_whitelist(wl["id"])
-                    self.assertEqual(self.db._cache_generation, gen)
-                self.assertEqual(self.db._cache_generation, gen + 1)
-            finally:
-                resume.set()
-            self.assertFalse(pending.result()["cached"])
-            self.assertFalse(self.db._analytics_cache)
 
     def test_unicode_migration_preserves_original(self):
         path = str(self.h.data_dir / "legacy.db")

@@ -28,6 +28,17 @@ def _int(value: Any) -> int:
     return value if type(value) is int and value > 0 else 0
 
 
+def cross_node_attack(raw: dict) -> str:
+    """Name the other nodes a login source attacked, or return an empty string."""
+    info = raw.get("cross_node_attack")
+    if not isinstance(info, dict) or not _int(info.get("fails")) or not isinstance(info.get("nodes"), list):
+        return ""
+    names = [name for name in (_clean(item, 24) for item in info["nodes"][:3]) if name]
+    total = _int(info.get("node_count"))
+    more = f" 等 {total} 台服务器" if total > len(names) else ""
+    return f"服务器 {'、'.join(names)}{more}，共失败 {info['fails']} 次" if names else ""
+
+
 def _gb(value: Any) -> str:
     return f"{value / 1024 ** 3:.1f} GB" if type(value) in (int, float) and value > 0 else ""
 
@@ -110,6 +121,10 @@ def describe(event: dict, *, recovered: bool = False) -> Notice:
         return Notice("关键端口停止监听", f"端口 {target}，对应服务可能已停止。", "非计划维护请检查该服务。")
     if rule == "SSH-102":
         way = {"password": "，密码认证", "publickey": "，公钥认证"}.get(_clean(raw.get("method")), "")
+        attack = cross_node_attack(raw)
+        if attack:
+            return Notice("攻击来源登录成功", f"该 IP 24 小时内曾攻击{attack}；现已登录{account}{way}。",
+                          "非本人操作请立即断开会话并更换凭据。")
         brute = raw.get("correlated_brute_force")
         if isinstance(brute, dict):
             fails = _int(brute.get("prior_explicit_fails"))
