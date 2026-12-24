@@ -541,19 +541,16 @@
   .focus .kpi-grid>.kpi-card:nth-child(2) {cursor:pointer}
   .focus .kpi-grid>.kpi-card:nth-child(2):hover {background:var(--bg-hover)}
   .focus #coverage-banner {background:var(--high-soft);padding:9px 14px;border-radius:10px}
-  .fx-cols {display:grid;grid-template-columns:1.08fr 1fr;gap:18px;align-items:start}
   .fx-box {min-width:0;overflow:hidden;border:1px solid var(--border);background:var(--bg-card);border-radius:16px}
   .fx-line,.fx-header,.fx-tools {display:flex;align-items:center;gap:10px;justify-content:space-between}
   .fx-tools {margin:0 0 14px;flex-wrap:wrap}
   .fx-tools .select {width:auto;max-width:55%}
   .fx-header {padding:18px 20px 12px;font-size:18px}
-  .fx-header b:before {content:"";display:inline-block;height:16px;width:4px;background:var(--critical);margin-right:9px;border-radius:4px;vertical-align:-1px}
-  .fx-box:last-child .fx-header b:before {background:var(--accent)}
+  #fx-left .fx-header b:before {content:"";display:inline-block;height:16px;width:4px;background:var(--critical);margin-right:9px;border-radius:4px;vertical-align:-1px}
   .fx-box .select {width:auto;max-width:48%}
   .fx-box .input {width:100%;min-width:0}
   .fx-bar {padding:0 20px 12px}
   .fx-count {font-size:13px;color:var(--text-muted)}
-  .fx-count strong {font-size:24px;color:var(--accent);margin-right:6px}
   .fx-row {padding:14px 20px;cursor:pointer;border:0;border-top:1px solid var(--border);width:100%;text-align:left;background:transparent;overflow-wrap:anywhere}
   .fx-row:hover {background:var(--bg-hover)}
   .fx-row b {font-size:14px;display:block;font-weight:600}
@@ -564,7 +561,14 @@
   .fx-box details[open] {background:var(--bg)}
   .fx-box details[open]>summary {background:var(--bg-hover)}
   .fx-foot {padding:12px 18px;color:var(--text-muted);font-size:12px;border-top:1px solid var(--border)}
-  #fx-mobile {display:none}
+  #fx-trend {max-width:420px}
+  #fx-right {margin-top:14px}
+  #fx-right .fx-header {font-size:14px;padding-block:12px}
+  .extra-head {cursor:pointer;list-style:none}
+  .extra-head::-webkit-details-marker {display:none}
+  .extra-head::after {content:"▸";color:var(--text-muted)}
+  details[open]>.extra-head::after {content:"▾"}
+  .extra-head>:last-child {margin-left:auto}
   @media(max-width:850px){
     .focus .topbar {position:static;padding:10px}
     .focus .brand {flex-wrap:wrap}
@@ -572,17 +576,12 @@
     .focus .kpi-grid {grid-template-columns:1fr 1fr;row-gap:10px}
     .focus .kpi-grid>.kpi-card {padding:0 11px}
     .focus .kpi-label {font-size:11px}
-    .fx-cols {display:block}
-    #fx-mobile {display:flex;gap:6px;margin-bottom:12px}
-    #fx-mobile button {flex:1}
-    #focus-board:not(.proxy) #fx-right,#focus-board.proxy #fx-left {display:none}
     .fx-row,.fx-header,.fx-bar {padding-inline:12px}
     .fx-header {font-size:16px}
     .fx-list {max-height:none}
   }
   .fx-summary {min-height:72px}
-  #fx-count {flex:none}
-  #fx-services {display:flex;gap:6px;flex-wrap:wrap;justify-content:flex-end;overflow-wrap:anywhere}
+  #fx-services {display:flex;gap:6px;flex-wrap:wrap;overflow-wrap:anywhere}
   .fx-service {color:var(--accent);background:var(--accent-soft);border-radius:6px;padding:3px 7px;font-size:12px}
   .fx-service[data-color="sing-box"] {background:var(--ok-soft);color:var(--ok)}
   .fx-service[data-color="v2ray"] {background:var(--medium-soft);color:var(--medium)}
@@ -781,27 +780,24 @@
         <button class="btn btn-sm" id="fx-matrix">查看节点与采集状态</button>
         <button class="btn btn-sm" id="fx-refresh">刷新</button>
       </div>
-      <div id="fx-mobile"><button class="btn btn-primary">攻击与风险</button><button class="btn">代理连接</button></div>
-      <div class="fx-cols">
-        <section class="fx-box" id="fx-left">
-          <div class="fx-header"><b>攻击与风险</b><select class="select" id="fx-type" aria-label="风险筛选">
-            <option value="risk">近 24 小时风险</option><option value="open">高危待审核 · 不限时间</option>
-            <option value="external">扫描与登录 · 24h</option><option value="local">本机操作 · 24h</option><option value="all">全部事件 · 不限时间</option>
-          </select></div>
-          <div class="fx-line fx-bar fx-summary"><span class="fx-count">近 24 小时事件趋势<br><small>橙色为高危及严重</small></span><svg id="fx-trend" viewBox="0 0 320 110" width="48%" height="60" aria-label="24 小时事件趋势"></svg></div>
-          <div class="fx-bar" style="display:flex;gap:8px;align-items:center"><input class="input" id="fx-q" type="search" aria-label="搜索事件" placeholder="搜索 IP、规则、原始摘要或对象"><button class="btn btn-sm" id="fx-batch-resolve" type="button" title="仅处理本页仍为待审核的事件">本页批量已处理</button></div>
-          <div id="fx-events" class="fx-list"></div>
-          <div class="fx-foot">同源提示仅看本页同节点前后 30 分钟。相同 IP 不代表同一人，点开查看完整线索。</div>
-          <div class="fx-line fx-foot"><button class="btn btn-sm" id="fx-prev">上一页</button><span id="fx-total"></span><button class="btn btn-sm" id="fx-next">下一页</button></div>
-        </section>
-        <section class="fx-box" id="fx-right">
-          <div class="fx-header"><b>代理与服务访客</b><select class="select" id="fx-service" aria-label="服务筛选"><option value="">全部服务</option></select></div>
-          <div class="fx-bar fx-line fx-summary"><div id="fx-count" class="fx-count"></div><div id="fx-services"></div></div>
-          <div class="fx-bar"><input id="fx-ip" class="input" type="search" placeholder="搜索 IP 或节点" aria-label="搜索访客"></div>
-          <div id="fx-visitors" class="fx-list"></div>
-          <div class="fx-foot">按最新上报展示持续 TCP 连接。来源 IP 无法确认账号或鉴权结果。</div>
-        </section>
-      </div>
+      <section class="fx-box" id="fx-left">
+        <div class="fx-header"><b>攻击与风险</b><select class="select" id="fx-type" aria-label="风险筛选">
+          <option value="risk">近 24 小时风险</option><option value="open">高危待审核 · 不限时间</option>
+          <option value="external">扫描与登录 · 24h</option><option value="local">本机操作 · 24h</option><option value="all">全部事件 · 不限时间</option>
+        </select></div>
+        <div class="fx-line fx-bar fx-summary"><span class="fx-count">近 24 小时事件趋势<br><small>橙色为高危及严重</small></span><svg id="fx-trend" viewBox="0 0 320 110" width="48%" height="60" aria-label="24 小时事件趋势"></svg></div>
+        <div class="fx-bar" style="display:flex;gap:8px;align-items:center"><input class="input" id="fx-q" type="search" aria-label="搜索事件" placeholder="搜索 IP、规则、原始摘要或对象"><button class="btn btn-sm" id="fx-batch-resolve" type="button" title="仅处理本页仍为待审核的事件">本页批量已处理</button></div>
+        <div id="fx-events" class="fx-list"></div>
+        <div class="fx-foot">同源提示仅看本页同节点前后 30 分钟。相同 IP 不代表同一人，点开查看完整线索。</div>
+        <div class="fx-line fx-foot"><button class="btn btn-sm" id="fx-prev">上一页</button><span id="fx-total"></span><button class="btn btn-sm" id="fx-next">下一页</button></div>
+      </section>
+      <details class="fx-box" id="fx-right">
+        <summary class="fx-header extra-head"><span>附加监控 · Xray 等服务访客</span><span id="fx-count" class="fx-count"></span></summary>
+        <div class="fx-bar" id="fx-services"></div>
+        <div class="fx-bar fx-line"><input id="fx-ip" class="input" type="search" placeholder="搜索 IP 或节点" aria-label="搜索访客"><select class="select" id="fx-service" aria-label="服务筛选"><option value="">全部服务</option></select></div>
+        <div id="fx-visitors" class="fx-list"></div>
+        <div class="fx-foot">按最新上报展示持续 TCP 连接。来源 IP 无法确认账号或鉴权结果。</div>
+      </details>
     </section>
     <!-- Node Matrix -->
     <div class="section-title">
@@ -900,11 +896,6 @@
         </div>
 
         <div class="panel">
-          <div class="panel-head"><span style="font-weight:600">活跃服务访客（Xray 等）</span><span id="visitors-count" class="muted">0</span></div>
-          <div id="visitors-list" class="side-body" style="max-height:360px;overflow-y:auto"></div>
-        </div>
-
-        <div class="panel">
           <div class="panel-head"><span style="font-weight:600">24h 主要事件来源 IP</span><span class="muted">点击筛选</span></div>
           <div id="top-ips-list" class="side-body"></div>
         </div>
@@ -927,6 +918,11 @@
             </div>
           </div>
         </div>
+
+        <details class="panel">
+          <summary class="panel-head extra-head"><span style="font-weight:600">附加监控 · Xray 等服务访客</span><span id="visitors-count" class="muted">0</span></summary>
+          <div id="visitors-list" class="side-body" style="max-height:360px;overflow-y:auto"></div>
+        </details>
       </aside>
     </section>
   </main>
@@ -2742,7 +2738,6 @@
     state.visitors = [];
     for (const id of ["fx-events","fx-visitors","fx-count","fx-services","fx-trend","fx-total"]) { $(id).textContent = ""; $(id)._last = null; }
     $("fx-node")._opts = null;
-    focusSide(false);
     $("fx-node").innerHTML = '<option value="">读取中…</option>';
     $("fx-service")._opts = null;
     $("fx-service").innerHTML = '<option value="">全部服务</option>';
@@ -2859,7 +2854,7 @@
     for (const { v } of entries) services.set(v.service, (services.get(v.service) || 0) + Number(v.connections));
     $("fx-services").innerHTML = [...services].sort((a,b) => b[1]-a[1]).slice(0,3).map(([name,num]) =>
       `<span class="fx-service" data-color="${esc(name.toLowerCase())}">${esc(name)} · ${num} 条</span>`).join("");
-    $("fx-count").innerHTML = `<strong>${ips}</strong>个 IP<br>${count} 条连接`;
+    $("fx-count").innerHTML = `${ips} 个 IP · ${count} 条连接`;
     updateList($("fx-visitors"), entries.map(({ v, geo }) => {
       const key = esc(JSON.stringify([v.node_id,v.ip,v.service]));
       const nodeSub = selected ? "" : `<small>${esc(v.node_name)}</small>`;
@@ -2903,13 +2898,6 @@
     updateList($("fx-events"), focusLoading);
     loadEvents().catch(() => {});
   }
-  function focusSide(proxy) {
-    $("focus-board").classList.toggle("proxy",proxy);
-    [...$("fx-mobile").children].forEach((b,i) => b.classList.toggle("btn-primary", Boolean(i) === proxy));
-  }
-  $("fx-mobile").onclick = e => {
-    if (e.target.tagName === "BUTTON") focusSide(e.target === $("fx-mobile").lastElementChild);
-  };
   $("fx-matrix").onclick = () => {
     const visible = $("app-screen").classList.toggle("matrix");
     $("fx-matrix").textContent = visible ? "收起节点" : "查看节点与采集状态";
@@ -2935,7 +2923,6 @@
   $("fx-next").onclick = () => changeFocusPage(state.offset + state.limit);
   riskCard.onclick = () => {
     if (!state.focus) return;
-    focusSide(false);
     $("fx-type").value = "open";
     $("fx-q").value = "";
     changeFocusPage();

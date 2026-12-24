@@ -597,7 +597,7 @@ const state = {focus:true, feeds:{summary:'ok'}, nodes:[], limit:50, offset:0, s
 const $ = id => elements[id] ||= {value:'',options:[],textContent:'',querySelectorAll:()=>[],
   classList:{toggle(){},remove(name){this.removed=name}},add(o){this.options.push(o)},appendChild(o){this.options.push(o)}};
 function Option(text,value){Object.assign(this,{text,value})}
-const esc=String,fmtGeo=()=>'',focusSide=()=>{},loadEvents=async()=>{},focusGroups=()=>'';
+const esc=String,fmtGeo=()=>'',loadEvents=async()=>{},focusGroups=()=>'';
 """ + assertions], check=True)
 
     def test_page_failure_and_recovery(self):

@@ -24,7 +24,13 @@ sudo bash ./install-agent.sh --hub https://sec.example.com --token-stdin --name 
 | `--web-logs`, `--frp-logs` | Set the web or FRP log sources |
 | `--net-iface` | Set the network interface used for traffic statistics |
 
-## Active visitor detection
+## Transport security
+
+Data is sent over HTTPS by default. `--allow-http` permits plaintext transport, which leaves the node token and reported data without TLS protection.
+
+## Additional monitoring: service visitors
+
+This is an optional extra that shows the active connection sources of Xray and similar services. If you run none of them, there is nothing to configure, and security monitoring is not affected.
 
 **Active visitors are matched by the name of the listening process.** By default, the Agent recognizes `xray`, `sing-box`, `v2ray`, `frps`, `hysteria`, `hysteria2`, `tuic`, `trojan`, `realm`, `gost`, `snell-server`, `ssserver`, `ss-server`, `go-shadowsocks2`, `trojan-go`, `tuic-server`, `brook`, `anytls-server`, `shadow-tls`, `danted` and `3proxy`.
 
@@ -35,7 +41,3 @@ For Docker bridge containers, the Agent identifies services from the published p
 Diagnostics and the visitor list do not show listening ports. Connections to several ports from the same node, service and source IP are counted together. Security events still include the port details needed for troubleshooting.
 
 The default list does not include `caddy`, `nginx`, `haproxy` or `naive`. If a proxy and a website share one process on different ports, we recommend adding only the proxy's own ports with `--watch-ports`. Visitor statistics rely on established connections visible to the system, so UDP visitors may not be fully counted. Alerts for ports that stop listening need `--critical-ports`.
-
-## Transport security
-
-Data is sent over HTTPS by default. `--allow-http` permits plaintext transport, which leaves the node token and reported data without TLS protection.
