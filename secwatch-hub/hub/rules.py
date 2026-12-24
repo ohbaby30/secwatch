@@ -49,6 +49,7 @@ RULE_CATALOG: Dict[str, RuleMeta] = {
     "TRAF-702": RuleMeta("TRAF-702", "单日流量超限预警", "high", "network", "节点当日主网卡双向总流量超过设定单日阈值（默认 100 GB）"),
     "AGENT-801": RuleMeta("AGENT-801", "日志采集缺口", "medium", "system", "日志读取达到上限或日志游标恢复，部分记录可能缺失"),
     "AGENT-802": RuleMeta("AGENT-802", "监控采集失效", "high", "system", "采集器持续 10 分钟异常，对应的安全事件可能漏报"),
+    "AGENT-803": RuleMeta("AGENT-803", "监控状态文件损坏", "high", "system", "Agent 状态文件损坏并重建，文件、端口等监控基线已重置，此前的变更可能漏报"),
     "RES-711": RuleMeta("RES-711", "磁盘空间不足", "high", "system", "根分区使用率持续达到阈值"),
     "RES-712": RuleMeta("RES-712", "内存不足", "high", "system", "内存使用率持续达到阈值"),
     "RES-713": RuleMeta("RES-713", "系统负载过高", "high", "system", "1 分钟平均负载持续达到 CPU 核心数对应的阈值"),
@@ -667,6 +668,11 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
         else:
             summary = "以下采集项持续异常，对应的安全事件可能漏报：" + event.get("summary", "")
             steps = ["查看 Agent 日志，按提示的原因修复权限、依赖或日志来源。", "在看板的采集状态中确认各项已恢复。"]
+    elif rule == "AGENT-803":
+        summary = "Agent 状态文件损坏，文件、端口等监控基线已重建，此前的变更可能漏报。"
+        if backup := _text(raw.get("backup")):
+            summary += f"原文件已备份为 {backup}。"
+        steps = ["核对关键文件、账号、监听端口和计划任务近期有无异常变更。", "检查磁盘空间与硬盘健康，确认状态文件是否遭人为改动。"]
     elif rule in ("RES-711", "RES-712", "RES-713"):
         if raw.get("recovered") is True or gone:
             steps = ["确认服务运行正常。"]
@@ -838,7 +844,7 @@ def build_remediation_commands(event: Dict[str, Any], *, include_mutations: bool
             check("复核认证日志", "sudo journalctl -t sshd -t sshd-session -t sudo -n 100 --no-pager")
         else:
             check("复核采集服务日志", "sudo journalctl -u secwatch-agent -n 100 --no-pager")
-    elif rule_id == "AGENT-802":
+    elif rule_id in ("AGENT-802", "AGENT-803"):
         check("复核采集服务日志", "sudo journalctl -u secwatch-agent -n 100 --no-pager")
     elif rule_id == "RES-711":
         check("查看各分区用量", "df -h")

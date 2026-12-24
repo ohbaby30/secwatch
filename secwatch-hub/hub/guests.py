@@ -1,4 +1,5 @@
 """Temporary viewers. Guest credentials and sessions never enter the admin tables."""
+import ipaddress
 import re
 import time
 
@@ -168,13 +169,27 @@ def redact(db, payload):
             return ip.rsplit(".", 2)[0] + ".*.*"
         return "***" if ip else ""
 
-    def text(value):
-        return _IPV4.sub(lambda m: mask(m[0]) if m[0] in hosts else m[0], value)
+    def visitor_pattern(ip):
+        """Match every spelling of a service visitor address, including compressed IPv6."""
+        forms = {ip}
+        try:
+            addr = ipaddress.ip_address(ip)
+            forms |= {str(addr), addr.exploded}
+        except ValueError:
+            pass
+        return re.compile("|".join(re.escape(form) for form in sorted(forms, key=len, reverse=True)), re.I)
 
-    def visit(value, context=""):
+    def visit(value, context="", visitor=None):
+        def text(item):
+            if visitor:
+                item = visitor.sub(lambda m: mask(m[0]), item)
+            return _IPV4.sub(lambda m: mask(m[0]) if m[0] in hosts else m[0], item)
+
         if isinstance(value, list):
-            return [visit(item, context) for item in value]
+            return [visit(item, context, visitor) for item in value]
         if isinstance(value, dict):
+            if value.get("rule_id") == "SVC-501" and value.get("src_ip"):
+                visitor = visitor_pattern(str(value["src_ip"]))
             result = {}
             for key, item in value.items():
                 field = key.lower()
@@ -183,7 +198,7 @@ def redact(db, payload):
                 ):
                     result[key] = mask(item) if isinstance(item, str) else ""
                 else:
-                    result[text(key)] = visit(item, field)
+                    result[text(key)] = visit(item, field, visitor)
             return result
         return text(value) if isinstance(value, str) else value
 

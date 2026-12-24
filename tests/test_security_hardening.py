@@ -474,6 +474,20 @@ class SensitiveAuthAndTotpReplayTests(unittest.TestCase):
         events, _ = self.h.runtime.db.query_events(rule_id="HUB-901", limit=10)
         self.assertTrue(len(events) >= 1)
 
+    def test_wrong_password_keeps_the_session_and_is_marked(self) -> None:
+        for path, body, message in (
+            ("change-password", {"old_password": "wrong", "new_password": "NewPassword#2026!"}, "原密码错误"),
+            ("2fa/disable", {"password": "wrong", "code": ""}, "当前密码错误"),
+        ):
+            with self.subTest(path=path):
+                st, _, raw = self.h.request("POST", "/api/auth/" + path, body, cookie=self.cookie)
+                self.assertEqual((st, json.loads(raw)), (401, {"error": message, "password_invalid": True}))
+                self.assertEqual(self.h.request("GET", "/api/auth/me", cookie=self.cookie)[0], 200)
+                missing = "get_user_by_username" if path == "change-password" else "get_user_by_id"
+                with patch.object(self.h.runtime.db, missing, return_value=None):
+                    st, _, raw = self.h.request("POST", "/api/auth/" + path, body, cookie=self.cookie)
+                self.assertEqual((st, json.loads(raw)), (401, {"error": "未登录或会话已过期"}))
+
     def test_totp_replay_blocked_on_regenerate_and_disable(self) -> None:
         secret, cookie = self._enable_2fa()
         base_step = int(time.time()) // 30
@@ -500,6 +514,55 @@ class SensitiveAuthAndTotpReplayTests(unittest.TestCase):
                 cookie=cookie,
             )
             self.assertEqual(st3, 400)
+
+
+class NumericLimitTests(unittest.TestCase):
+    HUGE = 10 ** 20
+
+    def test_cooldown_is_validated_and_stored_values_are_clamped(self) -> None:
+        h = _HubTestHarness()
+        self.addCleanup(h.close)
+        cookie = h.login()[1]
+        path = "/api/settings/notifications"
+        for value in (0, 300, 604800):
+            self.assertEqual(h.request("PUT", path, {"notify_cooldown_seconds": value}, cookie)[0], 200)
+            self.assertEqual(json.loads(h.request("GET", path, cookie=cookie)[2])["notify_cooldown_seconds"], value)
+        for value in (-1, 604801, self.HUGE, 1.5, True, "300", None):
+            with self.subTest(value=value):
+                body = {"notify_cooldown_seconds": value, "notify_recovery": False}
+                st, _, raw = h.request("PUT", path, body, cookie)
+                self.assertEqual((st, json.loads(raw)["error"]), (400, "通知冷却时间须为 0 至 604800 的整数秒"))
+        settings = h.runtime.notifier.get_effective_settings()
+        self.assertEqual((settings["notify_cooldown_seconds"], settings["notify_recovery"]), (604800, True))
+        for stored, expected in ((str(self.HUGE), 604800), ("-5", 0), ("bad", h.cfg.notify_cooldown_seconds)):
+            h.runtime.db.set_settings({"notify_cooldown_seconds": stored})
+            self.assertEqual(h.runtime.notifier.get_effective_settings()["notify_cooldown_seconds"], expected)
+
+    def test_oversized_cooldown_cannot_drop_a_new_ip_login_alert(self) -> None:
+        # Background workers are not started, so the staged delivery is never sent.
+        for source in ("stored", "environment"):
+            with self.subTest(source=source):
+                extra = {"notify_cooldown_seconds": self.HUGE} if source == "environment" else {}
+                h = _HubTestHarness(webhook_url="https://fixture.invalid/hook", **extra)
+                self.addCleanup(h.close)
+                if source == "stored":
+                    h.runtime.db.set_settings({"notify_cooldown_seconds": str(self.HUGE)})
+                for ip in ("203.0.113.5", "203.0.113.6"):
+                    self.assertEqual(h.login(headers={"X-Forwarded-For": ip})[0], 200)
+                alerts, _ = h.runtime.db.query_events(rule_id="HUB-900", src_ip="203.0.113.6")
+                self.assertEqual([(e["severity"], e["raw"]["is_new_ip"]) for e in alerts], [("high", True)])
+
+    def test_event_query_limits(self) -> None:
+        h = _HubTestHarness()
+        self.addCleanup(h.close)
+        cookie = h.login()[1]
+        for query in ("since_hours=0", "since_hours=8760", "since_hours=", "offset=0", f"offset={2**63 - 1}",
+                      f"limit={self.HUGE}", "limit=bad", ""):
+            self.assertEqual(h.request("GET", "/api/events?" + query, cookie=cookie)[0], 200, query)
+        for query in ("since_hours=-1", "since_hours=8761", f"since_hours={self.HUGE}", "since_hours=bad", "since_hours=1.5",
+                      "offset=-1", f"offset={2**63}", "offset=bad", "offset=" + "9" * 5000):
+            st, _, raw = h.request("GET", "/api/events?" + query, cookie=cookie)
+            self.assertEqual((st, json.loads(raw)), (400, {"error": "参数无效"}), query[:40])
 
 
 class IngestWebhookCspTests(unittest.TestCase):

@@ -70,6 +70,8 @@ def describe(event: dict, *, recovered: bool = False) -> Notice:
         if recovered:
             return Notice("监控采集已恢复", f"{_clean(event.get('summary'), 200)}。", "失效期间的事件可能不完整。")
         return Notice("监控采集失效", f"{_clean(event.get('summary'), 200)}。", "对应事件可能漏报，请检查 Agent 日志。")
+    if rule == "AGENT-803":
+        return Notice("监控状态文件损坏", "监控基线已重建，此前的变更可能漏报。", "请核对关键文件与端口，并检查磁盘。")
     if rule in ("RES-711", "RES-712", "RES-713"):
         value, limit = raw.get("value_pct"), raw.get("limit_pct")
         known = type(value) in (int, float) and type(limit) in (int, float)

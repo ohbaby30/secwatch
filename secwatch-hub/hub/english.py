@@ -32,6 +32,7 @@ RULES = {
     "TRAF-702": ("Daily traffic limit exceeded", "Combined inbound and outbound traffic on the primary interface exceeded the daily limit."),
     "AGENT-801": ("Log collection gap", "A read limit or cursor reset may have caused missing records."),
     "AGENT-802": ("Collection failure", "A collector reported a fault for at least 10 minutes. Related events may be missing."),
+    "AGENT-803": ("Agent state file damaged", "The Agent state file was damaged and rebuilt. Monitoring baselines were reset and earlier changes may be missing."),
     "RES-711": ("High disk usage", "Root filesystem usage remained at or above the configured threshold."),
     "RES-712": ("High memory usage", "Memory usage remained at or above the configured threshold."),
     "RES-713": ("High system load", "One-minute load average relative to CPU core count remained at or above the configured threshold."),
@@ -443,6 +444,12 @@ def presentation(event, *, compact=False):
                 summary = "Affected collectors: " + ", ".join(issues) + ". Related events may be missing."
         steps = (["Review original logs for gaps during the outage."] if recovered or gone else
                  ["Review Agent logs and check permissions, dependencies and log sources.", "Verify that reporting resumes."])
+    elif rule == "AGENT-803":
+        if backup := _text(raw.get("backup")):
+            summary = ("The Agent state file was damaged. Monitoring baselines were reset and earlier changes may be missing. "
+                       f"Original file saved as {backup}.")
+        steps = ["Review key files, accounts, listeners and scheduled tasks for unexpected changes.",
+                 "Check disk space and drive health. Verify whether the state file was altered."]
     elif rule in ("RES-711", "RES-712", "RES-713"):
         value, limit = raw.get("value_pct"), raw.get("limit_pct")
         metric, action = {

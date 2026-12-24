@@ -100,6 +100,7 @@ High and critical events are sent to the configured channels; other events are r
 | High disk temperature | HDD 60°C, SATA SSD 70°C, NVMe 80°C, or overheating reported by the disk, for 65 minutes | 5°C below the threshold for 65 minutes |
 | Node offline | No heartbeat for more than 90 seconds | Reporting resumes |
 | Collection failure | A collector fails for 10 minutes; optional collectors that are not configured or installed are excluded | Collector recovers |
+| Agent state file damaged | The Agent state file cannot be parsed; the original is kept in the same directory and monitoring baselines are rebuilt | Not sent |
 | Abnormal container exit | Non-zero exit code or out-of-memory kill; exit codes 130, 137 and 143 are recorded only | Not sent |
 | Container restart loop | ≥ 3 automatic restarts within 10 minutes; at most one alert per container every 6 hours | Not sent |
 | Monthly traffic quota | 85%, 95% and 100% reached | Not sent |

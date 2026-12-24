@@ -42,7 +42,7 @@ from hub.auth import (
     verify_password,
     record_auth_failure,
 )
-from hub.config import HUB_VERSION, TELEGRAM_TOKEN_PATTERN, HubConfig, load_config, parse_telegram_user_ids
+from hub.config import HUB_VERSION, MAX_NOTIFY_COOLDOWN, TELEGRAM_TOKEN_PATTERN, HubConfig, load_config, parse_telegram_user_ids
 from hub import node_alerts
 from hub.collector_health import RULES as COLLECTOR_RULES
 from hub.db import TOTP_SETUP_TTL, Database, finding_key
@@ -90,6 +90,7 @@ STATIC_ICON_ROUTES = {
 SESSION_COOKIE_NAME = "secwatch_sid"
 NODE_ID = r"(node-[0-9a-f]{8})"
 MAX_SQLITE_ID = 2**63 - 1
+MAX_SINCE_HOURS = 8760
 BACKLOG_ALERTS = 100
 BACKLOG_DB_BYTES = 500 * 1024**2
 BACKLOG_NOTICE_SECONDS = 7 * 86400
@@ -1483,7 +1484,7 @@ def make_handler(runtime: HubRuntime):
             client_ip = self._client_ip()
             db_user = runtime.db.get_user_by_id(user_id)
             if not db_user:
-                self._send_json(401, {"error": "当前密码错误"})
+                self._send_json(401, {"error": "未登录或会话已过期"})
                 return
             retry_after = self._check_sensitive_auth_rate_limit(client_ip, user_id, db_user["username"])
             if retry_after is not None:
@@ -1496,7 +1497,7 @@ def make_handler(runtime: HubRuntime):
                 if retry_after is not None:
                     self._send_json(429, {"error": f"验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
                 else:
-                    self._send_json(401, {"error": "当前密码错误"})
+                    self._send_json(401, {"error": "当前密码错误", "password_invalid": True})
                 return
             if db_user.get("totp_enabled"):
                 matched_step = match_totp_step(str(db_user.get("totp_secret") or ""), totp_input)
@@ -1743,7 +1744,7 @@ def make_handler(runtime: HubRuntime):
             client_ip = self._client_ip()
             db_user = runtime.db.get_user_by_username(user["username"])
             if not db_user:
-                self._send_json(401, {"error": "原密码错误"})
+                self._send_json(401, {"error": "未登录或会话已过期"})
                 return
             retry_after = self._check_sensitive_auth_rate_limit(client_ip, user_id, db_user["username"])
             if retry_after is not None:
@@ -1756,7 +1757,7 @@ def make_handler(runtime: HubRuntime):
                 if retry_after is not None:
                     self._send_json(429, {"error": f"密码验证失败次数过多，请在 {retry_after} 秒后重试"}, {"Retry-After": str(retry_after)})
                 else:
-                    self._send_json(401, {"error": "原密码错误"})
+                    self._send_json(401, {"error": "原密码错误", "password_invalid": True})
                 return
             if not self._admin_write(runtime.db.update_user_password, db_user["id"], hash_password(new_pw), auth_version=user["auth_version"]):
                 self._send_json(409, {"error": "账号认证设置已变更，请刷新后再试"})
@@ -2269,6 +2270,13 @@ def make_handler(runtime: HubRuntime):
                 except ValueError:
                     return default
 
+            try:
+                since_hours, offset = int(_q("since_hours", "0")), int(_q("offset", "0"))
+            except ValueError:
+                since_hours = offset = -1
+            if not 0 <= since_hours <= MAX_SINCE_HOURS or not 0 <= offset <= MAX_SQLITE_ID:
+                self._send_json(400, {"error": "参数无效"})
+                return
             items, total = runtime.db.query_events(
                 guest=bool(self.guest),
                 node_id=_q("node_id"),
@@ -2278,9 +2286,9 @@ def make_handler(runtime: HubRuntime):
                 status=_q("status"),
                 src_ip=_q("src_ip"),
                 q=_q("q"),
-                since_hours=_qi("since_hours", 0),
+                since_hours=since_hours,
                 limit=_qi("limit", 50),
-                offset=_qi("offset", 0),
+                offset=offset,
             )
             lang = self.lang
             self._localize_geo(items, lang)
@@ -2305,7 +2313,8 @@ def make_handler(runtime: HubRuntime):
             ev["can_whitelist"] = ev["status"] == "open" and can_whitelist_source(
                 ev["node_id"], ev["rule_id"], ev["src_ip"]
             )
-            ev["remediation_commands"] = i18n.commands(ev, lang)
+            hidden = self.guest and ev["rule_id"] == "SVC-501"
+            ev["remediation_commands"] = i18n.commands(dict(ev, src_ip="") if hidden else ev, lang)
             self._send_json(200, {"event": ev})
 
         def _handle_patch_event(self, event_id: int) -> None:
@@ -2575,10 +2584,11 @@ def make_handler(runtime: HubRuntime):
                         return
                     updates["webhook_url"] = wh
             if "notify_cooldown_seconds" in body:
-                try:
-                    updates["notify_cooldown_seconds"] = str(max(0, int(body["notify_cooldown_seconds"])))
-                except (TypeError, ValueError):
-                    pass
+                cooldown = body["notify_cooldown_seconds"]
+                if type(cooldown) is not int or not 0 <= cooldown <= MAX_NOTIFY_COOLDOWN:
+                    self._send_json(400, {"error": "通知冷却时间须为 0 至 604800 的整数秒"})
+                    return
+                updates["notify_cooldown_seconds"] = str(cooldown)
             self._admin_write(runtime.db.set_settings, updates)
             LOG.info("Admin action=put_notifications keys=%s", ",".join(sorted(updates)))
             runtime.telegram_bot.wake()
