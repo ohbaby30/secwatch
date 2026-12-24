@@ -2,7 +2,7 @@
 
 **English** | [简体中文](运维与救援.md)
 
-Run Hub commands as root in the Compose directory, `/opt/secwatch-hub` by default. If a custom project name was set during installation, add `-p <project>` to `docker compose`. For upgrades, see [Upgrade and Uninstall](../README.md#upgrade-and-uninstall).
+Run Hub commands as root in the Compose directory, `/opt/secwatch-hub` by default. If a custom directory or project name was set when installing with `install-hub`, add `-p <project>` to every `docker compose` command; use `-p secwatch-hub` if the project name was not changed. For upgrades, see [Upgrade and Uninstall](../README.md#upgrade-and-uninstall).
 
 ## Routine commands
 

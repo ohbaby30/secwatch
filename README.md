@@ -59,8 +59,8 @@ SecWatch detects and alerts only. It does not block IPs or perform remediation o
 Requirements:
 
 - Debian / Ubuntu (AMD64 / ARM64) with root access, `curl` and Python 3.8+
-- A domain with an A record pointing to the server's public IP; on Cloudflare, use "DNS only"
-- TCP ports 80 and 443 open to the public; standalone Caddy mode also requires both ports to be unused. For an existing reverse proxy, see [Deployment modes](docs/install-hub.md#deployment-modes)
+- A domain with an A record pointing to the public IP of the entry server (the host running the reverse proxy, by default this server); on Cloudflare, use "DNS only"
+- TCP ports 80 and 443 on the entry server open to the public; standalone Caddy mode also requires both ports to be unused. For an existing reverse proxy, see [Deployment modes](docs/install-hub.md#deployment-modes)
 
 Run as root in an empty directory:
 

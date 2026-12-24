@@ -87,10 +87,14 @@ For Caddy, set the mode to `host-caddy`. The Hub listens on `127.0.0.1:8780` onl
 
 ### manual
 
-If the reverse proxy runs on the same host, only the domain and mode are required. If it runs on another private host, also specify `--hub-bind-ip` and `--trusted-proxies`.
+If the reverse proxy runs on the same host, only the domain and mode are required. If it runs on another host, also specify `--hub-bind-ip` and `--trusted-proxies`, and set `--expected-ip` to the public IPv4 address of the reverse proxy host. Otherwise, if the Hub host has a public IP, installation aborts because the domain does not resolve to it.
 
 ```bash
+# Reverse proxy on the same host
 ./install-hub --lang en --domain sec.example.com --mode manual
+
+# Reverse proxy on another host
+./install-hub --lang en --domain sec.example.com --mode manual --hub-bind-ip 10.0.0.10 --trusted-proxies 10.0.0.20/32 --expected-ip 203.0.113.10
 ```
 
 ## Post-installation check
@@ -139,7 +143,7 @@ Cached locations may still be displayed after queries are disabled. Event collec
 | `--project-name` | Compose project name, default `secwatch-hub` |
 | `--lang` | Interface language, `zh` (default) or `en`. `zh` uses the `Asia/Shanghai` time zone; `en` uses the server's time zone |
 | `--email` | ACME notification email, optional |
-| `--expected-ip` | Verifies that the domain's A record matches the given public IPv4 address and aborts on mismatch |
+| `--expected-ip` | Verifies that the domain's A record matches the given public IPv4 address and aborts on mismatch. For cross-host `manual`, use the public IPv4 address of the reverse proxy host |
 | `--hub-bind-ip` | Private IPv4 address the Hub listens on; required for `npm-remote` |
 | `--trusted-proxies` | Private IP or CIDR of the reverse proxy; required for `npm-remote` and cross-host `manual` |
 | `--npm-network` | Docker network used by `npm-same`, default `secwatch-proxy` |

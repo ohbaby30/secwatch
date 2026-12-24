@@ -24,7 +24,7 @@ Place the four files from [secwatch-agent/](../secwatch-agent/) in one directory
 sudo bash ./install-agent.sh --hub https://sec.example.com --token-stdin --name edge-01
 ```
 
-`--allow-http` permits plaintext transport, which leaves the node token and reported data unencrypted. Use it for local testing only.
+`--allow-http` permits plaintext transport, which leaves the node token and reported data unencrypted. Use it only for local testing or on a [trusted private network without a reverse proxy](manual-deployment.md#2-configure-env).
 
 ## Collection options
 
