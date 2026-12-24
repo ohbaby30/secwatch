@@ -1,0 +1,4 @@
+{
+  "manifest": "{\"files\": {\"secwatch-update\": \"d8bf84c6e5e0335d85fdd3d26161f56c9ef59bc245c7bcf03fe44876478e70fb\", \"secwatch_agent.py\": \"983a369f1f1b8b797e2fca9c0b52323ab6e6caf3d2da67be968c716997eee745\"}, \"schema\": 1, \"version\": \"4.3.0\"}",
+  "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAglaxUP6uTlvP2RjqJx7KyUleDse\nAMk18mzmCUQjhL6EsAAAAOc2Vjd2F0Y2gtYWdlbnQAAAAAAAAABnNoYTUxMgAAAFMAAAAL\nc3NoLWVkMjU1MTkAAABAgYpo88bCaq8NhagHaRhSHmH1x6m6phA5gNvrwdH4PAy9z4qDUN\nop68Bl11X1LuS2AXvgoDiK5ECr1Rc098BGDw==\n-----END SSH SIGNATURE-----\n"
+}
