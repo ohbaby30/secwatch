@@ -216,7 +216,8 @@ def verify_signature(bundle: bytes) -> dict:
         raise RuntimeError("签名文件格式无效，已拒绝更新") from exc
     tool = shutil.which("ssh-keygen", path="/usr/bin:/bin:/usr/local/bin")
     if tool is None:
-        raise RuntimeError("缺少 ssh-keygen，无法验证签名。请先执行: apt-get install -y openssh-client")
+        command = "dnf install -y openssh-clients" if shutil.which("dnf") else "apt-get install -y openssh-client"
+        raise RuntimeError(f"缺少 ssh-keygen，无法验证签名。请先执行: {command}")
     with tempfile.TemporaryDirectory(prefix="secwatch-verify-") as tmp:
         signers, sig = os.path.join(tmp, "signers"), os.path.join(tmp, "sig")
         with open(signers, "w", encoding="utf-8") as fh:

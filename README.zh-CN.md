@@ -30,12 +30,12 @@
   <a href="#工作原理">工作原理</a>
 </p>
 
-SecWatch 是面向 Linux 服务器的自托管安全看板，专注于发现入侵迹象与系统异常，目前支持 Debian / Ubuntu。被控服务器运行轻量 Agent，主动上报安全事件与运行状态；主控端 Hub 以单容器运行，负责存储、关联分析与告警。告警可在浏览器或 Telegram 中查看与处置，**看板无需持有服务器 SSH 密钥**。
+SecWatch 是面向 Linux 服务器的自托管安全看板，专注于发现入侵迹象与系统异常，目前支持 Debian / Ubuntu，RHEL 9 / 10 系为[测试支持](docs/接入被控端.md#系统支持)。被控服务器运行轻量 Agent，主动上报安全事件与运行状态；主控端 Hub 以单容器运行，负责存储、关联分析与告警。告警可在浏览器或 Telegram 中查看与处置，**看板无需持有服务器 SSH 密钥**。
 
 | 组件 | 部署位置 | 职责 |
 | :--- | :--- | :--- |
 | **主控端 Hub** | 一台运行 Docker 的 Linux 服务器 | 提供看板界面，存储与分析事件，推送告警 |
-| **被控端 Agent** | 每台受监控的 Debian / Ubuntu 服务器 | 采集安全事件与运行状态，经 HTTPS 上报至 Hub |
+| **被控端 Agent** | 每台受监控的 Linux 服务器（[系统支持](docs/接入被控端.md#系统支持)） | 采集安全事件与运行状态，经 HTTPS 上报至 Hub |
 
 <a name="看板能回答什么"></a>
 
@@ -149,7 +149,7 @@ curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/install-hub 
 
 ### 接入第一台服务器
 
-被控服务器需具备 Python 3.8+ 与 systemd。后续更新还需要 OpenSSH 8.1 或更高版本的 `ssh-keygen`，用于验证签名。
+被控服务器需具备 Python 3.8+ 与 systemd，适用系统见[系统支持](docs/接入被控端.md#系统支持)。后续更新还需要 OpenSSH 8.1 或更高版本的 `ssh-keygen`，用于验证签名。
 
 1. 在看板中进入 **节点与系统设置 → 服务器节点**，创建节点。
 2. 在被控服务器上执行页面生成的安装命令。

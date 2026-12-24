@@ -51,7 +51,7 @@ After a rollback, check the service status and logs with the [commands in the RE
 
 `secwatch-update` checks the offline signature of the Agent and the updater against built-in public keys. It refuses to install when the signature is missing, a file does not match, or the version goes backwards. The running Agent is not affected.
 
-- **Requirement**: The node needs `ssh-keygen` from OpenSSH 8.1 or later. If it is missing, run `sudo apt-get install -y openssh-client`.
+- **Requirement**: The node needs `ssh-keygen` from OpenSSH 8.1 or later. If it is missing, run `sudo apt-get install -y openssh-client`, or `sudo dnf install -y openssh-clients` on the RHEL family.
 - **First update**: When upgrading from an Agent older than v4.3.0, the old updater cannot check signatures yet, so this one update still relies on trusting the Hub. Make sure the Hub is healthy first.
 - **Scope**: A first installation, or running the install command again, takes files directly from the Hub without checking a signature. Do not add or reinstall nodes if you suspect the Hub is compromised.
 - **"签名验证失败" (signature check failed) or "文件与签名清单不一致" (file does not match the signed list)**: Do not update. If the Hub was being upgraded, try once more when it is done. If the message remains, treat the Hub as possibly compromised.
@@ -83,7 +83,7 @@ The Agent detects arrays automatically, with nothing to configure. Hardware RAID
 
 ### Enable disk health checks
 
-For physical machines, and virtual machines with real disks passed through. An ordinary VPS uses virtual disks and does not need this. On each server to be checked, run:
+For physical machines, and virtual machines with real disks passed through. An ordinary VPS uses virtual disks and does not need this. On each server to be checked, run the following (on the RHEL family, use `dnf` instead of `apt-get`):
 
 ```bash
 sudo apt-get install -y smartmontools

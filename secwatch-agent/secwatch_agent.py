@@ -17,6 +17,7 @@ import ipaddress
 import io
 import json
 import os
+import pwd
 import re
 import secrets
 import selectors
@@ -35,7 +36,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "4.4.0"
+AGENT_VERSION = "4.5.0"
 CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
@@ -85,9 +86,14 @@ RE_SUDO_FAIL_MARKER = re.compile(
 RE_SUDO_COMMAND = re.compile(r"\bCOMMAND=(.+)")
 # su writes one such line for every attempt. The PAM lines around it would only repeat it.
 RE_SU = re.compile(r"(FAILED SU )?\(to (\S+)\) (\S*) on (\S+)")
+# RHEL sends that line to /var/log/messages. Only the PAM lines reach /var/log/secure.
+RE_SU_PAM = re.compile(
+    r"pam_unix\(su(?:-l)?:(?:auth\): authentication failure;(?P<failure>.*)|"
+    r"session\): session opened for user (?P<account>[^\s(]+)(?:\(uid=\d+\))? by (?P<actor>[^\s(]*)\(uid=(?P<uid>\d+)\))"
+)
 ACCOUNT_TOOLS = ("useradd", "usermod", "userdel", "groupadd", "passwd", "chpasswd", "adduser", "deluser", "gpasswd")
 RE_ACCOUNT_USER = re.compile(
-    r"(?:\bnew user:\s*name=|\bpassword (?:changed|change failed) for (?:user )?|"
+    r"(?:\bnew user:\s*name=|\bpassword for (?=')|\bpassword (?:changed|change failed) for (?:user )?|"
     r"\b(?:adding|removing|delete|change|modify|rename|lock|unlock) user\s+|"
     r"\b(?:add|remove|delete)\s+(?=['\"‘“\x60])|^user\s+)"
     r"['\"‘“\x60]?([a-z_][a-z0-9_.-]{0,63}\$?)(?=$|[\s,'\"’”])", re.I | re.ASCII
@@ -95,7 +101,8 @@ RE_ACCOUNT_USER = re.compile(
 
 # Regex patterns for Firewall
 RE_F2B = re.compile(r"fail2ban\.actions.*NOTICE\s+\[([^\]]+)\]\s+(Ban|Unban)\s+([0-9a-fA-F:.]+)")
-RE_FW_BLOCK = re.compile(r"(?:\[UFW BLOCK\]|NFT-DROP|IPTABLES-DROP).*SRC=([0-9a-fA-F:.]+).*?DPT=(\d+)")
+# firewalld names its rejects after the zone. Its STATE_INVALID_DROP and rpfilter_DROP are mostly stray packets.
+RE_FW_BLOCK = re.compile(r"(?:\[UFW BLOCK\]|NFT-DROP|IPTABLES-DROP|\b(?:FINAL|filter_IN_[\w-]+)_(?:REJECT|DROP): ).*SRC=([0-9a-fA-F:.]+).*?DPT=(\d+)")
 
 # Regex patterns for Web logs
 RE_NGINX_COMBINED = re.compile(
@@ -443,9 +450,12 @@ def read_incremental_lines(
                 reset = (not same_file or offset > st.st_size or
                          (fingerprint and fingerprint != _file_fingerprint(fh, offset)))
                 if reset:
-                    # logrotate commonly leaves the previous uncompressed file at .1.
+                    # logrotate leaves the previous uncompressed file at .1, or at -YYYYMMDD with dateext.
+                    previous = path + ".1"
+                    if not os.path.exists(previous):
+                        previous = max(glob.glob(glob.escape(path) + "-" + "[0-9]" * 8), default=previous)
                     try:
-                        with open(path + ".1", "rb") as rotated:
+                        with open(previous, "rb") as rotated:
                             old = os.fstat(rotated.fileno())
                             old_inode = (prev.get("inode") == old.st_ino and
                                          prev.get("device", old.st_dev) == old.st_dev)
@@ -811,7 +821,8 @@ def _apply_sudo_batch(
     """Match a batch against prior observations before counting any new failures."""
     if not pending:
         return
-    source = source[:32]
+    # The state file knows one name for the fallback log, whichever file the distribution uses.
+    source = "/var/log/auth.log" if source == "/var/log/secure" else source[:32]
     anchor = max(now, max(events[i]["ts"] for i, _, _ in pending))
     for actor in list(stats):
         kept = _normalize_sudo_entries(stats[actor], anchor - SUDO_FAIL_RETENTION_WINDOW)
@@ -900,6 +911,26 @@ def _apply_sudo_batch(
             event["summary"] = (event["summary"] + f"（近 5 分钟累计失败 {count} 次）")[:240]
     if duplicates:
         events[:] = [event for i, event in enumerate(events) if i not in duplicates]
+
+
+def _su_attempt(message: str, batch_source: str) -> Optional[Tuple[bool, str, str]]:
+    """Return (failed, account, actor) for one su attempt."""
+    match = RE_SU.fullmatch(message)
+    if match:
+        return bool(match[1]), match[2], match[3]
+    match = RE_SU_PAM.fullmatch(message) if batch_source == "/var/log/secure" else None
+    if not match:
+        return None
+    if match["failure"] is not None:
+        fields = dict(RE_SUDO_PAM_USER.findall(match["failure"]))
+        return True, fields.get("user", "unknown"), fields.get("ruser", "")
+    actor = match["actor"]
+    if not actor:
+        try:
+            actor = pwd.getpwuid(int(match["uid"])).pw_name
+        except (KeyError, OverflowError):
+            actor = f"uid={match['uid']}"
+    return False, match["account"], actor
 
 
 def parse_ssh_auth_lines(
@@ -1100,9 +1131,9 @@ def parse_ssh_auth_lines(
                 })
                 continue
 
-        m_su = RE_SU.fullmatch(message) if ident == "su" else None
-        if m_su:
-            failed, account, actor, _ = m_su.groups()
+        su_attempt = _su_attempt(message, batch_source) if ident == "su" else None
+        if su_attempt:
+            failed, account, actor = su_attempt
             # Files name only the login account. For journald, _trusted_auth_line has checked the real UID.
             if actor == "root" and batch_source != "journald":
                 continue
@@ -1352,7 +1383,7 @@ def _journal_recovery_event(target: str) -> Dict[str, Any]:
 
 
 def collect_ssh_auth(state: StateStore, max_lines: int, *, issues=None) -> List[Dict[str, Any]]:
-    """Read SSH/sudo events via journalctl cursor or fallback to /var/log/auth.log."""
+    """Read SSH/sudo events via journalctl cursor or fall back to the auth log file."""
     events: List[Dict[str, Any]] = []
     has_journalctl = bool(shutil.which("journalctl"))
     journal_issues: List[str] = []
@@ -1390,11 +1421,14 @@ def collect_ssh_auth(state: StateStore, max_lines: int, *, issues=None) -> List[
             ))
             return events
 
-    # Fallback to /var/log/auth.log
+    # RHEL-family systems write /var/log/secure instead.
+    auth_log = "/var/log/auth.log"
+    if not os.path.exists(auth_log) and os.path.exists("/var/log/secure"):
+        auth_log = "/var/log/secure"
     file_issues: List[str] = []
-    lines, truncated = read_incremental_lines("/var/log/auth.log", state, max_lines, issues=file_issues)
+    lines, truncated = read_incremental_lines(auth_log, state, max_lines, issues=file_issues)
     if file_issues and issues is not None:
-        fallback_missing = file_issues == ["io_error"] and not os.path.exists("/var/log/auth.log")
+        fallback_missing = file_issues == ["io_error"] and not os.path.exists(auth_log)
         if fallback_missing and journal_issues:
             for code in journal_issues:
                 if code not in issues:
@@ -1412,17 +1446,17 @@ def collect_ssh_auth(state: StateStore, max_lines: int, *, issues=None) -> List[
             "ts": int(time.time()),
             "severity": "medium",
             "category": "system",
-            "title": "auth.log 日志洪峰熔断",
-            "summary": f"/var/log/auth.log 单轮超过 {max_lines} 行，已快进保护宿主性能",
+            "title": f"{os.path.basename(auth_log)} 日志洪峰熔断",
+            "summary": f"{auth_log} 单轮超过 {max_lines} 行，已快进保护宿主性能",
             "src_ip": "",
-            "target": "/var/log/auth.log",
+            "target": auth_log,
             "count": 1,
             "raw": {"limit": max_lines},
         })
     sudo_state = state.data.setdefault("sudo_fail_ts", {}) if state is not None else None
     sudo_dedup = state.data.setdefault("sudo_seen_dedup", {}) if state is not None else None
     events.extend(parse_ssh_auth_lines(
-        lines, batch_source="/var/log/auth.log", issues=issues,
+        lines, batch_source=auth_log, issues=issues,
         sudo_fail_state=sudo_state, sudo_dedup_state=sudo_dedup,
     ))
     return events
@@ -1445,7 +1479,12 @@ LEGACY_FIM_PATTERNS = (
     "/etc/systemd/system/*.service",
     "/etc/rc.local",
 )
-DEFAULT_FIM_PATTERNS = LEGACY_FIM_PATTERNS + ("/etc/systemd/system/*.timer",)
+DEFAULT_FIM_PATTERNS = LEGACY_FIM_PATTERNS + (
+    "/etc/systemd/system/*.timer",
+    # User crontabs on RHEL, Fedora and Arch, then on openSUSE.
+    "/var/spool/cron/*",
+    "/var/spool/cron/tabs/*",
+)
 
 
 def _issue(issues, exc):

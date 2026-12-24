@@ -387,7 +387,7 @@ def gap_source(event, raw):
         return "防火墙", path
     if "frp" in name:
         return "FRP", path
-    if name == "journald" or name.endswith("auth.log") or "ssh" in name:
+    if name == "journald" or name.endswith(("auth.log", "/secure")) or "ssh" in name:
         return "SSH", path
     if any(s in name for s in ("nginx", "caddy", "access.log")):
         return "Web", path
