@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>SecWatch — Debian / Ubuntu 安全监控看板</title>
+<title>SecWatch</title>
 <link rel="icon" href="/favicon.ico" sizes="any">
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <link rel="icon" type="image/png" sizes="64x64" href="/favicon.png">
@@ -665,9 +665,57 @@
   html[data-guest] :is([data-tab]:not([data-tab="diag"]), #tab-nodes, #tab-whitelist,
     #tab-notify, #tab-account, #btn-sort-nodes, #btn-batch-resolve, #btn-clear-selection,
     #fx-batch-resolve, .admin-only, [data-retire-node]) { display:none !important; }
+  body[hidden] { display: none !important; }
+  #menu-view { max-height: calc(100dvh - 110px); overflow-y: auto; }
+  #language-help { padding: 0 10px 6px; font-size: 11px; color: var(--text-muted); }
+  html:lang(en) body { overflow-wrap: anywhere; }
+  html:lang(en) :is(.btn,.badge,.tag,.list-actions,th) { white-space: normal; max-width: 100%; }
+  html:lang(en) :is(.btn,.badge,.tag,.input,.select,.list-main,.modal,.drawer,.node-card) { min-width: 0; }
+  html:lang(en) :is(.tabs,.section-title,.section-title > div,.panel-head > div,.cmd-top,.list-actions,.node-traffic-row,.fx-bar,.fx-header,#form-notify > div) { flex-wrap: wrap; }
+  html:lang(en) :is(.drawer-head,.cmd-top) { gap: 8px; }
+  html:lang(en) :is(.drawer-head,.cmd-top) > .btn { flex-shrink: 0; }
+  html:lang(en) .toast { max-width: calc(100% - 40px); }
+  html:lang(en) .fx-tail { max-width: 48%; }
+  html:lang(en) .node-meta { white-space: normal; }
+  html:lang(en) #form-add-wl { grid-template-columns: repeat(3,minmax(0,1fr)) !important; }
+  html:lang(en) .fx-row .badge { white-space: normal; }
+  html:lang(en) #events-panel table { table-layout: fixed; }
+  html:lang(en) #events-panel :is(td,th) { padding-inline: 5px; }
+  html:lang(en) #events-panel th:nth-child(2) { width: 8.5%; }
+  html:lang(en) #events-panel th:nth-child(3) { width: 12%; }
+  html:lang(en) #events-panel th:nth-child(4) { width: 11%; }
+  html:lang(en) #events-panel th:nth-child(5) { width: 10%; }
+  html:lang(en) #events-panel .badge { white-space: nowrap; }
+  html:lang(en) #events-panel th:nth-child(7) { width: 15%; }
+  html:lang(en) #events-panel th:nth-child(8) { width: 6%; }
+  html:lang(en) #events-panel th:last-child { width: 13%; }
+  html:lang(en) #events-panel .cell-ellipsis { white-space: normal; }
+  html:lang(en) form .btn-primary { flex-shrink: 0; }
+  html:lang(en) #events-panel td > div { max-width: 100% !important; }
+  html:lang(en) #events-panel .rule-code { white-space: normal; }
+  html:lang(en) #form-2fa-enable { grid-template-columns: minmax(0,1fr) minmax(0,1fr) !important; }
+  html:lang(en) #form-2fa-enable button { grid-column: 1 / -1; }
+  @media(max-width:850px) {
+    html:lang(en) .main-grid { grid-template-columns: minmax(0,1fr); }
+    html:lang(en) #events-panel table { min-width: 790px; }
+    html:lang(en) #menu-view { top: calc(100% + 4px); }
+    html:lang(en) .tb-menu { max-height: calc(100dvh - 155px); }
+    html:lang(en) :is(#form-add-wl,.traffic-cfg-grid,#form-2fa-enable,#form-2fa-regen > div,#tab-account > div:first-child) { grid-template-columns: minmax(0,1fr) !important; }
+    html:lang(en) :is(#form-add-node,#form-rebind-confirm,#node-traffic-box > div,.login-card .field > div,#login-history-list .list-item) { flex-wrap: wrap; gap: 6px; }
+    html:lang(en) .tab-btn { padding: 7px 8px; }
+    html:lang(en) .fx-box .select { width: 100%; max-width: 100%; }
+    html:lang(en) .fx-bar .input { flex: 1 1 100%; }
+    html:lang(en) .filters .input-search { min-width: min(100%,205px); }
+    html:lang(en) .fx-summary { flex-wrap: nowrap; }
+    html:lang(en) :is(.guest-line > div, .guest-fields > label) { min-width: 0; }
+    html:lang(en) .day-total { font-size: 22px; }
+    html:lang(en) #fx-node { max-width: 100%; }
+    html:lang(en) .node-manage-item { flex-direction: column; align-items: stretch; }
+    html:lang(en) .node-manage-item .list-actions { max-width: 100%; flex-wrap: wrap; }
+  }
 </style>
 </head>
-<body>
+<body hidden>
 
 <!-- Login Screen -->
 <div id="login-screen" class="login-wrap">
@@ -731,6 +779,9 @@
           <div id="layout-select" class="tb-seg" role="group" aria-label="看板布局"><button type="button" data-value="classic">原版</button><button type="button" data-value="focus">极简</button></div>
           <div class="tb-label">主题</div>
           <div id="theme-select" class="tb-seg" role="group" aria-label="界面主题"><button type="button" data-value="auto">跟随系统</button><button type="button" data-value="light">浅色</button><button type="button" data-value="dark">深色</button></div>
+          <div class="tb-label">语言</div>
+          <div id="language-select" class="tb-seg" role="group" aria-label="语言" aria-describedby="language-help"><button type="button" data-value="zh" lang="zh-CN">中文</button><button type="button" data-value="en" lang="en">English</button></div>
+          <div id="language-help"></div>
           <button id="btn-logout" class="tb-item tb-exit" type="button"><span>退出登录</span><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4H5v16h5M15 8l4 4-4 4M19 12H9"/></svg></button>
         </div>
       </div>
@@ -1106,7 +1157,7 @@
               </div>
             </div>
             <div id="twofa-on-box" class="hidden">
-              <div class="muted" style="margin-bottom:8px">两步验证已保护当前管理员账号。剩余可用一次性恢复码：<strong id="twofa-rc-count" class="mono">—</strong> 个。</div>
+              <div class="muted" style="margin-bottom:8px"><strong id="twofa-rc-count" class="mono">—</strong></div>
               <form id="form-2fa-regen" style="margin-bottom:14px;padding-bottom:12px;border-bottom:1px solid var(--border)">
                 <div class="muted" style="margin-bottom:6px">重新生成 10 个新恢复码（旧恢复码将全部失效）：</div>
                 <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:6px">
@@ -1218,7 +1269,7 @@
 (() => {
   const state = {
     isGuest: false,
-    themeMode: localStorage.getItem("secwatch_theme_mode") || "auto",
+    themeMode: preference("secwatch_theme_mode") || "auto",
     sound: false,
     notifyPerm: false,
     selectedNodeId: "",
@@ -1256,12 +1307,758 @@
     { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c]
   ));
 
+  const english = {
+    "SecWatch — Debian / Ubuntu 安全监控看板": "SecWatch — Debian / Ubuntu security dashboard",
+    "SecWatch 安全看板": "SecWatch security dashboard",
+    "Debian / Ubuntu 多机集中安全态势监控（只读）": "Centralized, read-only security monitoring for Debian and Ubuntu",
+    "登录账号": "Username",
+    "登录密码": "Password",
+    "两步验证码（开启 2FA 时填写）": "2FA code (if enabled)",
+    "改用恢复码": "Use recovery code",
+    "未开启 2FA 可留空；开启后填 6 位动态码": "6 digits if 2FA is enabled",
+    "一次性恢复码（登录后需重绑 2FA）": "Recovery code (requires 2FA setup)",
+    "返回动态码": "Use 2FA code",
+    "如 XXXX-XXXX-XXXX-...": "e.g. XXXX-XXXX-XXXX-...",
+    "登录看板": "Sign in",
+    "获取源码": "View source",
+    "连接中": "Connecting",
+    "今日流量": "Traffic today",
+    "提醒": "Alerts",
+    "高危事件浏览器桌面提醒": "Desktop alerts for high and critical events",
+    "桌面提醒": "Desktop alerts",
+    "提示音": "Alert sound",
+    "外观与账号": "Display and account",
+    "布局": "Layout",
+    "看板布局": "Dashboard layout",
+    "原版": "Classic",
+    "极简": "Focus",
+    "主题": "Theme",
+    "界面主题": "Interface theme",
+    "跟随系统": "System",
+    "浅色": "Light",
+    "深色": "Dark",
+    "退出登录": "Sign out",
+    "节点与系统设置": "Node and system settings",
+    "设置": "Settings",
+    "← 返回安全看板": "← Back to dashboard",
+    "刷新": "Refresh",
+    "正在读取监控状态…": "Checking monitoring status…",
+    "受控服务器": "Managed servers",
+    "在线 / 总计": "Online / total",
+    "待审核高危告警": "Open high and critical alerts",
+    "严重和高风险 · 待审核": "High and critical · Awaiting review",
+    "近 24 小时更新的安全事件": "Events updated in the last 24 hours",
+    "去重后近 24 小时活跃事件数": "Unique events active in the last 24 hours",
+    "24h 安全事件来源 IP": "Source IPs in the last 24 hours",
+    "按来源 IP 去重，排除解封记录": "Unique source IPs, excluding unban records",
+    "选择节点": "Select node",
+    "全部节点": "All nodes",
+    "查看节点与采集状态": "Show nodes and collectors",
+    "攻击与风险": "Threats and risks",
+    "风险筛选": "Risk filter",
+    "近 24 小时风险": "Risks · 24h",
+    "高危待审核 · 不限时间": "Open high and critical · All time",
+    "扫描与登录 · 24h": "Scans and logins · 24h",
+    "本机操作 · 24h": "Local activity · 24h",
+    "全部事件 · 不限时间": "All events · All time",
+    "近 24 小时事件趋势": "Event trend · 24h",
+    "橙色为高危及严重": "Orange indicates high and critical events",
+    "24 小时事件趋势": "24-hour event trend",
+    "搜索事件": "Search events",
+    "搜索 IP、规则、原始摘要或对象": "IP, rule, original summary or target",
+    "仅处理本页仍为待审核的事件": "Resolve only events still open on this page",
+    "本页批量已处理": "Resolve all on page",
+    "同源提示仅看本页同节点前后 30 分钟。相同 IP 不代表同一人，点开查看完整线索。": "Hints use events on this page from the same node within 30 minutes before or after the event. A shared IP does not establish identity. Open an event for details.",
+    "上一页": "Previous",
+    "下一页": "Next",
+    "附加监控 · Xray 等服务访客": "Service clients · Xray and others",
+    "搜索 IP 或节点": "Search IP or node",
+    "搜索访客": "Search clients",
+    "服务筛选": "Service filter",
+    "全部服务": "All services",
+    "按最新上报展示持续 TCP 连接。来源 IP 无法确认账号或鉴权结果。": "Persistent TCP connections from the latest report. Source IPs do not establish account identity or authentication outcome.",
+    "服务器安全矩阵（点击卡片筛选对应主机事件）": "Server security · Select a card to filter events",
+    "调整排序": "Reorder",
+    "查看全部主机": "Show all servers",
+    "实时风险与行为事件流": "Live security events",
+    "读取中…": "Loading…",
+    "清除选择": "Clear selection",
+    "批量标记已处理": "Resolve selected",
+    "高危待处理（需核实）": "Open high and critical",
+    "外围扫描/拦截": "Scans and blocks",
+    "常规行为记录": "Routine activity",
+    "全部事件": "All events",
+    "全部主机": "All servers",
+    "严重和高风险": "Critical and high",
+    "全部级别": "All severities",
+    "严重 (CRITICAL)": "Critical",
+    "高风险 (HIGH)": "High",
+    "中风险 (MEDIUM)": "Medium",
+    "信息 (INFO)": "Info",
+    "全部类别": "All categories",
+    "SSH 登录": "SSH logins",
+    "提权与账号": "Privilege elevation and accounts",
+    "文件防篡改": "File integrity",
+    "进程异常": "Process anomalies",
+    "监听端口与流量": "Listeners and traffic",
+    "防火墙拦截": "Firewall blocks",
+    "Web 扫描": "Web scans",
+    "Docker 容器": "Docker containers",
+    "FRP 穿透": "FRP tunnels",
+    "服务访客": "Service clients",
+    "采集状态": "Collection status",
+    "看板与节点": "Hub and nodes",
+    "全部规则编号": "All rule IDs",
+    "待审核": "Open",
+    "全部状态": "All statuses",
+    "已处理": "Resolved",
+    "已忽略": "Ignored",
+    "搜索 IP / 规则 / 摘要...": "IP, rule or summary",
+    "时间": "Time",
+    "服务器": "Server",
+    "规则": "Rule",
+    "级别": "Severity",
+    "事件摘要": "Event summary",
+    "来源 IP / 归属": "Source IP / location",
+    "次数": "Count",
+    "状态": "Status",
+    "第 1 页": "Page 1",
+    "24 小时告警趋势": "Alert trend · 24h",
+    "高危 vs 常规": "High vs. routine",
+    "24h 主要事件来源 IP": "Top source IPs · 24h",
+    "点击筛选": "Select to filter",
+    "关闭": "Close",
+    "发生时间": "Event time",
+    "风险级别": "Severity",
+    "审核状态": "Review status",
+    "处理原因": "Reason",
+    "来源 IP": "Source IP",
+    "归属 / ASN": "Location / ASN",
+    "目标 / 对象": "Target",
+    "摘要说明": "Summary",
+    "标记已处理": "Resolve",
+    "忽略": "Ignore",
+    "重开待审核": "Reopen",
+    "加白名单(当前节点和规则)": "Allowlist IP for this node and rule",
+    "怎么处理": "Recommended actions",
+    "同源近期线索": "Related activity from this IP",
+    "同一节点 · 前后 30 分钟": "Same node · Within ±30 minutes",
+    "处置与排查命令": "Response and diagnostic commands",
+    "仅供复制，看板不会执行": "Copy only. The dashboard never runs commands.",
+    "原始取证载荷": "Original record",
+    "详情请查看原始记录。": "Details are available in the original record.",
+    "系统管理与配置": "System settings",
+    "服务器节点": "Nodes",
+    "白名单规则": "Allowlist",
+    "告警推送": "Notifications",
+    "账号安全": "Account security",
+    "系统诊断": "Diagnostics",
+    "输入新服务器名称（如 debian-hk-01）": "Node name (e.g. debian-hk-01)",
+    "创建节点": "Create node",
+    "节点长期密钥（仅展示一次，请立即保存）": "Save this long-term node token now. It appears only once.",
+    "复制安装命令": "Copy install command",
+    "收起": "Collapse",
+    "流量配额与计费周期": "Traffic quota and billing cycle",
+    "月流量上限 (GB, 0 不限)": "Monthly quota in GB (0 for unlimited)",
+    "计费方式": "Billing method",
+    "双向合计 (上行+下行)": "Combined",
+    "仅出站 (上行)": "Outbound only",
+    "仅入站 (下行)": "Inbound only",
+    "出入站取大值": "Higher of inbound and outbound",
+    "每月重置日 (1-31)": "Monthly reset day (1–31)",
+    "校准当前已用 GB (留空不改)": "Set usage in GB (optional)",
+    "重置本周期已用流量": "Reset usage for this cycle",
+    "取消": "Cancel",
+    "保存配额": "Save quota",
+    "IP 或 CIDR (如 1.2.3.4/32)": "IP or CIDR",
+    "规则编号 (可选, 如 SVC-501)": "Rule ID (optional)",
+    "关键字 (可选)": "Keyword (optional)",
+    "直接忽略 (不提醒)": "Ignore without alerts",
+    "降级为 INFO": "Downgrade to Info",
+    "备注说明": "Note",
+    "添加白名单": "Add rule",
+    "Telegram Bot Token（清空可关闭）": "Telegram bot token (clear to disable)",
+    "如 -1001234567890": "e.g. -1001234567890",
+    "启用 Telegram 交互按钮和命令": "Enable Telegram buttons and commands",
+    "允许在 Telegram 群聊中处理告警和加白": "Allow alert review and allowlist changes in Telegram group chats",
+    "允许操作的 Telegram 用户 ID（逗号分隔，留空不限制）": "Authorized Telegram user IDs (comma-separated, blank for unrestricted access)",
+    "通用 Webhook URL（可选，已脱敏只写不回显）": "Webhook URL (optional, hidden after saving)",
+    "节点失联或关键监听端口丢失恢复后发送恢复通知": "Notify when a node comes back online or a critical listener recovers",
+    "同类高危告警静默去重窗口（秒）": "Cooldown for similar high and critical alerts (seconds)",
+    "保存推送配置": "Save settings",
+    "发送测试告警": "Send test alert",
+    "修改管理员密码": "Change administrator password",
+    "当前密码": "Current password",
+    "新密码（至少 10 位）": "New password (at least 10 characters)",
+    "更新管理员密码": "Update password",
+    "两步验证（2FA / TOTP）": "Two-factor authentication (TOTP)",
+    "未开启": "Disabled",
+    "开启后登录需额外输入 6 位动态码（兼容苹果密码 App、Google Authenticator、1Password 等）。": "Sign-in will require a six-digit code from Apple Passwords, Google Authenticator, 1Password or a compatible app.",
+    "生成 2FA 密钥": "Generate 2FA secret",
+    "第 1 步：用认证器 App 扫码（或手动复制密钥）": "Step 1. Scan the QR code in your authenticator or copy the secret manually.",
+    "复制密钥": "Copy secret",
+    "2FA 二维码": "2FA QR code",
+    "手动密钥:": "Setup key:",
+    "输入 6 位动态码": "6-digit code",
+    "验证并启用": "Verify and enable",
+    "两步验证已保护当前管理员账号。剩余可用一次性恢复码：{0} 个。": "2FA protects this account. Remaining recovery codes: {0}.",
+    "重新生成 10 个新恢复码（旧恢复码将全部失效）：": "Generate 10 recovery codes and invalidate all previous codes.",
+    "6 位动态码": "6-digit code",
+    "重新生成恢复码": "Regenerate codes",
+    "如需关闭两步验证，请核验当前密码与动态码：": "Enter your current password and code to disable 2FA.",
+    "当前 6 位动态码": "Current 6-digit code",
+    "关闭两步验证": "Disable 2FA",
+    "体验账号管理": "Guest accounts",
+    "＋ 新增体验账号": "＋ Add guest",
+    "可只读查看节点名称、事件详情、异常来源 IP 和诊断信息。节点 IP 与活跃访客 IP 已脱敏。禁用或删除后，已登录会话立即失效。": "Guests have read-only access to node names, event details, suspicious source IPs and diagnostics. Node and active client IPs are masked. Disabling or deleting an account ends its sessions immediately.",
+    "用户名": "Username",
+    "英文、数字、点、短横线或下划线": "A–Z, a–z, 0–9, dot, - or _",
+    "密码": "Password",
+    "留空自动生成，手动至少 10 位": "10+ chars or auto-generate",
+    "有效期": "Validity",
+    "1 小时": "1 hour",
+    "6 小时": "6 hours",
+    "24 小时": "24 hours",
+    "3 天": "3 days",
+    "7 天": "7 days",
+    "自定义小时数": "Custom duration",
+    "小时数": "Hours",
+    "备注（仅管理员可见）": "Note (administrators only)",
+    "可选": "Optional",
+    "创建只读账号": "Create read-only account",
+    "已保存，隐藏": "Hide saved password",
+    "体验账号审计 · 最近 100 条": "Guest audit · Last 100 entries",
+    "历史登录记录（最近 50 条）": "Sign-in history · Last 50 attempts",
+    "按需读取各节点采集器健康矩阵与近 24 小时采集缺口（无后台轮询开销）": "Load collector health by node and collection gaps for the last 24 hours on demand. No background polling.",
+    "刷新诊断": "Refresh diagnostics",
+    "恢复码受限会话 · 强制重新绑定 2FA": "Recovery session · Set up 2FA again",
+    "您正通过一次性恢复码登录。当前会话受限，完成新验证器绑定前无法访问看板数据。": "You signed in with a recovery code. Set up a new authenticator to access the dashboard.",
+    "第 1 步：验证当前管理员密码以生成新 2FA 密钥": "Step 1. Verify your administrator password to generate a new 2FA secret.",
+    "验证密码并生成新密钥": "Verify and generate secret",
+    "第 2 步：用新认证器扫码并输入 6 位动态码": "Step 2. Scan the QR code with your new authenticator and enter the six-digit code.",
+    "新 2FA 二维码": "New 2FA QR code",
+    "输入新 6 位动态码": "New 6-digit code",
+    "确认重绑": "Confirm setup",
+    "请立即保存 2FA 恢复码（仅展示一次）": "Save your 2FA recovery codes now",
+    "每个恢复码仅可使用一次。当您丢失认证器设备时，可用恢复码登录并强制重新绑定 2FA。请妥善离线保存，关闭后将无法再次查看明文。": "These codes appear only once. Each code lets you sign in once and set up 2FA again if you lose your authenticator. Store them securely offline before closing this window.",
+    "复制全部": "Copy all",
+    "下载 .txt": "Download .txt",
+    "我已妥善保存": "I have saved the codes",
+    "中国联通": "China Unicom",
+    "中国电信": "China Telecom",
+    "中国移动": "China Mobile",
+    "中国教育网": "CERNET",
+    "中国广电": "China Broadnet",
+    "内网": "Private network",
+    "中国": "China",
+    "正在读取今日流量…": "Loading today's traffic…",
+    "{0} · {1} · {2} 更新": "{0} · {1} · Updated at {2}",
+    "今日总流量 · 物理双向": "Total traffic today · Both directions",
+    "↑ 上行 {0}　↓ 下行 {1}": "↑ Outbound {0} ↓ Inbound {1}",
+    "含未分时 {0}　": "Unallocated {0} ",
+    "含跨日估算 {0}　": "Estimated across days {0} ",
+    "{0} 台采样不完整": [
+      "Incomplete samples on {0} node",
+      "Incomplete samples on {0} nodes"
+    ],
+    "今日节点峰值速率": "Peak node rates today",
+    "按 1 秒采样峰值统计（旧版 Agent 回退为心跳均速），仅计有效 5 分钟桶，非全站同时带宽峰值。": "Peaks use one-second samples in valid five-minute intervals. Older Agents use heartbeat averages. These are individual node peaks, not concurrent network throughput.",
+    "节点": "Node",
+    "总流量 ↓": "Total ↓",
+    "↑ 上行": "↑ Outbound",
+    "↓ 下行": "↓ Inbound",
+    "曲线": "Chart",
+    " · 已停用": " · Disabled",
+    " · 离线": " · Offline",
+    " · 含估算": " · Includes estimates",
+    "详情 ⌄": "View ⌄",
+    "暂无节点": "No nodes",
+    "按 Hub 当地自然日统计，流量和速率采用 1024 进制换算。— 表示暂无数据。": "Based on the Hub’s local calendar day. Units use powers of 1024. A dash indicates missing data.",
+    "收起 ⌃": "Hide ⌃",
+    "正在读取曲线…": "Loading chart…",
+    "今日从 {0} 起采样，之前无完整记录": "Sampling started at {0} today. Earlier records are incomplete.",
+    "离线未分时 {0}": "Unallocated offline traffic {0}",
+    "跨日估算 {0}": "Estimated across days {0}",
+    "灰底为缺测或不连续，未分时和估算仅计入总量。均速按实际覆盖秒数计算。": "Gray indicates missing or discontinuous samples. Only totals include unallocated and estimated traffic. Average rates use actual sampling time.",
+    "5 分钟均速": "5-minute average",
+    "缺测": "Missing",
+    "部分采样": "Partial",
+    "有效": "Valid",
+    "跨日估算": "Estimated across days",
+    "离线未分时": "Unallocated offline",
+    "采样不连续": "Discontinuous",
+    "已隐藏全部曲线，点击图例重新显示": "All series hidden. Select a legend entry to show a series.",
+    "暂无连续采样": "No continuous samples",
+    "今日上行与下行均速": "Average outbound and inbound rates today",
+    "{0} · {1} {2}/300 秒\n峰值 · 5 分钟均速 · 5 分钟流量\n↑ {3}\n↓ {4}": "{0} · {1} {2}/300 s\nPeak · 5-min average · 5-min total\n↑ {3}\n↓ {4}",
+    "双向": "Combined",
+    "出站": "Outbound",
+    "入站": "Inbound",
+    "取大值": "Higher direction",
+    "体验模式只读": "Guest accounts have read-only access.",
+    "当前密码错误": "Incorrect current password.",
+    "未登录": "Authentication required.",
+    "数据格式异常": "Invalid response format.",
+    "网络无响应，请稍后重试": "Network unavailable. Try again later.",
+    "请求超时，操作可能已生效，请刷新后确认": "Request timed out. Refresh to check whether the change took effect.",
+    "读取已中断，请重试": "Request interrupted. Try again.",
+    "会话已变更": "Session changed.",
+    "请求失败 ({0})": "Request failed ({0})",
+    "体验模式 · 只读 · 剩余 {0}": "Guest · Read-only · {0} remaining",
+    "规则列表读取失败": "Unable to load rules.",
+    "刷新失败，请重试": "Refresh failed. Try again.",
+    "加载失败": "Unable to load data.",
+    "读取失败，已有数据可能过期": "Update failed. Displayed data may be outdated.",
+    "监控数据已过期": "Monitoring data is stale",
+    "暂无启用的节点": "No enabled nodes",
+    "{0} 台失联": [
+      "{0} node offline",
+      "{0} nodes offline"
+    ],
+    "采集数据已过期": "Collector data is stale",
+    "监控覆盖降级": "Monitoring coverage degraded",
+    "部分节点状态待确认": "Some node states are unconfirmed",
+    "近一天存在未确认恢复的监控缺口，请查看节点记录": "Collection gaps in the last 24 hours have no confirmed recovery. Check node records.",
+    "全部受控主机正常": "All managed servers healthy",
+    "近 24 小时有 {0} 项采集异常已恢复": [
+      "{0} collection issue cleared in the last 24 hours",
+      "{0} collection issues cleared in the last 24 hours"
+    ],
+    "{0}，点击查看 ›": "{0} · View details ›",
+    "事件数据待确认": "Event data unconfirmed",
+    "读取失败，请点击刷新重试": "Unable to load data. Select Refresh to retry.",
+    "需要重新同步看板": "Dashboard resynchronization required.",
+    "事件基线已失效": "Event baseline expired.",
+    "看板增量无效": "Invalid dashboard update.",
+    "看板基线已失效": "Dashboard baseline expired.",
+    "数据库 {0} MB": "Database {0} MB",
+    "{0} 条高危告警超过 {1} 天未处理，不会自动清理 · 点击批量处理 ›": "High and critical alerts past the {1}-day retention period: {0}. Automatic deletion disabled. Review in bulk ›",
+    "可调低 SECWATCH_RETENTION_* 保留天数": "Consider reducing retention periods with SECWATCH_RETENTION_*.",
+    "监控摘要无效或已过期": "Invalid or stale monitoring summary.",
+    "旧版": "Legacy",
+    "{0} 最新": "{0} up to date",
+    "在被控机执行 sudo secwatch-update 即可升级": "Run sudo secwatch-update on the node to upgrade",
+    "{0} · 需升级": "{0} · Update available",
+    "节点顺序已保存": "Node order saved.",
+    "阵列失效": "Array failure",
+    "阵列降级": "Array degraded",
+    "阵列重建中": "Array rebuilding",
+    "阵列读写错误": "Array I/O errors",
+    "检测到阵列卡 {0}，无法读取状态": "RAID controller {0} detected. Status unavailable.",
+    "阵列 {0}，无法读取状态": "Array {0} status unavailable",
+    "{0}/{1} 盘在线": "Drives online {0}/{1}",
+    "、": ", ",
+    "累计 {0} 次": "Total errors {0}",
+    "自检未通过": "Health check failed",
+    "已重映射扇区": "Reallocated sectors",
+    "待处理扇区": "Pending sectors",
+    "无法修复的错误": "Uncorrectable errors",
+    "介质错误": "Media errors",
+    "寿命已用 {0}%": "{0}% endurance used",
+    "温度过高 {0}°C": "High temperature {0}°C",
+    "温度过高": "High temperature",
+    "硬盘即将故障": "Drive failure predicted",
+    "硬盘异常": "Drive warning",
+    "{0} 块正常": "{0} healthy",
+    "{0} 块无法读取": "{0} unreadable",
+    "硬盘健康 {0}": "Drive health · {0}",
+    "未启用。在该服务器安装 smartmontools 后运行 sudo secwatch-update 即可启用": "Disabled. Install smartmontools on the server and run sudo secwatch-update to enable drive monitoring.",
+    "smartctl 版本过旧，需要 7.0 或更高版本": "Requires smartctl 7.0 or later.",
+    "等待首次检测结果，开机约 2 分钟后显示": "Awaiting the first check, about two minutes after startup.",
+    "尾号 {0}": "Serial suffix {0}",
+    "休眠中，暂无数据": "Sleeping, no data",
+    "无法读取健康状态": "Drive health unavailable",
+    "正常": "OK",
+    "通电 {0} 年": [
+      "Powered on for {0} year",
+      "Powered on for {0} years"
+    ],
+    "通电 {0} 天": [
+      "Powered on for {0} day",
+      "Powered on for {0} days"
+    ],
+    "已重映射 {0}": "Reallocated sectors {0}",
+    "传输错误 {0}，多为线缆问题": "Transfer errors {0}, often caused by cabling",
+    "休眠中，为上次数据": "Sleeping, showing last reading",
+    "节点已移除": "Node removed",
+    "暂无服务器节点，请点击右上角「节点与系统设置」添加第一台 Debian / Ubuntu。": "No nodes yet. Open Settings in the upper right to add your first Debian or Ubuntu server.",
+    "{0} 高危": "{0} high-risk",
+    "在线": "Online",
+    "失联": "Offline",
+    "覆盖正常": "Coverage normal",
+    "数据过期": "Stale data",
+    "覆盖未知": "Coverage unknown",
+    "文件完整性": "File integrity",
+    "进程": "Processes",
+    "网络": "Network",
+    "防火墙": "Firewall",
+    "采集超时": "Command timeout",
+    "命令执行失败": "Command failed",
+    "日志读取异常": "Log I/O error",
+    "权限不足": "Permission denied",
+    "日志源缺失": "Log source missing",
+    "未安装": "Missing dependency",
+    "未配置": "Not configured",
+    "日志洪峰熔断": "Read limit exceeded",
+    "游标重置续读": "Cursor reset",
+    "采集不完整": "Incomplete data",
+    "哈希计算排队": "Hash pending",
+    "上报超时": "Report overdue",
+    "状态异常": "Invalid report",
+    "{0} 秒": "{0} s",
+    "{0} 分钟": "{0} min",
+    "{0} 小时 {1} 分钟": "{0} h {1} min",
+    "{0} 小时": "{0} h",
+    "（自动重试中）": " (retrying)",
+    "异常": "Fault",
+    "已重置游标续读，较早日志可能缺失": "Cursor reset. Earlier log entries may be missing.",
+    "已触发日志熔断，部分记录可能缺失": "Read limit exceeded. Some records may be missing.",
+    "采集已恢复，期间日志完整性待核实": "Collection restored. Verify log completeness during the outage.",
+    " · 持续 {0}": " · Duration {0}",
+    " · 恢复 {0}": " · Recovered {0}",
+    "；": "; ",
+    "监控覆盖正常": "Monitoring coverage normal",
+    "周期 {0}": "Cycle {0}",
+    "网卡: {0} | 方式: {1} | 上行 {2} / 下行 {3}": "Interface: {0} | Billing: {1} | Outbound {2} / inbound {3}",
+    "约 ": "≈ ",
+    "← 前移": "← Move earlier",
+    "后移 →": "Move later →",
+    "等待首次心跳": "Awaiting first heartbeat",
+    "内存 {0}%": "Memory {0}%",
+    "磁盘 {0}%": "Disk {0}%",
+    "服务访客 {0}": "Service clients {0}",
+    "24h 前": "24h ago",
+    "现在": "Now",
+    "{0}{1} 活跃": "{0}{1} active",
+    "暂无连接 Xray / sing-box 等受控服务的活跃客户端": "No active clients for monitored services such as Xray or sing-box",
+    "点击定位到对应节点": "Go to node",
+    "公网IP": "Public IP",
+    "{0} 连接": [
+      "{0} connection",
+      "{0} connections"
+    ],
+    "已取消来源 IP 筛选": "Source IP filter cleared.",
+    "已按来源 IP 筛选: {0}": "Filtered by source IP {0}",
+    "24 小时内暂无事件来源 IP": "No source IPs recorded in the last 24 hours",
+    "未知归属": "Unknown location",
+    "波及 {0} 台": [
+      "{0} node affected",
+      "{0} nodes affected"
+    ],
+    "查看所有待审核高危记录": "View all open high and critical alerts",
+    "同 IP 有 SSH 登录成功记录，需核实身份": "Successful SSH login from this IP. Verify the identity.",
+    "同 IP 有 SSH 认证异常记录": "SSH authentication anomaly from this IP",
+    "疑似 Oracle 云代理维护": "Suspected Oracle Cloud Agent maintenance",
+    "本页 {0} 条权限请求": [
+      "{0} privilege request on this page",
+      "{0} privilege requests on this page"
+    ],
+    "{0} 待审核": "{0} open",
+    "已全部审核": "All reviewed",
+    "同批采集，可能涉及代理重启或插件初始化。未确认是同一任务，请逐条核实。": "Collected together, possibly during an Agent restart or plugin initialization. Verify each request independently.",
+    "当前筛选无记录": "No matching records",
+    "{0} 条 · 第 {1} 页": [
+      "{0} record · Page {1}",
+      "{0} records · Page {1}"
+    ],
+    "监控摘要不可用，连接数待确认": "Summary unavailable. Connection count unconfirmed.",
+    "节点已移除，无法获取连接": "Node removed. Connections unavailable.",
+    "节点已禁用，未采集连接": "Node disabled. No connection data collected.",
+    "节点失联或状态未知，连接数待确认": "Node offline or status unknown. Connection count unconfirmed.",
+    "网络采集异常，连接数待确认": "Network collection issue. Connection count unconfirmed.",
+    "连接数待确认": "Connection count unconfirmed",
+    "{0} 条": [
+      "{0} connection",
+      "{0} connections"
+    ],
+    "{0} 个 IP · {1} 条连接": "IPs {0} · Connections {1}",
+    "{0} 条连接": [
+      "{0} connection",
+      "{0} connections"
+    ],
+    "归属未知": "Unknown location",
+    "请在对应节点按时间和来源 IP 核对服务访问日志、账号与鉴权结果。": "Check service access logs, accounts and authentication results on this node using the timestamp and source IP.",
+    "当前筛选未见持续连接": "No matching persistent connections",
+    "收起节点": "Hide nodes",
+    "事件数据无效": "Invalid event data.",
+    "共 {0} 条": [
+      "{0} event",
+      "{0} events"
+    ],
+    "第 {0} / {1} 页": "Page {0} of {1}",
+    "风险仍在": "Still present",
+    "已消失": "No longer detected",
+    "存在状态未知": "Presence unknown",
+    "加载详情失败": "Unable to load details.",
+    "当前筛选条件下暂无事件": "No matching events",
+    "严重": "Critical",
+    "高风险": "High",
+    "中风险": "Medium",
+    "信息": "Info",
+    " 至 {0}": " to {0}",
+    "未查到该 IP 的其他事件。": "No other events found for this IP.",
+    "日志源未知": "Unknown log source",
+    "同源爆破后登录": "Successful login after suspected brute force",
+    "曾攻击其他服务器": "Successful login from attacking source",
+    "（审核时间 {0}）": " (Reviewed {0})",
+    "首次观测": "First observed",
+    "首次证据": "First evidence",
+    "最近证据": "Latest evidence",
+    "审核时间": "Reviewed at",
+    "独立实例数": "Distinct instances",
+    "样本已截断": "Samples truncated",
+    "最近实例": "Latest instances",
+    "封禁参考 · 执行前复核来源和管理 IP，避免误封。只选适用的一条。": "Blocking options · Verify source and management IPs to avoid locking yourself out. Use only one applicable command.",
+    "复制": "Copy",
+    "已复制到剪贴板": "Copied to clipboard.",
+    "仅更新审核记录，未更改服务器": "Review record updated. No server changes made.",
+    "操作失败": "Operation failed.",
+    "实时": "Live",
+    "重连中": "Reconnecting",
+    "拖拽调整顺序": "Drag to reorder",
+    "状态: {0}": "Status: {0}",
+    " · 公网 IP 已隐藏": " · Public IP hidden",
+    "上移": "Move up",
+    "下移": "Move down",
+    "流量": "Traffic",
+    "轮换Token": "Rotate token",
+    "禁用": "Disable",
+    "启用": "Enable",
+    "删除": "Delete",
+    "流量配额设置 · #{0} {1}": "Traffic quota · #{0} {1}",
+    "{0} · ↑ {1} / ↓ {2} · 已用 {3}": "{0} · ↑ {1} / ↓ {2} · Used {3}",
+    "确认轮换节点「{0}」的密钥？旧密钥将立即失效，需在目标服务器更新配置。": "Rotate the token for node “{0}”? The old token will stop working immediately. Update the configuration on the server.",
+    "确认启用节点「{0}」？": "Enable node “{0}”?",
+    "确认禁用节点「{0}」？": "Disable node “{0}”?",
+    "确认删除节点「{0}」？删除后节点配置不可恢复。": "Delete node “{0}”? Its configuration cannot be recovered.",
+    "暂无白名单规则": "No allowlist rules",
+    "降级INFO": "Downgrade to Info",
+    "等待轮询": "Waiting to poll",
+    "未启用或尚未配置": "Disabled or unconfigured",
+    "连接正常": "Connected",
+    "HTTP 409，检查是否有其他实例或已配置 Telegram webhook": "HTTP 409. Check for another instance or a configured Telegram webhook.",
+    "轮询或处理失败，正在重试": "Polling or processing failed. Retrying.",
+    "Telegram 轮询 · {0}": "Telegram polling · {0}",
+    "最近投递 · {0} · ": "Last delivery · {0} · ",
+    "成功": "Success",
+    "失败 ({0})": "Failed ({0})",
+    "当前已配置 ({0})": "Configured ({0})",
+    "已禁用": "Disabled",
+    "已过期": "Expired",
+    "已于{0} 过期": "Expired at {0}",
+    "到期 {0} · 剩余 {1} 小时 {2} 分钟": "Expires at {0} · {1} h {2} min remaining",
+    "续期": "Renew",
+    "延期": "Extend",
+    "暂无体验账号": "No guest accounts",
+    "创建": "Create",
+    "登录": "Sign in",
+    "暂无记录": "No records",
+    "{0} 的密码仅显示一次，请保存好 {1}": "Save the password for {0} now. It appears only once: {1}",
+    "体验账号已更新": "Guest account updated.",
+    "为 {0} 增加多少小时？过期账号从现在起算，禁用状态保持不变。": "How many hours should be added to {0}? For expired accounts, the extension starts now. Disabled accounts remain disabled.",
+    "确认启用体验账号 {0}？": "Enable guest account {0}?",
+    "确认禁用体验账号 {0}？": "Disable guest account {0}?",
+    "确认删除体验账号 {0}？": "Delete guest account {0}?",
+    "已开启": "Enabled",
+    "暂无登录记录": "No sign-in history",
+    "失败": "Failed",
+    "账号: {0}": "Account: {0}",
+    " · 原因: {0}": " · Reason: {0}",
+    "当前浏览器不支持桌面通知": "This browser does not support desktop notifications.",
+    "完成排序": "Finish reordering",
+    "事件加载失败，请重试": "Unable to load events. Try again.",
+    "翻页失败，请重试": "Unable to load this page. Try again.",
+    "批量标记已处理（{0}）": "Resolve selected ({0})",
+    "已标记 {0} 条为已处理，跳过 {1} 条已变更记录": "Resolved: {0}. Skipped after status changes: {1}.",
+    "已标记 {0} 条为已处理": [
+      "Resolved {0} event.",
+      "Resolved {0} events."
+    ],
+    "本页暂无待审核事件": "No open events on this page.",
+    "确认将本页 {0} 条待审核事件批量标记为已处理？": [
+      "Resolve {0} open event on this page?",
+      "Resolve {0} open events on this page?"
+    ],
+    "当前节点": "Current node",
+    "确认仅在节点「{0}」的规则 {1} 下加白 IP {2}，并忽略此事件？": "Allowlist IP {2} only for rule {1} on node “{0}” and ignore this event?",
+    "已为 {0} ({1}) 加白 {2}": "Added {2} to the allowlist for {0} ({1}).",
+    "确认将 {0} 条超过 {1} 天的未处理高危告警标记为已处理？\n\n标记后约 1 小时内会被自动删除，无法恢复。仍在持续的异常不受影响。": "Resolve all open high and critical alerts past the {1}-day retention period (total: {0})?\n\nResolved alerts will be permanently deleted within about an hour. Ongoing issues are unaffected.",
+    "2FA 密钥已复制": "2FA secret copied.",
+    "两步验证已开启，请等待下一组动态码再登录": "2FA enabled. Wait for the next code before signing in.",
+    "已生成 10 个新恢复码，旧恢复码已失效": "Generated 10 recovery codes. Previous codes are now invalid.",
+    "新 2FA 密钥已复制": "New 2FA secret copied.",
+    "新 2FA 已绑定，已为您切换至新会话": "New authenticator configured. A new session has started.",
+    "新 2FA 已绑定，请等待下一组动态码再登录": "New authenticator configured. Wait for the next code before signing in.",
+    "恢复码已复制": "Recovery codes copied.",
+    "两步验证已关闭，请重新登录": "2FA disabled. Sign in again.",
+    "安装命令已复制": "Install command copied.",
+    "流量配额设置已保存": "Traffic quota saved.",
+    "白名单规则已添加": "Allowlist rule added.",
+    "推送设置已保存": "Notification settings saved.",
+    "发送中...": "Sending…",
+    "测试成功: {0}": "Test succeeded: {0}",
+    "测试失败: {0}": "Test failed: {0}",
+    "密码已更新，请重新登录": "Password updated. Sign in again.",
+    "读取超时，请点击「刷新诊断」重试": "Request timed out. Select Refresh diagnostics to retry.",
+    "部分可用": "Partial",
+    "不可用": "Unavailable",
+    "未知": "Unknown",
+    "已识别监控服务": "Detected services",
+    "当前监听状态不可确认": "Current listener status unconfirmed",
+    "部分 Docker 服务无法确认": "Some Docker services could not be verified",
+    "当前未识别到监控服务": "No monitored services detected",
+    "存储阵列": "Storage arrays",
+    "硬盘健康": "Drive health",
+    "当前异常": "Active issue",
+    "待确认恢复": "Recovery unconfirmed",
+    "确认已停用": "Confirm retirement",
+    " · 上次上报 {0}": " · Last report {0}",
+    " · 最近 {0}": " · Last seen {0}",
+    "{0}：{1} · {2}{3}": "{0}: {1} · {2}{3}",
+    " · 发生 {0}": " · Occurred {0}",
+    " · 已查看": " · Viewed",
+    "待确认恢复：节点存在近期采集异常记录 · 最近 {0}": "Recovery unconfirmed for a recent collection issue · Last seen {0}",
+    "暂无在用采集器": "No active collectors",
+    "暂无采集器健康上报": "No collector health reports",
+    "覆盖: {0}": "Coverage: {0}",
+    "采集器健康": "Collector health",
+    "Hub v{0} · 最新 Agent v{1} · 在线 {2}/{3} 台 · 近 24h 采集缺口事件 {4} 条 · 采集抖动/异常记录 {5} 条": "Hub v{0} · Latest Agent v{1} · Nodes online {2}/{3} · Collection gaps (24h) {4} · Collection issues {5}",
+    "已查看 {0} 项已恢复采集异常": [
+      "Marked {0} recovered collection issue as viewed.",
+      "Marked {0} recovered collection issues as viewed."
+    ],
+    "标记已查看失败：{0}": "Unable to mark as viewed: {0}",
+    "确认「{0}」的 {1} 服务已主动停用？\n\n确认后将不再提示该项降级；若日后重新启动，监控会自动恢复。": "Confirm intentional retirement of {1} on “{0}”?\n\nDegradation warnings will stop for this collector. Monitoring resumes automatically if it restarts.",
+    "已确认「{0}」{1} 已停用": "Confirmed retirement of {1} on “{0}”.",
+    "故障盘 {0}": "Faulty drives {0}",
+    "阵列正常 {0}": "Healthy arrays · {0}",
+    "异常指标 {0}": "Failed attributes {0}",
+    "监控覆盖正常（近期曾恢复：{0}）": "Monitoring coverage normal (recent recoveries: {0})",
+    "今日 {0}": "Today {0}",
+    "同节点采集缺口 · {0} · {1}": "Collection gap on this node · {0} · {1}",
+    "事发时采集异常 · {0}": "Collection issues at the time of the event · {0}",
+    "近 24h 已恢复：{0} · {1}{2}{3}{4}": "Recovered in the last 24h: {0} · {1}{2}{3}{4}",
+    "语言": "Language",
+    "管理员切换语言会同时改变通知语言。": "Changing the Hub language also changes the notification language.",
+    "仅在此浏览器生效。": "Only applies to this browser.",
+    "语言切换失败，请重试": "Unable to change language. Try again.",
+    "语言已更改，请刷新页面": "Language changed. Refresh the page."
+  };
+
+  function preference(key) {
+    try { return localStorage.getItem(key); } catch { return null; }
+  }
+
+  const initialLang = document.documentElement.lang === "en" ? "en" : "zh";
+  const guestLangKey = "secwatch_guest_lang";
+  const reloadKey = "secwatch_language_reload";
+  const validLang = value => value === "zh" || value === "en";
+  let lang = initialLang;
+  let pendingLanguage = "";
+  let switchingLanguage = false;
+
+  // Tagged calls use positional parameters. Values are substituted once, never parsed as markup.
+  function t(source, ...values) {
+    const tagged = Array.isArray(source);
+    const key = tagged ? source.reduce((s, part, i) => s + "{" + (i - 1) + "}" + part) : source;
+    const params = tagged ? values : values[0];
+    const entry = lang === "en" && Object.hasOwn(english, key) ? english[key] : key;
+    const text = Array.isArray(entry) ? entry[Number(params[0]) === 1 ? 0 : 1] : entry;
+    return params && params.length !== 0 ? text.replace(/\{(\w+)\}/g, (_, id) => String(params[id])) : text;
+  }
+
+  // Capture static sources once, before any account data or event evidence enters the DOM.
+  const staticLabels = [];
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  for (let node; (node = walker.nextNode());) {
+    if (node.parentElement.closest("script, #language-select")) continue;
+    const original = node.data, key = original.trim();
+    if (!Object.hasOwn(english, key)) continue;
+    const target = node;
+    staticLabels.push(() => { target.data = original.replace(key, () => t(key)); });
+  }
+  for (const el of document.querySelectorAll("[aria-label],[placeholder],[title],[alt]")) {
+    for (const attr of ["aria-label", "placeholder", "title", "alt"]) {
+      const key = el.getAttribute(attr);
+      if (key && Object.hasOwn(english, key)) staticLabels.push(() => el.setAttribute(attr, t(key)));
+    }
+  }
+
+  function applyLanguage(value) {
+    lang = validLang(value) ? value : initialLang;
+    document.documentElement.lang = lang === "en" ? "en" : "zh-CN";
+    document.title = t`SecWatch — Debian / Ubuntu 安全监控看板`;
+    for (const translate of staticLabels) translate();
+    const count = $("twofa-rc-count");
+    const [before, after] = t`两步验证已保护当前管理员账号。剩余可用一次性恢复码：${"\0"} 个。`.split("\0");
+    count.parentElement.replaceChildren(before, count, after);
+    setSegment("language-select", lang);
+    $("language-help").textContent = state.isGuest ? t`仅在此浏览器生效。` : t`管理员切换语言会同时改变通知语言。`;
+  }
+
+  function reloadForLanguage() {
+    if (!pendingLanguage || !state.appActive || switchingLanguage) return;
+    if (["modal-backdrop", "recovery-rebind-backdrop", "recovery-codes-backdrop"]
+        .some(id => !$(id).classList.contains("hidden"))) return;
+    try {
+      const attempts = sessionStorage.getItem(reloadKey) || "";
+      if (attempts.includes(pendingLanguage)) return;
+      sessionStorage.setItem(reloadKey, attempts + pendingLanguage);
+    } catch {
+      showToast(t`语言已更改，请刷新页面`);
+      return;
+    }
+    location.reload();
+  }
+
+  function syncLanguage(value) {
+    if (state.isGuest || switchingLanguage || !validLang(value)) return;
+    pendingLanguage = value === lang ? "" : value;
+    if (!pendingLanguage) {
+      try { sessionStorage.removeItem(reloadKey); } catch {}
+    } else reloadForLanguage();
+  }
+
+  async function changeLanguage(value) {
+    if (!state.appActive || switchingLanguage || !validLang(value) || value === lang) return;
+    switchingLanguage = true;
+    const session = state.sessionVersion;
+    try {
+      if (state.isGuest) {
+        localStorage.setItem(guestLangKey, value);
+      } else {
+        const result = await api("/api/settings/language", {
+          method: "POST", body: JSON.stringify({lang:value}),
+        });
+        if (result.ok !== true || result.lang !== value) throw new Error();
+      }
+      if (session !== state.sessionVersion) return;
+      closeMenus();
+      pendingLanguage = value;
+    } catch {
+      if (session === state.sessionVersion) showToast(t`语言切换失败，请重试`);
+      return;
+    } finally {
+      switchingLanguage = false;
+    }
+    if (state.isGuest) {
+      location.reload();
+    } else {
+      try { sessionStorage.removeItem(reloadKey); } catch {}
+      reloadForLanguage();
+    }
+  }
+
+  $("language-select").addEventListener("click", event => {
+    changeLanguage(event.target.closest("button")?.dataset.value);
+  });
+
   function showToast(msg) {
-    const t = $("toast");
-    t.textContent = msg;
-    t.classList.remove("hidden");
-    clearTimeout(t._timer);
-    t._timer = setTimeout(() => t.classList.add("hidden"), 2600);
+    const toast = $("toast");
+    toast.textContent = msg;
+    toast.classList.remove("hidden");
+    clearTimeout(toast._timer);
+    toast._timer = setTimeout(() => toast.classList.add("hidden"), 2600);
   }
 
   const darkMq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
@@ -1272,7 +2069,7 @@
 
   function applyThemeMode(mode) {
     state.themeMode = ["auto", "dark", "light"].includes(mode) ? mode : "auto";
-    localStorage.setItem("secwatch_theme_mode", state.themeMode);
+    try { localStorage.setItem("secwatch_theme_mode", state.themeMode); } catch {}
     setSegment("theme-select", state.themeMode);
     const resolved = state.themeMode === "auto"
       ? (darkMq && !darkMq.matches ? "light" : "dark")
@@ -1293,10 +2090,11 @@
     return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
 
-  const _regionNames = (() => {
-    try { return typeof Intl !== "undefined" && Intl.DisplayNames ? new Intl.DisplayNames(["zh-Hans"], { type: "region" }) : null; }
+  const _regionNames = (locale) => {
+    try { return typeof Intl !== "undefined" && Intl.DisplayNames ? new Intl.DisplayNames([locale], { type: "region" }) : null; }
     catch (_) { return null; }
-  })();
+  };
+  const regionNames = { zh: _regionNames("zh-Hans"), en: _regionNames("en") };
   const _cnGeoCities = [
     ["shanghai", "上海"], ["beijing", "北京"], ["guangdong", "广东"], ["guangzhou", "广州"],
     ["shenzhen", "深圳"], ["zhejiang", "浙江"], ["hangzhou", "杭州"], ["jiangsu", "江苏"],
@@ -1317,14 +2115,17 @@
   ];
   function fmtGeo(geo) {
     if (!geo) return "";
-    if (geo.is_private) return "内网";
+    const en = lang === "en";
+    const regions = en ? regionNames.en : regionNames.zh;
+    if (geo.is_private) return t`内网`;
     const cc = String(geo.country_code || "").trim().toUpperCase();
     let country = "";
-    if (cc && cc.length === 2 && _regionNames) {
-      try { country = _regionNames.of(cc) || ""; } catch (_) {}
+    if (en) country = String(geo.country_name || "").trim();
+    if (!country && cc && cc.length === 2 && regions) {
+      try { country = regions.of(cc) || ""; } catch (_) {}
     }
-    if (!country) country = String(geo.country_name || cc || "").trim();
-    if (/^china$/i.test(country)) country = "中国";
+    const inChina = cc === "CN" || (!cc && /^china$/i.test(String(geo.country_name || "").trim()));
+    if (!country) country = inChina ? t`中国` : String(geo.country_name || cc || "").trim();
     let city = String(geo.city || "").trim();
     const rawOrg = String(geo.org || geo.asn || "").trim();
     const asnText = String(geo.asn || "").trim();
@@ -1332,10 +2133,12 @@
       ? `${/^as/i.test(asnText) || /^\d+$/.test(asnText) ? (asnText.toUpperCase().startsWith("AS") ? asnText : "AS" + asnText) + " " : ""}${rawOrg}`
       : rawOrg;
     const cityLow = city.toLowerCase();
-    for (const [en, zh] of _cnGeoCities) {
-      if (cityLow === en || cityLow === en + " shi" || cityLow === en + " province") { city = zh; break; }
+    if (!en) {
+      for (const [name, zh] of _cnGeoCities) {
+        if (cityLow === name || cityLow === name + " shi" || cityLow === name + " province") { city = zh; break; }
+      }
     }
-    if (!city && (cc === "CN" || country === "中国") && rawOrg) {
+    if (!en && !city && inChina && rawOrg) {
       const orgLow = rawOrg.toLowerCase();
       for (const [en, zh] of _cnGeoCities) {
         if (en.length >= 4 && orgLow.includes(en)) { city = zh; break; }
@@ -1344,13 +2147,13 @@
     if (city && country && (country === city || country.includes(city))) city = "";
     let isp = "";
     for (const [re, label] of _cnIsps) {
-      if (re.test(probe)) { isp = label; break; }
+      if (re.test(probe)) { isp = en ? t(label) : label; break; }
     }
     const parts = [country, city, isp].filter(Boolean);
     const head = parts.join(" · ");
     if (rawOrg && rawOrg !== isp) {
-      if (isp || !head) return head ? `${head}（${rawOrg}）` : rawOrg;
-      return `${head}（${rawOrg}）`;
+      if (en) return head ? `${head} (${rawOrg})` : rawOrg;
+      return head ? `${head}（${rawOrg}）` : rawOrg;
     }
     return head;
   }
@@ -1401,39 +2204,39 @@
     $("traffic-view").classList.remove("hidden");
     $("traffic-date").textContent = "";
     const body = $("traffic-body");
-    body.textContent = "正在读取今日流量…";
+    body.textContent = t`正在读取今日流量…`;
     window.scrollTo(0, 0);
     try {
       const data = await api("/api/traffic/today");
       if (version !== trafficVersion) return;
       trafficDay = data.day_key;
-      $("traffic-date").textContent = `${data.day_key} · ${data.timezone} · ${trafficTime(data, data.generated_at)} 更新`;
+      $("traffic-date").textContent = t`${data.day_key} · ${data.timezone} · ${trafficTime(data, data.generated_at)} 更新`;
       const s = data.summary;
       const peak = p => p ? `${fmtRate(p.bytes_per_sec)} · ${esc(p.name)} · ${trafficTime(data,p.bucket_ts)}` : "—";
       const amount = (n, key) => n.has_data ? fmtBytes(n[key]) : "—";
       body.innerHTML = `
         <div class="day-cards">
-          <section><strong>今日总流量 · 物理双向</strong>
+          <section><strong>${t`今日总流量 · 物理双向`}</strong>
             <div class="day-total">${fmtBytes(s.total_bytes)}</div>
-            ↑ 上行 ${fmtBytes(s.tx_bytes)}　↓ 下行 ${fmtBytes(s.rx_bytes)}
-            <div class="day-note">${s.unallocated_bytes ? "含未分时 " + fmtBytes(s.unallocated_bytes) + "　" : ""}
-              ${s.estimated_bytes ? "含跨日估算 " + fmtBytes(s.estimated_bytes) + "　" : ""}
-              ${s.incomplete_nodes ? s.incomplete_nodes + " 台采样不完整" : ""}</div>
+            ${t`↑ 上行 ${fmtBytes(s.tx_bytes)}　↓ 下行 ${fmtBytes(s.rx_bytes)}`}
+            <div class="day-note">${s.unallocated_bytes ? t`含未分时 ${fmtBytes(s.unallocated_bytes)}　` : ""}
+              ${s.estimated_bytes ? t`含跨日估算 ${fmtBytes(s.estimated_bytes)}　` : ""}
+              ${s.incomplete_nodes ? esc(t`${s.incomplete_nodes} 台采样不完整`) : ""}</div>
           </section>
-          <section><strong>今日节点峰值速率</strong>
+          <section><strong>${t`今日节点峰值速率`}</strong>
             <div>↑ ${peak(data.peaks.tx)}</div><div>↓ ${peak(data.peaks.rx)}</div>
-            <div class="day-note">按 1 秒采样峰值统计（旧版 Agent 回退为心跳均速），仅计有效 5 分钟桶，非全站同时带宽峰值。</div>
+            <div class="day-note">${t`按 1 秒采样峰值统计（旧版 Agent 回退为心跳均速），仅计有效 5 分钟桶，非全站同时带宽峰值。`}</div>
           </section>
         </div>
-        <table class="day-list"><thead><tr><th>节点</th><th>总流量 ↓</th><th>↑ 上行</th><th>↓ 下行</th><th>曲线</th></tr></thead>
+        <table class="day-list"><thead><tr><th>${t`节点`}</th><th>${t`总流量 ↓`}</th><th>${t`↑ 上行`}</th><th>${t`↓ 下行`}</th><th>${t`曲线`}</th></tr></thead>
           <tbody>${data.nodes.map(n => `<tr class="day-node">
-            <td>${esc(n.name)}${!n.enabled ? " · 已停用" : n.status === "offline" ? " · 离线" : ""}</td>
-            <td><b>${amount(n,"total_bytes")}</b>${n.estimated ? " · 含估算" : ""}</td>
+            <td>${esc(n.name)}${!n.enabled ? t` · 已停用` : n.status === "offline" ? t` · 离线` : ""}</td>
+            <td><b>${amount(n,"total_bytes")}</b>${n.estimated ? t` · 含估算` : ""}</td>
             <td>${amount(n,"tx_bytes")}</td><td>${amount(n,"rx_bytes")}</td>
-            <td><button type="button" class="btn btn-sm" aria-expanded="false" data-curve="${esc(n.node_id)}">详情 ⌄</button></td>
+            <td><button type="button" class="btn btn-sm" aria-expanded="false" data-curve="${esc(n.node_id)}">${t`详情 ⌄`}</button></td>
           </tr>`).join("")}</tbody>
-        </table>${data.nodes.length ? "" : "<p>暂无节点</p>"}
-        <p class="day-note">按 Hub 当地自然日统计，流量和速率采用 1024 进制换算。— 表示暂无数据。</p>`;
+        </table>${data.nodes.length ? "" : `<p>${t`暂无节点`}</p>`}
+        <p class="day-note">${t`按 Hub 当地自然日统计，流量和速率采用 1024 进制换算。— 表示暂无数据。`}</p>`;
     } catch (err) {
       if (version === trafficVersion) body.textContent = err.message;
     }
@@ -1457,18 +2260,18 @@
     const previous = $("traffic-body").querySelector('[aria-expanded="true"]');
     if (previous) {
       previous.setAttribute("aria-expanded", "false");
-      previous.textContent = "详情 ⌄";
+      previous.textContent = t`详情 ⌄`;
       $("day-detail").remove();
       if (previous === button) return;
     }
     button.setAttribute("aria-expanded", "true");
-    button.textContent = "收起 ⌃";
+    button.textContent = t`收起 ⌃`;
     const row = button.closest("tr");
     const detail = row.parentNode.insertRow(row.sectionRowIndex + 1);
     detail.id = "day-detail";
     const cell = detail.insertCell();
     cell.colSpan = 5;
-    cell.textContent = "正在读取曲线…";
+    cell.textContent = t`正在读取曲线…`;
     try {
       const data = await api("/api/nodes/" + encodeURIComponent(button.dataset.curve) + "/traffic/today");
       if (version !== trafficVersion) return;
@@ -1483,25 +2286,25 @@
     const points = data.points;
     const notes = [];
     if (data.started_at != null && data.started_at > data.day_start_ts)
-      notes.push("今日从 " + trafficTime(data,data.started_at) + " 起采样，之前无完整记录");
+      notes.push(t`今日从 ${trafficTime(data,data.started_at)} 起采样，之前无完整记录`);
     const gap = data.unallocated_rx_bytes + data.unallocated_tx_bytes;
     const estimate = data.estimated_rx_bytes + data.estimated_tx_bytes;
-    if (gap || points.some(p => p.quality === "unallocated")) notes.push("离线未分时 " + fmtBytes(gap));
-    if (estimate || points.some(p => p.quality === "estimated")) notes.push("跨日估算 " + fmtBytes(estimate));
-    notes.push("灰底为缺测或不连续，未分时和估算仅计入总量。均速按实际覆盖秒数计算。");
-    cell.innerHTML = `<div class="day-tools"><strong>5 分钟均速</strong>
-      <button class="btn btn-sm" type="button" data-line="tx" aria-pressed="true" style="color:var(--high)">↑ 上行</button>
-      <button class="btn btn-sm" type="button" data-line="rx" aria-pressed="true" style="color:var(--accent)">↓ 下行</button></div>
+    if (gap || points.some(p => p.quality === "unallocated")) notes.push(t`离线未分时 ${fmtBytes(gap)}`);
+    if (estimate || points.some(p => p.quality === "estimated")) notes.push(t`跨日估算 ${fmtBytes(estimate)}`);
+    notes.push(t`灰底为缺测或不连续，未分时和估算仅计入总量。均速按实际覆盖秒数计算。`);
+    cell.innerHTML = `<div class="day-tools"><strong>${t`5 分钟均速`}</strong>
+      <button class="btn btn-sm" type="button" data-line="tx" aria-pressed="true" style="color:var(--high)">${t`↑ 上行`}</button>
+      <button class="btn btn-sm" type="button" data-line="rx" aria-pressed="true" style="color:var(--accent)">${t`↓ 下行`}</button></div>
       <div class="day-chart"></div><div class="day-note">${esc(notes.join(" · "))}</div>`;
     const chart = cell.querySelector(".day-chart");
     const colors = {tx:"var(--high)", rx:"var(--accent)"};
     const shown = new Set(["tx","rx"]);
     const continuous = p => p && (p.quality === "ok" || p.quality === "partial");
-    const labels = {missing:"缺测", partial:"部分采样", ok:"有效", estimated:"跨日估算", unallocated:"离线未分时", discontinuous:"采样不连续"};
+    const labels = {missing:t`缺测`, partial:t`部分采样`, ok:t`有效`, estimated:t`跨日估算`, unallocated:t`离线未分时`, discontinuous:t`采样不连续`};
     const timeAt = i => trafficTime(data, points[i].ts);
     function draw() {
       if (!shown.size) {
-        chart.textContent = "已隐藏全部曲线，点击图例重新显示";
+        chart.textContent = t`已隐藏全部曲线，点击图例重新显示`;
         return;
       }
       const width = 1000, step = width / points.length;
@@ -1528,8 +2331,8 @@
         svg += `<path d="${path}" fill="none" stroke="${colors[d]}" stroke-width="2" vector-effect="non-scaling-stroke"/>${dots}`;
       }
       const ticks = [...new Set([0,Math.floor(points.length/2),points.length-1])];
-      chart.innerHTML = `<div class="day-axis">${fmtRate(peak)}<span>${points.some(p => p.covered_sec) ? "" : "暂无连续采样"}</span></div>
-        <svg viewBox="0 0 1000 184" preserveAspectRatio="none" role="img" aria-label="今日上行与下行均速">
+      chart.innerHTML = `<div class="day-axis">${fmtRate(peak)}<span>${points.some(p => p.covered_sec) ? "" : t`暂无连续采样`}</span></div>
+        <svg viewBox="0 0 1000 184" preserveAspectRatio="none" role="img" aria-label="${t`今日上行与下行均速`}">
           ${svg}<path class="day-cross" stroke="var(--text)" stroke-dasharray="5 4" vector-effect="non-scaling-stroke"/>
           <rect class="day-hit" width="1000" height="184" fill="transparent"/>
         </svg><div class="day-axis">${ticks.map(i => `<span>${timeAt(i)}</span>`).join("")}</div>
@@ -1543,7 +2346,7 @@
         const p = points[i];
         cross.setAttribute("d", `M${x(i)} 0v184 M0 ${184*(e.clientY-rect.top)/rect.height}h1000`);
         const read = d => p.covered_sec ? `${fmtRate(p[d+"_peak_bps"] ?? p[d+"_bytes_per_sec"])} · ${fmtRate(p[d+"_bytes_per_sec"])} · ${fmtBytes(p[d+"_bytes"])}` : "—";
-        tip.textContent = `${timeAt(i)} · ${labels[p.quality]} ${p.covered_sec}/300 秒
+        tip.textContent = t`${timeAt(i)} · ${labels[p.quality]} ${p.covered_sec}/300 秒
 峰值 · 5 分钟均速 · 5 分钟流量
 ↑ ${read("tx")}
 ↓ ${read("rx")}`;
@@ -1566,7 +2369,7 @@
   }
 
   function trafficModeLabel(mode) {
-    return { both: "双向", out: "出站", in: "入站", max: "取大值" }[mode] || "双向";
+    return { both: t`双向`, out: t`出站`, in: t`入站`, max: t`取大值` }[mode] || t`双向`;
   }
 
   function abortStaleGets(maxAgeMs = 0) {
@@ -1586,8 +2389,9 @@
 
   async function api(url, opts = {}) {
     const headers = Object.assign({}, opts.headers || {});
+    if (state.isGuest) headers["X-SecWatch-Lang"] = lang;
     const method = (opts.method || "GET").toUpperCase();
-    if (state.isGuest && method !== "GET" && url !== "/api/auth/logout") throw new Error("体验模式只读");
+    if (state.isGuest && method !== "GET" && url !== "/api/auth/logout") throw new Error(t`体验模式只读`);
     if (method !== "GET" && method !== "HEAD") {
       headers["X-SecWatch-CSRF"] = "1";
       if (!(opts.body instanceof FormData) && !headers["Content-Type"]) {
@@ -1632,20 +2436,20 @@
         let errData = null;
         try { errData = await resp.json(); } catch {}
         if (errData && errData.password_invalid === true) {
-          const error = new Error(errData.error || "当前密码错误");
+          const error = new Error(errData.error || t`当前密码错误`);
           error.status = 401;
           error.passwordInvalid = true;
           throw error;
         }
         showLogin();
-        throw new Error((errData && errData.error) || "未登录");
+        throw new Error((errData && errData.error) || t`未登录`);
       }
       data = await resp.json();
-      if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error("数据格式异常");
+      if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error(t`数据格式异常`);
     } catch (err) {
-      if (timedOut) throw new Error(isGet ? "网络无响应，请稍后重试" : "请求超时，操作可能已生效，请刷新后确认");
+      if (timedOut) throw new Error(isGet ? t`网络无响应，请稍后重试` : t`请求超时，操作可能已生效，请刷新后确认`);
       if (err && err.name === "AbortError") {
-        const error = new Error("读取已中断，请重试");
+        const error = new Error(t`读取已中断，请重试`);
         error.name = "AbortError";
         throw error;
       }
@@ -1654,9 +2458,9 @@
       clearTimeout(timer);
       activeGets.delete(reqEntry);
     }
-    if (sessionVersion !== state.sessionVersion) throw new Error("会话已变更");
+    if (sessionVersion !== state.sessionVersion) throw new Error(t`会话已变更`);
     if (!resp.ok) {
-      const error = new Error(data.error || `请求失败 (${resp.status})`);
+      const error = new Error(data.error || t`请求失败 (${resp.status})`);
       error.status = resp.status;
       error.totpRequired = data.totp_required === true;
       error.recoveryRebindRequired = data.recovery_rebind_required === true;
@@ -1689,8 +2493,10 @@
 
   function startGuest(me) {
     state.isGuest = true;
+    const localLang = preference(guestLangKey);
+    applyLanguage(validLang(localLang) ? localLang : me.lang);
     document.documentElement.setAttribute("data-guest", "");
-    $("settings-title").textContent = $("btn-manage-text").textContent = $("btn-manage").title = "系统诊断";
+    $("settings-title").textContent = $("btn-manage-text").textContent = $("btn-manage").title = t`系统诊断`;
     let deadline, checking = false;
     function sync(info) {
       deadline = Date.now() + 1000 * (Math.min(info.expires_at, info.session_end) - info.now);
@@ -1709,8 +2515,9 @@
     function tick() {
       const seconds = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
       const pad = n => String(n).padStart(2, "0");
-      $("guest-clock").textContent = "体验模式 · 只读 · 剩余 " +
+      const time =
         [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map(pad).join(":");
+      $("guest-clock").textContent = t`体验模式 · 只读 · 剩余 ${time}`;
       if (!seconds) check();
     }
     sync(me);
@@ -1728,6 +2535,8 @@
       state.isGuest = false;
       location.replace("/");
     }
+    pendingLanguage = "";
+    applyLanguage(initialLang);
     clearGuestForm();
     if (state.trafficOpen) leaveTraffic(false);
     if (state.focus) resetFocus();
@@ -1757,6 +2566,7 @@
   }
 
   async function showApp() {
+    setLayout(preference(focusKey) === "focus");
     state.appActive = true;
     state.suspended = document.hidden;
     state.startedAt = {};
@@ -1765,6 +2575,7 @@
     state.sessionVersion++;
     $("login-screen").classList.add("hidden");
     $("app-screen").classList.remove("hidden");
+    document.body.hidden = false;
     state.feeds = {};
     state.kpi = null;
     updateFeed("summary", "loading");
@@ -1783,7 +2594,7 @@
     catch (_) {
       if (session !== state.sessionVersion) return;
       state.rulesPending = true;
-      showToast("规则列表读取失败");
+      showToast(t`规则列表读取失败`);
     }
   }
 
@@ -1791,7 +2602,7 @@
     const data = await api("/api/rules");
     state.rules = data.rules || [];
     const sel = $("f-rule");
-    sel.innerHTML = '<option value="">全部规则编号</option>';
+    sel.innerHTML = `<option value="">${t`全部规则编号`}</option>`;
     for (const r of state.rules) {
       const opt = document.createElement("option");
       opt.value = r.rule_id;
@@ -1808,7 +2619,7 @@
       $("fx-count").textContent = $("fx-services").textContent = $("fx-total").textContent = "";
       $("fx-trend").textContent = "";
       $("fx-prev").disabled = $("fx-next").disabled = true;
-      for (const id of ["fx-events","fx-visitors"]) updateList($(id), focusLoading);
+      for (const id of ["fx-events","fx-visitors"]) updateList($(id), focusLoading(), true);
     }
     await Promise.all([loadSummary(), loadEvents()]);
   }
@@ -1822,7 +2633,7 @@
       connectSSE();
     }
     return refreshAll().catch((err) => {
-      if (err && err.name !== "AbortError") showToast(err.message || "刷新失败，请重试");
+      if (err && err.name !== "AbortError") showToast(err.message || t`刷新失败，请重试`);
     });
   }
 
@@ -1929,7 +2740,7 @@
       scheduleRefresh();
       const modal = $("modal-backdrop");
       if (modal && modal.classList && !modal.classList.contains("hidden") && typeof loadModalTab === "function") {
-        loadModalTab(getActiveModalTab()).catch((err) => showToast(err.message || "加载失败"));
+        loadModalTab(getActiveModalTab()).catch((err) => showToast(err.message || t`加载失败`));
       }
     }
   }
@@ -1954,15 +2765,15 @@
     const k = state.kpi;
     const nodes = (state.nodes || []).filter(n => n.enabled);
     const messages = [];
-    if (feeds.summary === "error" || feeds.events === "error") messages.push("读取失败，已有数据可能过期");
-    else if (feeds.summary === "stale" || feeds.events === "stale") messages.push("监控数据已过期");
-    else if (!k || feeds.summary !== "ok" || feeds.events !== "ok") messages.push("正在读取监控状态…");
-    if (k && !nodes.length) messages.push("暂无启用的节点");
-    if (k && k.offline_nodes) messages.push(k.offline_nodes + " 台失联");
-    if (nodes.some(n => n.coverage_state === "stale")) messages.push("采集数据已过期");
-    if (nodes.some(n => n.coverage_state === "degraded")) messages.push("监控覆盖降级");
+    if (feeds.summary === "error" || feeds.events === "error") messages.push(t`读取失败，已有数据可能过期`);
+    else if (feeds.summary === "stale" || feeds.events === "stale") messages.push(t`监控数据已过期`);
+    else if (!k || feeds.summary !== "ok" || feeds.events !== "ok") messages.push(t`正在读取监控状态…`);
+    if (k && !nodes.length) messages.push(t`暂无启用的节点`);
+    if (k && k.offline_nodes) messages.push(t`${k.offline_nodes} 台失联`);
+    if (nodes.some(n => n.coverage_state === "stale")) messages.push(t`采集数据已过期`);
+    if (nodes.some(n => n.coverage_state === "degraded")) messages.push(t`监控覆盖降级`);
     if (nodes.some(n => n.status !== "online" || !["ok","stale","degraded"].includes(n.coverage_state)))
-      messages.push("部分节点状态待确认");
+      messages.push(t`部分节点状态待确认`);
     const nowSec = Date.now() / 1000;
     const daySec = 86400;
     let hasUnconfirmedGap = false;
@@ -1983,31 +2794,31 @@
       if (!hasRecentIssue && n.last_issue_at && nowSec - n.last_issue_at < daySec) hasUnconfirmedGap = true;
     }
     if (hasUnconfirmedGap)
-      messages.push("近一天存在未确认恢复的监控缺口，请查看节点记录");
+      messages.push(t`近一天存在未确认恢复的监控缺口，请查看节点记录`);
     const warning = messages.join(" · ");
     const actionable = hasUnconfirmedGap || nodes.some(n => n.status !== "online" || n.coverage_state !== "ok");
     const statusText = actionable ? "" : warning;
     $("coverage-banner").textContent = statusText;
     $("coverage-banner").classList.toggle("hidden", !statusText);
-    $("kpi-nodes-sub").textContent = warning ? "在线 / 总计" : "全部受控主机正常";
+    $("kpi-nodes-sub").textContent = warning ? t`在线 / 总计` : t`全部受控主机正常`;
     state.unviewedGapKeys = unviewedRecovered;
     const entry = $("btn-gap-entry");
     const notices = actionable ? [warning] : [];
-    if (unviewedRecovered.length) notices.push(`近 24 小时有 ${unviewedRecovered.length} 项采集异常已恢复`);
-    entry.textContent = notices.length ? notices.join(" · ") + "，点击查看 ›" : "";
+    if (unviewedRecovered.length) notices.push(t`近 24 小时有 ${unviewedRecovered.length} 项采集异常已恢复`);
+    entry.textContent = notices.length ? t`${notices.join(" · ")}，点击查看 ›` : "";
     entry.classList.toggle("hidden", !notices.length);
     const available = k && feeds.summary === "ok";
     $("kpi-nodes").textContent = available ? k.online_nodes + " / " + k.total_nodes : "—";
     for (const [id, key] of [["high","open_high_alerts"],["attacks","attacks_24h"],["ips","unique_attack_ips_24h"]]) {
       $("kpi-" + id).textContent = available && (k[key] || !warning) ? String(k[key]) : "—";
     }
-    if (feeds.events !== "ok") $("ev-total-badge").textContent = "事件数据待确认";
+    if (feeds.events !== "ok") $("ev-total-badge").textContent = t`事件数据待确认`;
     // Summary is marked ok only after renderSummary has accepted the payload.
     if (state.focus && name === "summary") renderFocusVisitors();
     if (state.focus && name === "events" && status === "error") {
-      $("fx-total").textContent = "事件数据待确认";
-      if ($("fx-events")._last === focusLoading || !$("fx-events").textContent) {
-        updateList($("fx-events"), '<div class="fx-foot">读取失败，请点击刷新重试</div>');
+      $("fx-total").textContent = t`事件数据待确认`;
+      if ($("fx-events")._loading || !$("fx-events").textContent) {
+        updateList($("fx-events"), `<div class="fx-foot">${t`读取失败，请点击刷新重试`}</div>`);
       }
       $("fx-prev").disabled = state.offset <= 0;
       $("fx-next").disabled = true;
@@ -2017,23 +2828,23 @@
   function decodeDashboard(packet, base) {
     if (packet.full) return packet.full;
     if (!base || packet.base !== base.revision || !Array.isArray(packet.changes))
-      throw new Error("需要重新同步看板");
+      throw new Error(t`需要重新同步看板`);
     // Never modify a displayed row or a previous revision before validation.
     const data = JSON.parse(JSON.stringify(base.data));
     if (packet.rows) {
       data.events = packet.rows.map(row => {
         if (typeof row !== "number") return row;
-        if (!Number.isSafeInteger(row) || !data.events[row]) throw new Error("事件基线已失效");
+        if (!Number.isSafeInteger(row) || !data.events[row]) throw new Error(t`事件基线已失效`);
         return data.events[row];
       });
     }
     for (const [path, value] of packet.changes) {
-      if (!Array.isArray(path) || !path.length) throw new Error("看板增量无效");
+      if (!Array.isArray(path) || !path.length) throw new Error(t`看板增量无效`);
       let target = data;
       for (let i = 0; i < path.length; i++) {
         const key = path[i];
         if (!target || typeof target !== "object" || !Object.prototype.hasOwnProperty.call(target, key))
-          throw new Error("看板基线已失效");
+          throw new Error(t`看板基线已失效`);
         if (i + 1 === path.length) target[key] = value;
         else target = target[key];
       }
@@ -2142,10 +2953,10 @@
     entry.classList.toggle("hidden", !info);
     if (!info) return;
     const parts = [];
-    if (info.db_mb) parts.push(`数据库 ${info.db_mb} MB`);
+    if (info.db_mb) parts.push(t`数据库 ${info.db_mb} MB`);
     parts.push(info.stale
-      ? `${info.stale} 条高危告警超过 ${info.days} 天未处理，不会自动清理 · 点击批量处理 ›`
-      : "可调低 SECWATCH_RETENTION_* 保留天数");
+      ? t`${info.stale} 条高危告警超过 ${info.days} 天未处理，不会自动清理 · 点击批量处理 ›`
+      : t`可调低 SECWATCH_RETENTION_* 保留天数`);
     entry.textContent = parts.join(" · ");
     entry.disabled = !info.stale;
   }
@@ -2162,7 +2973,8 @@
         k.total_nodes !== data.nodes.length || k.online_nodes + k.offline_nodes > k.total_nodes ||
         data.nodes.some(n => !n || !n.id || typeof n.enabled !== "boolean") ||
         !Number.isFinite(data.generated_at) || Math.abs(Date.now()/1000 - data.generated_at) > 60)
-      throw new Error("监控摘要无效或已过期");
+      throw new Error(t`监控摘要无效或已过期`);
+    if (data.lang) syncLanguage(data.lang);
     state.kpi = k;
     if (typeof renderBacklog === "function") renderBacklog(data.backlog);
     if (state.savingNodeOrder) return;
@@ -2189,11 +3001,11 @@
 
   function renderNodeVersionBadge(n) {
     if (n.last_seen_at <= 0) return "";
-    const ver = n.agent_version ? `v${n.agent_version}` : "旧版";
+    const ver = n.agent_version ? `v${n.agent_version}` : t`旧版`;
     if (!n.needs_update) {
-      return `<span class="tag" style="color:var(--ok);border-color:rgba(16,185,129,0.4)">${esc(ver)} 最新</span>`;
+      return `<span class="tag" style="color:var(--ok);border-color:rgba(16,185,129,0.4)">${t`${esc(ver)} 最新`}</span>`;
     }
-    return `<span class="tag" style="color:var(--medium);border-color:rgba(245,158,11,0.45)" title="在被控机执行 sudo secwatch-update 即可升级">${esc(ver)} · 需升级</span>`;
+    return `<span class="tag" style="color:var(--medium);border-color:rgba(245,158,11,0.45)" title="${t`在被控机执行 sudo secwatch-update 即可升级`}">${t`${esc(ver)} · 需升级`}</span>`;
   }
 
   async function saveNodeOrder(nodeIds) {
@@ -2211,7 +3023,7 @@
       if (session !== state.sessionVersion) return;
       state.nodes = res.nodes;
       state.managedNodes = res.nodes;
-      showToast("节点顺序已保存");
+      showToast(t`节点顺序已保存`);
     } catch (err) {
       showToast(err.message);
     } finally {
@@ -2291,25 +3103,25 @@
   // Arrays come from the kernel. An unreadable one is never shown as healthy.
   function raidLines(n) {
     if (n.status !== "online" || !Array.isArray(n.raid)) return [];
-    const faults = { failed:"阵列失效", degraded:"阵列降级", rebuilding:"阵列重建中", errors:"阵列读写错误" };
+    const faults = { failed:t`阵列失效`, degraded:t`阵列降级`, rebuilding:t`阵列重建中`, errors:t`阵列读写错误` };
     const kinds = { zfs:"ZFS", btrfs:"Btrfs", lvm:"LVM RAID" };
     const label = (a) => a.name + " · " + (kinds[a.kind] || (a.level || "RAID").toUpperCase());
     const lines = [], healthy = [];
     for (const a of n.raid) {
       if (a.state === "ok") healthy.push(label(a));
-      else if (a.kind === "card") lines.push({ text:`检测到阵列卡 ${a.name}，无法读取状态` });
-      else if (!faults[a.state]) lines.push({ text:`阵列 ${label(a)}，无法读取状态` });
+      else if (a.kind === "card") lines.push({ text:t`检测到阵列卡 ${a.name}，无法读取状态` });
+      else if (!faults[a.state]) lines.push({ text:t`阵列 ${label(a)}，无法读取状态` });
       else {
         const parts = [`${faults[a.state]} ${label(a)}`];
-        if (a.total > 0 && a.active >= 0) parts.push(`${a.active}/${a.total} 盘在线`);
-        if (a.faulty && a.faulty.length) parts.push("故障盘 " + a.faulty.join("、"));
-        if (a.errors) parts.push(`累计 ${a.errors} 次`);
+        if (a.total > 0 && a.active >= 0) parts.push(t`${a.active}/${a.total} 盘在线`);
+        if (a.faulty && a.faulty.length) parts.push(t`故障盘 ${a.faulty.join(t`、`)}`);
+        if (a.errors) parts.push(t`累计 ${a.errors} 次`);
         if (a.progress >= 0) parts.push(`${a.progress}%`);
         lines.push({ text:parts.join(" · "), color:a.state === "failed" || a.state === "degraded" ? "--critical" : "--high" });
       }
     }
     lines.sort((x, y) => (y.color ? 1 : 0) - (x.color ? 1 : 0));
-    if (healthy.length) lines.push({ text:"阵列正常 " + healthy.join("、") });
+    if (healthy.length) lines.push({ text:t`阵列正常 ${healthy.join(t`、`)}` });
     return lines;
   }
 
@@ -2323,14 +3135,14 @@
 
   function diskFaults(d) {
     const reasons = d.reasons || [], parts = [];
-    if (reasons.includes("self_check")) parts.push("自检未通过");
-    if (d.failed && d.failed.length) parts.push("异常指标 " + d.failed.join("、"));
+    if (reasons.includes("self_check")) parts.push(t`自检未通过`);
+    if (d.failed && d.failed.length) parts.push(t`异常指标 ${d.failed.join(t`、`)}`);
     if (reasons.includes("sectors")) {
-      for (const [key, label] of [["reallocated","已重映射扇区"], ["pending","待处理扇区"], ["uncorrectable","无法修复的错误"], ["media_errors","介质错误"]])
+      for (const [key, label] of [["reallocated",t`已重映射扇区`], ["pending",t`待处理扇区`], ["uncorrectable",t`无法修复的错误`], ["media_errors",t`介质错误`]])
         if (d[key]) parts.push(`${label} ${d[key]}`);
     }
-    if (reasons.includes("wear")) parts.push(`寿命已用 ${d.wear}%`);
-    if (reasons.includes("hot")) parts.push(d.temp ? `温度过高 ${d.temp}°C` : "温度过高");
+    if (reasons.includes("wear")) parts.push(t`寿命已用 ${d.wear}%`);
+    if (reasons.includes("hot")) parts.push(d.temp ? t`温度过高 ${d.temp}°C` : t`温度过高`);
     return parts;
   }
 
@@ -2343,12 +3155,12 @@
     const disks = n.status === "online" && n.smart && n.smart.disks || [];
     const bad = disks.filter(diskColor).sort((a, b) => (b.state === "failing") - (a.state === "failing"));
     const lines = bad.map(d => noteLine("node-meta",
-      [`${d.state === "failing" ? "硬盘即将故障" : "硬盘异常"} ${d.name}`, ...diskFaults(d)].join(" · "), diskColor(d)));
+      [`${d.state === "failing" ? t`硬盘即将故障` : t`硬盘异常`} ${d.name}`, ...diskFaults(d)].join(" · "), diskColor(d)));
     const count = (state) => disks.filter(d => d.state === state).length;
     const rest = [];
-    if (count("ok")) rest.push(`${count("ok")} 块正常`);
-    if (count("unknown")) rest.push(`${count("unknown")} 块无法读取`);
-    if (rest.length) lines.push(noteLine("node-meta", "硬盘健康 " + rest.join(" · ")));
+    if (count("ok")) rest.push(t`${count("ok")} 块正常`);
+    if (count("unknown")) rest.push(t`${count("unknown")} 块无法读取`);
+    if (rest.length) lines.push(noteLine("node-meta", t`硬盘健康 ${rest.join(" · ")}`));
     return lines.join("");
   }
 
@@ -2356,22 +3168,22 @@
     const smart = n.smart || {};
     if (n.status !== "online" || !smart.status) return "";
     const hint = {
-      off:"未启用。在该服务器安装 smartmontools 后运行 sudo secwatch-update 即可启用",
-      old:"smartctl 版本过旧，需要 7.0 或更高版本",
-      waiting:"等待首次检测结果，开机约 2 分钟后显示",
+      off:t`未启用。在该服务器安装 smartmontools 后运行 sudo secwatch-update 即可启用`,
+      old:t`smartctl 版本过旧，需要 7.0 或更高版本`,
+      waiting:t`等待首次检测结果，开机约 2 分钟后显示`,
     }[smart.status];
     if (hint) return noteLine("muted", hint);
     return (smart.disks || []).map(d => {
-      const parts = [d.name, d.model, d.tail && "尾号 " + d.tail, d.size && (d.size / 1e12 >= 1 ? +(d.size / 1e12).toFixed(1) + " TB" : Math.round(d.size / 1e9) + " GB")];
-      if (d.state === "unknown") parts.push(d.asleep ? "休眠中，暂无数据" : "无法读取健康状态");
+      const parts = [d.name, d.model, d.tail && t`尾号 ${d.tail}`, d.size && (d.size / 1e12 >= 1 ? +(d.size / 1e12).toFixed(1) + " TB" : Math.round(d.size / 1e9) + " GB")];
+      if (d.state === "unknown") parts.push(d.asleep ? t`休眠中，暂无数据` : t`无法读取健康状态`);
       else {
-        parts.push(...(diskColor(d) ? diskFaults(d) : ["正常"]));
+        parts.push(...(diskColor(d) ? diskFaults(d) : [t`正常`]));
         if (d.temp && !d.reasons.includes("hot")) parts.push(d.temp + "°C");
-        if (d.hours >= 0) parts.push(d.hours >= 8760 ? `通电 ${(d.hours / 8760).toFixed(1)} 年` : `通电 ${Math.floor(d.hours / 24)} 天`);
-        if (d.wear >= 0 && !d.reasons.includes("wear")) parts.push(`寿命已用 ${d.wear}%`);
-        if (d.reallocated && !d.reasons.includes("sectors")) parts.push(`已重映射 ${d.reallocated}`);
-        if (d.crc) parts.push(`传输错误 ${d.crc}，多为线缆问题`);
-        if (d.asleep) parts.push("休眠中，为上次数据");
+        if (d.hours >= 0) parts.push(d.hours >= 8760 ? t`通电 ${(d.hours / 8760).toFixed(1)} 年` : t`通电 ${Math.floor(d.hours / 24)} 天`);
+        if (d.wear >= 0 && !d.reasons.includes("wear")) parts.push(t`寿命已用 ${d.wear}%`);
+        if (d.reallocated && !d.reasons.includes("sectors")) parts.push(t`已重映射 ${d.reallocated}`);
+        if (d.crc) parts.push(t`传输错误 ${d.crc}，多为线缆问题`);
+        if (d.asleep) parts.push(t`休眠中，为上次数据`);
       }
       return noteLine("muted", parts.filter(Boolean).join(" · "), diskColor(d));
     }).join("");
@@ -2389,7 +3201,7 @@
     }
     const sel = $("f-node");
     const selected = state.selectedNodeId;
-    sel.innerHTML = '<option value="">全部主机</option>';
+    sel.innerHTML = `<option value="">${t`全部主机`}</option>`;
     for (const n of nodes) {
       const opt = document.createElement("option");
       opt.value = n.id;
@@ -2397,12 +3209,12 @@
       sel.appendChild(opt);
     }
     if (selected && !nodes.some(n => n.id === selected)) {
-      sel.add(new Option("节点已移除", selected));
+      sel.add(new Option(t`节点已移除`, selected));
     }
     sel.value = selected;
 
     if (!nodes.length) {
-      const emptyHtml = '<div class="kpi-card muted">暂无服务器节点，请点击右上角「节点与系统设置」添加第一台 Debian / Ubuntu。</div>';
+      const emptyHtml = `<div class="kpi-card muted">${t`暂无服务器节点，请点击右上角「节点与系统设置」添加第一台 Debian / Ubuntu。`}</div>`;
       if (grid._lastHtml !== emptyHtml) { grid.innerHTML = emptyHtml; grid._lastHtml = emptyHtml; }
       return;
     }
@@ -2417,51 +3229,51 @@
       const activeCls = state.selectedNodeId === n.id ? "active" : "";
       const sortCls = state.sortMode ? "sort-mode" : "";
       const highBadge = n.open_high_count > 0
-        ? `<span class="badge sev-high node-status">${n.open_high_count} 高危</span>`
-        : `<span class="muted node-status">${n.status === "online" ? "在线" : "失联"}</span>`;
-      const coverage = { ok:"覆盖正常", degraded:"监控覆盖降级", stale:"数据过期", unknown:"覆盖未知" };
-      const collectorNames = { ssh:"SSH", fim:"文件完整性", proc:"进程", network:"网络", docker:"Docker", web:"Web", firewall:"防火墙", frp:"FRP" };
+        ? `<span class="badge sev-high node-status">${esc(t`${n.open_high_count} 高危`)}</span>`
+        : `<span class="muted node-status">${n.status === "online" ? t`在线` : t`失联`}</span>`;
+      const coverage = { ok:t`覆盖正常`, degraded:t`监控覆盖降级`, stale:t`数据过期`, unknown:t`覆盖未知` };
+      const collectorNames = { ssh:"SSH", fim:t`文件完整性`, proc:t`进程`, network:t`网络`, docker:"Docker", web:"Web", firewall:t`防火墙`, frp:"FRP" };
       const reasonNames = {
-        command_timeout:"采集超时", command_failed:"命令执行失败", io_error:"日志读取异常",
-        permission_denied:"权限不足", source_missing:"日志源缺失", not_installed:"未安装",
-        not_configured:"未配置", truncated:"日志洪峰熔断", cursor_reset:"游标重置续读",
-        incomplete:"采集不完整", hash_pending:"哈希计算排队", stale:"上报超时", invalid:"状态异常",
+        command_timeout:t`采集超时`, command_failed:t`命令执行失败`, io_error:t`日志读取异常`,
+        permission_denied:t`权限不足`, source_missing:t`日志源缺失`, not_installed:t`未安装`,
+        not_configured:t`未配置`, truncated:t`日志洪峰熔断`, cursor_reset:t`游标重置续读`,
+        incomplete:t`采集不完整`, hash_pending:t`哈希计算排队`, stale:t`上报超时`, invalid:t`状态异常`,
       };
       const fmtSpan = (start, end) => {
         if (!start || !end || end <= start) return "";
         const s = Math.max(1, Math.round(end - start));
-        if (s < 60) return s + " 秒";
+        if (s < 60) return t`${s} 秒`;
         const totalMin = Math.round(s / 60);
-        if (totalMin < 60) return totalMin + " 分钟";
+        if (totalMin < 60) return t`${totalMin} 分钟`;
         const h = Math.floor(totalMin / 60), m = totalMin % 60;
-        return m ? h + " 小时 " + m + " 分钟" : h + " 小时";
+        return m ? t`${h} 小时 ${m} 分钟` : t`${h} 小时`;
       };
       const activeIssues = Object.entries(n.collector_health || {}).filter(([,v]) => v.degraded).map(([name, v]) => {
         const label = collectorNames[name] || name;
-        const reason = v.stale ? "上报超时" : (reasonNames[v.last_issue_reason || v.reason] || v.last_issue_reason || v.status);
-        const retrying = !v.stale && v.status !== "unavailable" ? "（自动重试中）" : "";
+        const reason = v.stale ? t`上报超时` : (reasonNames[v.last_issue_reason || v.reason] || v.last_issue_reason || v.status);
+        const retrying = !v.stale && v.status !== "unavailable" ? t`（自动重试中）` : "";
         return label + " · " + reason + retrying + (v.last_issue_at ? " · " + fmtTime(v.last_issue_at) : "");
       });
       const historyIssues = Object.entries(n.collector_health || {}).filter(([,v]) => !v.degraded && v.last_issue_at).map(([name, v]) => {
         const label = collectorNames[name] || name;
         const code = v.last_issue_reason || "";
-        const reason = reasonNames[code] || code || "异常";
+        const reason = reasonNames[code] || code || t`异常`;
         const span = fmtSpan(v.issue_started_at || v.last_issue_at, v.recovered_at);
         const gap = code === "cursor_reset"
-          ? "已重置游标续读，较早日志可能缺失"
+          ? t`已重置游标续读，较早日志可能缺失`
           : (code === "truncated"
-            ? "已触发日志熔断，部分记录可能缺失"
-            : "采集已恢复，期间日志完整性待核实");
+            ? t`已触发日志熔断，部分记录可能缺失`
+            : t`采集已恢复，期间日志完整性待核实`);
         return label + " · " + reason +
-          (span ? " · 持续 " + span : "") +
-          (v.recovered_at ? " · 恢复 " + fmtTime(v.recovered_at) : "") +
+          (span ? t` · 持续 ${span}` : "") +
+          (v.recovered_at ? t` · 恢复 ${fmtTime(v.recovered_at)}` : "") +
           " · " + gap;
       });
       const dotTip = n.coverage_state === "ok"
-        ? (historyIssues.length ? `监控覆盖正常（近期曾恢复：${historyIssues.join("；")}）` : "监控覆盖正常")
-        : (coverage[n.coverage_state] || "覆盖未知");
+        ? (historyIssues.length ? t`监控覆盖正常（近期曾恢复：${historyIssues.join(t`；`)}）` : t`监控覆盖正常`)
+        : (coverage[n.coverage_state] || t`覆盖未知`);
       const coverageHtml = (n.coverage_state !== "ok" || activeIssues.length)
-        ? `<div class="node-meta" style="color: var(--high)">${esc(coverage[n.coverage_state] || "覆盖未知")}${activeIssues.map(text => "<div>" + esc(text) + "</div>").join("")}</div>`
+        ? `<div class="node-meta" style="color: var(--high)">${esc(coverage[n.coverage_state] || t`覆盖未知`)}${activeIssues.map(text => "<div>" + esc(text) + "</div>").join("")}</div>`
         : "";
       const tr = n.traffic || {};
       let trafficHtml = "";
@@ -2471,8 +3283,8 @@
         const fillCls = pct >= 95 ? "crit" : (pct >= 85 ? "warn" : "");
         const rightTxt = hasQuota
           ? `${fmtBytes(tr.used_bytes)} / ${tr.quota_gb} GB (${tr.used_pct}%)`
-          : `周期 ${fmtBytes(tr.used_bytes)}`;
-        const tip = `网卡: ${tr.iface || "-"} | 方式: ${trafficModeLabel(tr.mode)} | 上行 ${fmtBytes(tr.tx_bytes)} / 下行 ${fmtBytes(tr.rx_bytes)}`;
+          : t`周期 ${fmtBytes(tr.used_bytes)}`;
+        const tip = t`网卡: ${tr.iface || "-"} | 方式: ${trafficModeLabel(tr.mode)} | 上行 ${fmtBytes(tr.tx_bytes)} / 下行 ${fmtBytes(tr.rx_bytes)}`;
         trafficHtml = `
           <div class="node-traffic" title="${esc(tip)}">
             <div class="node-traffic-row">
@@ -2480,13 +3292,13 @@
               <span>${esc(rightTxt)}</span>
             </div>
             ${hasQuota ? `<div class="traffic-track"><div class="traffic-fill ${fillCls}" style="width:${pct}%"></div></div>` : ""}
-            <div class="node-traffic-row" style="pointer-events:none">今日 ${tr.today_has_data ? (tr.today_estimated ? "约 " : "") + fmtBytes(tr.today_total_bytes) : "—"}</div>
+            <div class="node-traffic-row" style="pointer-events:none">${t`今日 ${tr.today_has_data ? (tr.today_estimated ? t`约 ` : "") + fmtBytes(tr.today_total_bytes) : "—"}`}</div>
           </div>`;
       }
       const sortBar = state.sortMode ? `
         <div class="node-sort-bar">
-          <button class="btn btn-sm" data-move-node="${esc(n.id)}" data-delta="-1" type="button" ${idx === 0 ? "disabled" : ""}>← 前移</button>
-          <button class="btn btn-sm" data-move-node="${esc(n.id)}" data-delta="1" type="button" ${idx === nodes.length - 1 ? "disabled" : ""}>后移 →</button>
+          <button class="btn btn-sm" data-move-node="${esc(n.id)}" data-delta="-1" type="button" ${idx === 0 ? "disabled" : ""}>${t`← 前移`}</button>
+          <button class="btn btn-sm" data-move-node="${esc(n.id)}" data-delta="1" type="button" ${idx === nodes.length - 1 ? "disabled" : ""}>${t`后移 →`}</button>
         </div>` : "";
       return `
         <div class="node-card ${activeCls} ${sortCls}" data-node-id="${esc(n.id)}" ${state.sortMode ? 'draggable="true"' : ""}>
@@ -2494,19 +3306,19 @@
             <div class="node-name">${state.sortMode ? '<span class="drag-handle">⋮⋮</span>' : ""}<span class="rule-code">#${esc(n.seq || "-")}</span><span class="dot ${dotCls}" title="${esc(dotTip)}"></span><span class="node-title" title="${esc(n.name)}">${esc(n.name)}</span></div>
             ${highBadge}
           </div>
-          <div class="node-meta">${esc(n.os_info || "等待首次心跳")}${n.ip ? ` · ${esc(n.ip)}` : ""}</div>
+          <div class="node-meta">${esc(n.os_info || t`等待首次心跳`)}${n.ip ? ` · ${esc(n.ip)}` : ""}</div>
           ${coverageHtml}
           ${raidHtml(n, "node-meta")}
           ${diskCardHtml(n)}
           <div class="bars">
             <div class="bar-item">CPU ${cpu}%<div class="bar-track"><div class="bar-fill" style="width:${cpu}%"></div></div></div>
-            <div class="bar-item">内存 ${mem}%<div class="bar-track"><div class="bar-fill" style="width:${mem}%"></div></div></div>
-            <div class="bar-item">磁盘 ${disk}%<div class="bar-track"><div class="bar-fill" style="width:${disk}%"></div></div></div>
+            <div class="bar-item">${t`内存 ${mem}%`}<div class="bar-track"><div class="bar-fill" style="width:${mem}%"></div></div></div>
+            <div class="bar-item">${t`磁盘 ${disk}%`}<div class="bar-track"><div class="bar-fill" style="width:${disk}%"></div></div></div>
           </div>
           ${trafficHtml}
           <div class="node-tags">
             ${renderNodeVersionBadge(n)}
-            ${visitors > 0 ? `<span class="tag" style="color:var(--accent)">服务访客 ${visitors}</span>` : ""}
+            ${visitors > 0 ? `<span class="tag" style="color:var(--accent)">${esc(t`服务访客 ${visitors}`)}</span>` : ""}
           </div>
           ${sortBar}
         </div>`;
@@ -2541,7 +3353,7 @@
     if ($("chk-all")) $("chk-all").disabled = true;
     if ($("btn-batch-resolve")) $("btn-batch-resolve").disabled = true;
     refreshAll().catch((err) => {
-      if (err && err.name !== "AbortError") showToast(err.message || "加载失败");
+      if (err && err.name !== "AbortError") showToast(err.message || t`加载失败`);
     });
   }
 
@@ -2568,15 +3380,15 @@
       }
     });
     out += `<line x1="8" y1="${h - padB}" x2="${w - 8}" y2="${h - padB}" stroke="var(--border)" stroke-width="1"/>`;
-    out += `<text x="8" y="${h - 4}" fill="var(--text-muted)" font-size="10">24h 前</text>`;
-    out += `<text x="${w - 32}" y="${h - 4}" fill="var(--text-muted)" font-size="10">现在</text>`;
+    out += `<text x="8" y="${h - 4}" fill="var(--text-muted)" font-size="10">${t`24h 前`}</text>`;
+    out += `<text x="${w - 32}" y="${h - 4}" fill="var(--text-muted)" font-size="10">${t`现在`}</text>`;
     svg.innerHTML = out;
   }
 
   function renderVisitors(list) {
     const selectedNode = state.nodes.find((n) => n.id === state.selectedNodeId);
     const scopeLabel = selectedNode ? `#${selectedNode.seq} ${selectedNode.name} · ` : "";
-    $("visitors-count").textContent = `${scopeLabel}${list.length} 活跃`;
+    $("visitors-count").textContent = t`${scopeLabel}${list.length} 活跃`;
     const box = $("visitors-list");
     if (!box._visitorDelegated && typeof box.addEventListener === "function") {
       const selectVisitor = (el) => {
@@ -2600,19 +3412,19 @@
       box._visitorDelegated = true;
     }
     if (!list.length) {
-      box.innerHTML = '<div class="muted">暂无连接 Xray / sing-box 等受控服务的活跃客户端</div>';
+      box.innerHTML = `<div class="muted">${t`暂无连接 Xray / sing-box 等受控服务的活跃客户端`}</div>`;
       return;
     }
     box.innerHTML = list.map((v) => {
       const nodePrefix = selectedNode ? "" : `${v.node_seq ? `#${esc(v.node_seq)} ` : ""}${esc(v.node_name)} · `;
       return `
       <div class="list-item${state.selectedNodeId === v.node_id ? " active" : ""}" data-visitor-node="${esc(v.node_id)}"
-           role="button" tabindex="0" style="cursor:pointer" title="点击定位到对应节点">
+           role="button" tabindex="0" style="cursor:pointer" title="${t`点击定位到对应节点`}">
         <div class="list-main">
           <div class="mono">${esc(v.ip)} <span class="tag">${esc(v.service)}</span></div>
-          <div class="muted" style="word-break:break-word">${nodePrefix}${esc(fmtGeo(v.geo) || "公网IP")}</div>
+          <div class="muted" style="word-break:break-word">${nodePrefix}${esc(fmtGeo(v.geo) || t`公网IP`)}</div>
         </div>
-        <span class="badge sev-info" style="flex-shrink:0">${v.connections} 连接</span>
+        <span class="badge sev-info" style="flex-shrink:0">${esc(t`${v.connections} 连接`)}</span>
       </div>
     `;
     }).join("");
@@ -2638,8 +3450,8 @@
           state.offset = 0;
           clearEventSelection();
           syncTopIpActive();
-          loadEvents().catch((err) => { if (err && err.name !== "AbortError") showToast(err.message || "加载失败"); });
-          showToast("已取消来源 IP 筛选");
+          loadEvents().catch((err) => { if (err && err.name !== "AbortError") showToast(err.message || t`加载失败`); });
+          showToast(t`已取消来源 IP 筛选`);
           return;
         }
         $("view-tabs").querySelectorAll("[data-view]").forEach((b) => {
@@ -2654,16 +3466,16 @@
         state.offset = 0;
         clearEventSelection();
         syncTopIpActive();
-        loadEvents().catch((err) => { if (err && err.name !== "AbortError") showToast(err.message || "加载失败"); });
+        loadEvents().catch((err) => { if (err && err.name !== "AbortError") showToast(err.message || t`加载失败`); });
         const panel = $("events-panel");
         if (panel && typeof panel.scrollIntoView === "function") {
           panel.scrollIntoView({ behavior: "smooth", block: "start" });
         }
-        showToast(`已按来源 IP 筛选: ${ip}`);
+        showToast(t`已按来源 IP 筛选: ${ip}`);
       });
     }
     if (!ips.length) {
-      const emptyHtml = '<div class="muted">24 小时内暂无事件来源 IP</div>';
+      const emptyHtml = `<div class="muted">${t`24 小时内暂无事件来源 IP`}</div>`;
       if (box._lastHtml !== emptyHtml) { box.innerHTML = emptyHtml; box._lastHtml = emptyHtml; }
       return;
     }
@@ -2675,7 +3487,7 @@
       <div class="list-item list-item-clickable" data-filter-ip="${esc(item.ip)}">
         <div class="list-main">
           <div class="mono">${esc(item.ip)}${shownRules}${extraRules}</div>
-          <div class="muted">${esc(fmtGeo(item) || "未知归属")} · 波及 ${item.node_count} 台</div>
+          <div class="muted">${esc(fmtGeo(item) || t`未知归属`)} · ${esc(t`波及 ${item.node_count} 台`)}</div>
         </div>
         <span class="badge sev-high" style="flex-shrink:0">×${item.hits}</span>
       </div>
@@ -2696,7 +3508,7 @@
     state.focus = focus;
     if (state.sortMode) {
       state.sortMode = false;
-      $("btn-sort-nodes").textContent = "调整排序";
+      $("btn-sort-nodes").textContent = t`调整排序`;
       $("btn-sort-nodes").classList.remove("btn-primary");
     }
     $("app-screen").classList.toggle("focus", focus);
@@ -2704,7 +3516,7 @@
     resetFocus();
     if (focus) {
       riskCard.tabIndex = 0;
-      riskCard.title = "查看所有待审核高危记录";
+      riskCard.title = t`查看所有待审核高危记录`;
       riskCard.setAttribute("role", "button");
     } else {
       riskCard.removeAttribute("title");
@@ -2715,13 +3527,13 @@
 
   function resetFocus() {
     $("app-screen").classList.remove("matrix");
-    $("fx-matrix").textContent = "查看节点与采集状态";
+    $("fx-matrix").textContent = t`查看节点与采集状态`;
     state.visitors = [];
     for (const id of ["fx-events","fx-visitors","fx-count","fx-services","fx-trend","fx-total"]) { $(id).textContent = ""; $(id)._last = null; }
     $("fx-node")._opts = null;
-    $("fx-node").innerHTML = '<option value="">读取中…</option>';
+    $("fx-node").innerHTML = `<option value="">${t`读取中…`}</option>`;
     $("fx-service")._opts = null;
-    $("fx-service").innerHTML = '<option value="">全部服务</option>';
+    $("fx-service").innerHTML = `<option value="">${t`全部服务`}</option>`;
     $("fx-ip").value = $("fx-q").value = "";
     $("fx-type").value = "risk";
     $("fx-prev").disabled = $("fx-next").disabled = true;
@@ -2749,15 +3561,15 @@
     if (e.src_ip && e.node_id && ["FW-402","SSH-101"].includes(e.rule_id)) {
       const nearby = page.filter(other => other.node_id === e.node_id && other.src_ip === e.src_ip &&
         Math.abs(other.ts - e.ts) <= 1800);
-      if (nearby.some(other => other.rule_id === "SSH-102")) hint = "同 IP 有 SSH 登录成功记录，需核实身份";
+      if (nearby.some(other => other.rule_id === "SSH-102")) hint = t`同 IP 有 SSH 登录成功记录，需核实身份`;
       else if (e.rule_id === "FW-402" && nearby.some(other => other.rule_id === "SSH-101"))
-        hint = "同 IP 有 SSH 认证异常记录";
+        hint = t`同 IP 有 SSH 认证异常记录`;
     }
-    const text = e.oracle_action || e.display_title || e.title || e.rule_id;
+    const text = e.oracle_action || e.display_title || (lang === "en" ? "" : e.title) || e.rule_id;
     const origin = [e.node_name || e.node_id, e.src_ip, e.rule_id].filter(Boolean).join(" · ");
     return `<button type="button" data-fx-id="${e.id}" data-risk="${e.status === "open" ? esc(e.severity) : ""}" class="fx-line fx-row">
       <span><b>${esc(text)}</b><small>${esc(origin)}</small>${hint ? `<small style="color:var(--high)">${hint}</small>` : ""}</span>
-      <span class="fx-tail"><span class="badge sev-${esc(e.severity)}">${esc(severityLabel(e.severity).split(" ")[0])} · ${esc(e.status_badge || e.status)}</span>
+      <span class="fx-tail"><span class="badge sev-${esc(e.severity)}">${esc(severityLabel(e.severity, true))} · ${esc(e.status_badge || e.status)}</span>
       <small>${esc(fmtTime(e.ts))}</small></span></button>`;
   }
 
@@ -2776,14 +3588,15 @@
       const first = rows[0], open = rows.filter(e => e.status === "open").length;
       const key = esc(JSON.stringify([first.node_id,first.ts,first.oracle_revision]));
       return `<details data-group="${key}"><summary class="fx-line fx-row"${open ? ' data-risk="high"' : ''}>
-        <span><b>疑似 Oracle 云代理维护</b><small>${esc(first.node_name || first.node_id)} · 本页 ${rows.length} 条权限请求</small><small>${esc(actions.join("、"))}</small></span>
-        <span class="fx-tail"><span class="badge ${open ? "sev-high" : "st-resolved"}">${open ? open + " 待审核" : "已全部审核"} ▾</span><small>${esc(fmtTime(first.ts))}</small></span>
-        </summary><div class="fx-foot">同批采集，可能涉及代理重启或插件初始化。未确认是同一任务，请逐条核实。</div>
+        <span><b>${t`疑似 Oracle 云代理维护`}</b><small>${esc(first.node_name || first.node_id)} · ${t`本页 ${rows.length} 条权限请求`}</small><small>${esc(actions.join(t`、`))}</small></span>
+        <span class="fx-tail"><span class="badge ${open ? "sev-high" : "st-resolved"}">${open ? t`${open} 待审核` : t`已全部审核`} ▾</span><small>${esc(fmtTime(first.ts))}</small></span>
+        </summary><div class="fx-foot">${t`同批采集，可能涉及代理重启或插件初始化。未确认是同一任务，请逐条核实。`}</div>
         ${rows.map(e => focusRow(e, events)).join("")}</details>`;
     }).join("");
   }
 
-  function updateList(box, html) {
+  function updateList(box, html, loading = false) {
+    box._loading = loading;
     if (box._last === html) return;
     const expanded = new Set([...box.querySelectorAll("details[open]")].map(el => el.dataset.group));
     box.innerHTML = html;
@@ -2798,8 +3611,8 @@
       loadEvents().catch(() => {});
       return;
     }
-    updateList($("fx-events"), focusGroups(data.events) || '<div class="fx-foot">当前筛选无记录</div>');
-    $("fx-total").textContent = total + " 条 · 第 " + (1 + Math.floor(state.offset/state.limit)) + " 页";
+    updateList($("fx-events"), focusGroups(data.events) || `<div class="fx-foot">${t`当前筛选无记录`}</div>`);
+    $("fx-total").textContent = t`${total} 条 · 第 ${1 + Math.floor(state.offset/state.limit)} 页`;
     $("fx-prev").disabled = !state.offset;
     $("fx-next").disabled = state.offset + state.limit >= total;
   }
@@ -2816,15 +3629,15 @@
     }
     const selected = state.nodes.find(n => n.id === state.selectedNodeId);
     let warning = "";
-    if (state.feeds?.summary !== "ok") warning = "监控摘要不可用，连接数待确认";
+    if (state.feeds?.summary !== "ok") warning = t`监控摘要不可用，连接数待确认`;
     else if (state.selectedNodeId) {
-      if (!selected) warning = "节点已移除，无法获取连接";
-      else if (!selected.enabled) warning = "节点已禁用，未采集连接";
-      else if (selected.status !== "online") warning = "节点失联或状态未知，连接数待确认";
-      else if (selected.collector_health?.network?.degraded) warning = "网络采集异常，连接数待确认";
+      if (!selected) warning = t`节点已移除，无法获取连接`;
+      else if (!selected.enabled) warning = t`节点已禁用，未采集连接`;
+      else if (selected.status !== "online") warning = t`节点失联或状态未知，连接数待确认`;
+      else if (selected.collector_health?.network?.degraded) warning = t`网络采集异常，连接数待确认`;
     }
     if (warning && !entries.length) {
-      $("fx-count").textContent = "连接数待确认";
+      $("fx-count").textContent = t`连接数待确认`;
       $("fx-services").textContent = "";
       updateList($("fx-visitors"), `<div class="fx-foot">${warning}</div>`);
       return;
@@ -2834,32 +3647,32 @@
     const services = new Map();
     for (const { v } of entries) services.set(v.service, (services.get(v.service) || 0) + Number(v.connections));
     $("fx-services").innerHTML = [...services].sort((a,b) => b[1]-a[1]).slice(0,3).map(([name,num]) =>
-      `<span class="fx-service" data-color="${esc(name.toLowerCase())}">${esc(name)} · ${num} 条</span>`).join("");
-    $("fx-count").innerHTML = `${ips} 个 IP · ${count} 条连接`;
+      `<span class="fx-service" data-color="${esc(name.toLowerCase())}">${esc(name)} · ${t`${num} 条`}</span>`).join("");
+    $("fx-count").textContent = t`${ips} 个 IP · ${count} 条连接`;
     updateList($("fx-visitors"), entries.map(({ v, geo }) => {
       const key = esc(JSON.stringify([v.node_id,v.ip,v.service]));
       const nodeSub = selected ? "" : `<small>${esc(v.node_name)}</small>`;
       return `<details data-group="${key}"><summary class="fx-line fx-row">
         <span><b>${esc(v.ip)} <span class="fx-service" data-color="${esc(v.service.toLowerCase())}">${esc(v.service)}</span></b>
         ${nodeSub}</span>
-        <span class="fx-tail">${esc(v.connections)} 条连接 ▾</span></summary>
-        <div class="fx-foot">${esc(geo || "归属未知")}<br>请在对应节点按时间和来源 IP 核对服务访问日志、账号与鉴权结果。</div></details>`;
-    }).join("") || '<div class="fx-foot">当前筛选未见持续连接</div>');
+        <span class="fx-tail">${t`${esc(v.connections)} 条连接`} ▾</span></summary>
+        <div class="fx-foot">${esc(geo || t`归属未知`)}<br>${t`请在对应节点按时间和来源 IP 核对服务访问日志、账号与鉴权结果。`}</div></details>`;
+    }).join("") || `<div class="fx-foot">${t`当前筛选未见持续连接`}</div>`);
   }
 
   function focusSummary(data) {
     state.visitors = data.active_service_visitors;
     const node = $("fx-node"), service = $("fx-service");
-    const opts = '<option value="">全部节点</option>' + data.nodes.map(n =>
+    const opts = `<option value="">${t`全部节点`}</option>` + data.nodes.map(n =>
       `<option value="${esc(n.id)}">${esc(n.name)}</option>`).join("");
     if (node._opts !== opts || node.options.length !== data.nodes.length + 1) { node.innerHTML = opts; node._opts = opts; }
     if (state.selectedNodeId && !data.nodes.some(n => n.id === state.selectedNodeId)) {
-      node.add(new Option("节点已移除",state.selectedNodeId));
+      node.add(new Option(t`节点已移除`,state.selectedNodeId));
     }
     node.value = state.selectedNodeId;
     const names = new Set(state.visitors.map(v => v.service).filter(Boolean));
     if (service.value) names.add(service.value);
-    const items = '<option value="">全部服务</option>' + [...names].sort().map(n =>
+    const items = `<option value="">${t`全部服务`}</option>` + [...names].sort().map(n =>
       `<option value="${esc(n)}">${esc(n)}</option>`).join("");
     if (service._opts !== items) {
       const previous = service.value;
@@ -2869,19 +3682,19 @@
     }
   }
 
-  const focusLoading = '<div class="fx-foot">读取中…</div>';
+  const focusLoading = () => `<div class="fx-foot">${t`读取中…`}</div>`;
 
   function changeFocusPage(offset = 0) {
     $("fx-prev").disabled = $("fx-next").disabled = true;
-    $("fx-total").textContent = "读取中…";
+    $("fx-total").textContent = t`读取中…`;
     state.offset = Math.max(0, offset);
     $("fx-events").scrollTop = 0;
-    updateList($("fx-events"), focusLoading);
+    updateList($("fx-events"), focusLoading(), true);
     loadEvents().catch(() => {});
   }
   $("fx-matrix").onclick = () => {
     const visible = $("app-screen").classList.toggle("matrix");
-    $("fx-matrix").textContent = visible ? "收起节点" : "查看节点与采集状态";
+    $("fx-matrix").textContent = visible ? t`收起节点` : t`查看节点与采集状态`;
     if (visible) $("nodes-grid").scrollIntoView({block:"center"});
   };
   $("fx-refresh").onclick = () => manualRefresh();
@@ -2915,7 +3728,7 @@
     const value = e.target.closest("button")?.dataset.value;
     if (!value || (value === "focus") === state.focus) return;
     setLayout(value === "focus");
-    localStorage.setItem(focusKey, value);
+    try { localStorage.setItem(focusKey, value); } catch {}
     state.offset = 0;
     clearEventSelection();
     refreshAll().catch(() => {});
@@ -2941,7 +3754,7 @@
   function renderEventPage(data) {
     if (!Array.isArray(data.events) || !Number.isSafeInteger(data.total) ||
         data.total < data.events.length || data.events.some(e => !e || !Number.isSafeInteger(e.id)))
-      throw new Error("事件数据无效");
+      throw new Error(t`事件数据无效`);
     if (state.focus) return renderFocusPage(data);
     if (state.offset && state.offset >= data.total) {
       state.offset = Math.max(0, Math.floor((data.total - 1) / state.limit)) * state.limit;
@@ -2949,17 +3762,17 @@
       return;
     }
     state.total = data.total;
-    $("ev-total-badge").textContent = `共 ${state.total} 条`;
+    $("ev-total-badge").textContent = t`共 ${state.total} 条`;
     const curPage = Math.floor(state.offset / state.limit) + 1;
     const totalPages = Math.max(1, Math.ceil(state.total / state.limit));
-    $("page-info").textContent = `第 ${curPage} / ${totalPages} 页`;
+    $("page-info").textContent = t`第 ${curPage} / ${totalPages} 页`;
     $("btn-prev").disabled = state.offset <= 0;
     $("btn-next").disabled = state.offset + state.limit >= state.total;
     renderEventsTable(data.events);
   }
 
   function presenceLabel(ev) {
-    return ({active:"风险仍在", gone:"已消失", unknown:"存在状态未知"})[ev.presence_state] || "";
+    return ({active:t`风险仍在`, gone:t`已消失`, unknown:t`存在状态未知`})[ev.presence_state] || "";
   }
 
   function renderEventsTable(events) {
@@ -2969,11 +3782,11 @@
       tbody.addEventListener("click", (e) => {
         if (e.target && e.target.closest && e.target.closest(".admin-only")) return;
         const row = e.target && e.target.closest ? e.target.closest(".ev-row") : null;
-        if (row) openDrawer(Number(row.getAttribute("data-ev-id"))).catch((err) => showToast(err.message || "加载详情失败"));
+        if (row) openDrawer(Number(row.getAttribute("data-ev-id"))).catch((err) => showToast(err.message || t`加载详情失败`));
       });
     }
     if (!events.length) {
-      const emptyHtml = '<tr><td colspan="9" class="muted" style="text-align:center;padding:24px">当前筛选条件下暂无事件</td></tr>';
+      const emptyHtml = `<tr><td colspan="9" class="muted" style="text-align:center;padding:24px">${t`当前筛选条件下暂无事件`}</td></tr>`;
       if (tbody._lastHtml !== emptyHtml) { tbody.innerHTML = emptyHtml; tbody._lastHtml = emptyHtml; }
       if ($("chk-all")) $("chk-all").disabled = false;
       syncEventSelection();
@@ -2981,8 +3794,8 @@
     }
     const html = events.map((ev) => {
       const geoTxt = fmtGeo(ev.geo);
-      const stLabel = ev.status_badge || (ev.status === "open" ? "待审核" : (ev.status === "resolved" ? "已处理" : "已忽略"));
-      const stCls = stLabel === "自动归档" ? "st-auto" : `st-${ev.status}`;
+      const stLabel = ev.status_badge || (ev.status === "open" ? t`待审核` : (ev.status === "resolved" ? t`已处理` : t`已忽略`));
+      const stCls = ev.status_code === "auto_archived" ? "st-auto" : `st-${ev.status}`;
       return `
         <tr class="ev-row" data-ev-id="${ev.id}">
           <td class="admin-only" onclick="event.stopPropagation()"><input class="ev-chk" type="checkbox" value="${ev.id}"></td>
@@ -2991,8 +3804,8 @@
           <td><span class="rule-code">${esc(ev.rule_id)}</span></td>
           <td><span class="badge sev-${esc(ev.severity)}">${esc(severityLabel(ev.severity))}</span></td>
           <td>
-            <div style="font-weight:500">${esc(ev.display_title || ev.title)}</div>
-            <div class="muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ev.display_summary || ev.summary)}</div>
+            <div style="font-weight:500">${esc(ev.display_title || (lang === "en" ? ev.rule_id : ev.title))}</div>
+            <div class="muted" style="max-width:340px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(ev.display_summary || (lang === "en" ? t`详情请查看原始记录。` : ev.summary))}</div>
           </td>
           <td>
             <div class="mono">${esc(ev.src_ip || "-")}</div>
@@ -3012,8 +3825,9 @@
     syncEventSelection();
   }
 
-  function severityLabel(level) {
-    const name = {critical:"严重",high:"高风险",medium:"中风险",info:"信息"}[level];
+  function severityLabel(level, compact = false) {
+    const name = {critical:t`严重`,high:t`高风险`,medium:t`中风险`,info:t`信息`}[level];
+    if (compact || lang === "en") return name || level;
     return name ? name + " (" + level.toUpperCase() + ")" : level;
   }
 
@@ -3023,14 +3837,14 @@
     const lines = [];
     if (clues) {
       for (const row of clues.events) {
-        const end = row.last_ts === row.first_ts ? "" : " 至 " + fmtTime(row.last_ts);
+        const end = row.last_ts === row.first_ts ? "" : t` 至 ${fmtTime(row.last_ts)}`;
         lines.push(row.name + " × " + row.count + " · " + fmtTime(row.first_ts) + end);
       }
-      if (!lines.length) lines.push("未查到该 IP 的其他事件。");
+      if (!lines.length) lines.push(t`未查到该 IP 的其他事件。`);
       for (const gap of clues.gaps) {
-        lines.push("同节点采集缺口 · " + (gap.target || "日志源未知") + " · " + fmtTime(gap.ts));
+        lines.push(t`同节点采集缺口 · ${gap.target || t`日志源未知`} · ${fmtTime(gap.ts)}`);
       }
-      if (clues.degraded.length) lines.push("事发时采集异常 · " + clues.degraded.join("、"));
+      if (clues.degraded.length) lines.push(t`事发时采集异常 · ${clues.degraded.join(t`、`)}`);
     }
     $("d-clues").textContent = lines.join("\n");
   }
@@ -3051,15 +3865,16 @@
     const ev = data.event;
     state.currentEvent = ev;
     $("d-rule").textContent = ev.rule_id;
-    $("d-title").textContent = ev.display_title || ev.title;
+    const englishView = lang === "en";
+    $("d-title").textContent = ev.display_title || (englishView ? ev.rule_id : ev.title);
     $("d-node").textContent = `${ev.node_name || ev.node_id} (${ev.node_id})`;
     $("d-time").textContent = fmtTime(ev.ts);
     const corrBadge = (ev.raw && ev.raw.correlated_brute_force)
-      ? ' <span class="badge sev-critical">同源爆破后登录</span>' : "";
+      ? ` <span class="badge sev-critical">${t`同源爆破后登录`}</span>` : "";
     const attackBadge = (ev.raw && ev.raw.cross_node_attack)
-      ? ' <span class="badge sev-critical">曾攻击其他服务器</span>' : "";
+      ? ` <span class="badge sev-critical">${t`曾攻击其他服务器`}</span>` : "";
     $("d-sev").innerHTML = `<span class="badge sev-${esc(ev.severity)}">${esc(severityLabel(ev.severity))}</span>${corrBadge}${attackBadge}`;
-    $("d-status").textContent = ev.status_badge || (ev.status === "open" ? "待审核" : (ev.status === "resolved" ? "已处理" : "已忽略"));
+    $("d-status").textContent = ev.status_badge || (ev.status === "open" ? t`待审核` : (ev.status === "resolved" ? t`已处理` : t`已忽略`));
     if (ev.src_ip && !(ev.geo && ev.geo.is_private)) {
       const ipEnc = encodeURIComponent(ev.src_ip);
       $("d-ip").innerHTML = `${esc(ev.src_ip)} <span class="muted" style="margin-left:6px">` +
@@ -3071,14 +3886,15 @@
     }
     $("d-geo").textContent = fmtGeo(ev.geo) || "-";
     $("d-target").textContent = ev.target || "-";
-    $("d-summary").textContent = ev.display_summary || ev.summary || "-";
+    $("d-summary").textContent = ev.display_summary || (englishView ? t`详情请查看原始记录。` : ev.summary) || "-";
     if (presenceLabel(ev)) $("d-status").textContent += " · " + presenceLabel(ev);
-    $("d-reason").textContent = (ev.status_reason || "-") + (ev.reviewed_at ? `（审核时间 ${fmtTime(ev.reviewed_at)}）` : "");
+    $("d-reason").textContent = (ev.status_reason || "-") + (ev.reviewed_at ? t`（审核时间 ${fmtTime(ev.reviewed_at)}）` : "");
     $("d-raw").textContent = JSON.stringify({
-      首次观测: fmtTime(ev.first_seen_at), 首次证据: ev.first_raw, 最近证据: ev.raw,
-      审核时间: fmtTime(ev.reviewed_at),
-      ...(ev.instance_count ? {独立实例数: ev.instance_count, 样本已截断: ev.instances_truncated,
-        最近实例: ev.instance_samples} : {})
+      ...(englishView ? {title:ev.title, summary:ev.summary} : {}),
+      [t`首次观测`]: fmtTime(ev.first_seen_at), [t`首次证据`]: ev.first_raw, [t`最近证据`]: ev.raw,
+      [t`审核时间`]: fmtTime(ev.reviewed_at),
+      ...(ev.instance_count ? {[t`独立实例数`]: ev.instance_count, [t`样本已截断`]: ev.instances_truncated,
+        [t`最近实例`]: ev.instance_samples} : {})
     }, null, 2);
 
     $("d-steps").innerHTML = (ev.action_steps || []).map(step => "<li>" + esc(step) + "</li>").join("");
@@ -3090,9 +3906,9 @@
     if (cmds.length) {
       const firstChange = cmds.findIndex(c => c.kind === "mutation");
       cmdsBox.innerHTML = cmds.map((c, i) => `
-        ${i === firstChange ? '<strong>封禁参考 · 执行前复核来源和管理 IP，避免误封。只选适用的一条。</strong>' : ""}
+        ${i === firstChange ? `<strong>${t`封禁参考 · 执行前复核来源和管理 IP，避免误封。只选适用的一条。`}</strong>` : ""}
         <div class="cmd-card">
-          <div class="cmd-top"><span>${esc(c.label)}</span><button class="btn btn-sm" data-copy-idx="${i}" type="button">复制</button></div>
+          <div class="cmd-top"><span>${esc(c.label)}</span><button class="btn btn-sm" data-copy-idx="${i}" type="button">${t`复制`}</button></div>
           <div class="cmd-line">${esc(c.command)}</div>
         </div>
       `).join("");
@@ -3100,7 +3916,7 @@
         btn.addEventListener("click", async () => {
           const cmd = cmds[Number(btn.getAttribute("data-copy-idx"))].command;
           await navigator.clipboard.writeText(cmd);
-          showToast("已复制到剪贴板");
+          showToast(t`已复制到剪贴板`);
         });
       });
     }
@@ -3123,10 +3939,10 @@
       if (ver === drawerVersion && state.currentEvent && state.currentEvent.id === evId) {
         closeDrawer();
       }
-      showToast("仅更新审核记录，未更改服务器");
+      showToast(t`仅更新审核记录，未更改服务器`);
       await refreshAll();
     } catch (err) {
-      if (err && err.name !== "AbortError") showToast(err.message || "操作失败");
+      if (err && err.name !== "AbortError") showToast(err.message || t`操作失败`);
     } finally {
       drawerBusy = false;
       btns.forEach((b) => { b.disabled = false; });
@@ -3161,14 +3977,14 @@
       if (needsSync) scheduleRefresh();
       needsSync = true;
       $("sse-dot").className = "dot dot-ok";
-      $("sse-text").textContent = "实时";
+      $("sse-text").textContent = t`实时`;
     };
     es.onerror = () => {
       if (state.sse !== es) return;
       if (state.isGuest) state.checkGuest();
       needsSync = true;
       $("sse-dot").className = "dot dot-warn";
-      $("sse-text").textContent = "重连中";
+      $("sse-text").textContent = t`重连中`;
     };
     es.addEventListener("event", (e) => {
       if (state.sse !== es) return;
@@ -3179,6 +3995,7 @@
           if (state.sound) beepAlert();
           if (state.notifyPerm && "Notification" in window && Notification.permission === "granted") {
             new Notification(`[SecWatch ${ev.severity.toUpperCase()}] ${ev.title}`, {
+              lang,
               body: `${ev.node_name || ev.node_id} · ${ev.src_ip || ""} · ${ev.summary}`,
             });
           }
@@ -3306,7 +4123,7 @@
     try {
       await switchModalTab(targetTab, gapKeys);
     } catch (err) {
-      if (err) showToast(err.message || "加载失败");
+      if (err) showToast(err.message || t`加载失败`);
     }
   }
 
@@ -3321,30 +4138,30 @@
     const box = $("nodes-manage-list");
     if (!list.length) {
       parkTrafficBox(true);
-      box.innerHTML = '<div class="muted">暂无节点</div>';
+      box.innerHTML = `<div class="muted">${t`暂无节点`}</div>`;
       return;
     }
     box.innerHTML = list.map((n, idx) => `
       <div class="list-item node-manage-item" draggable="true" data-node-id="${esc(n.id)}">
         <div class="list-main">
           <div class="node-manage-title-row">
-            <span class="drag-handle" title="拖拽调整顺序">⋮⋮</span>
+            <span class="drag-handle" title="${t`拖拽调整顺序`}">⋮⋮</span>
             <span class="rule-code">#${esc(n.seq || "-")}</span>
             <span class="node-manage-name" title="${esc(n.name)}">${esc(n.name)}</span>
           </div>
           <div class="node-manage-sub">
             <span class="mono">${esc(n.id)}</span>
             ${renderNodeVersionBadge(n)}
-            <span>状态: ${n.status}${n.ip ? ` · IP: ${esc(n.ip)}` : " · 公网 IP 已隐藏"}</span>
+            <span>${t`状态: ${esc(n.status)}`}${n.ip ? ` · IP: ${esc(n.ip)}` : t` · 公网 IP 已隐藏`}</span>
           </div>
         </div>
         <div class="list-actions">
-          <button class="btn btn-sm" data-m-move="${esc(n.id)}" data-delta="-1" type="button" ${idx === 0 ? "disabled" : ""} title="上移">↑</button>
-          <button class="btn btn-sm" data-m-move="${esc(n.id)}" data-delta="1" type="button" ${idx === list.length - 1 ? "disabled" : ""} title="下移">↓</button>
-          <button class="btn btn-sm" data-traffic-node="${esc(n.id)}" type="button">流量</button>
-          <button class="btn btn-sm" data-rotate="${esc(n.id)}" data-name="${esc(n.name)}" type="button">轮换Token</button>
-          <button class="btn btn-sm" data-toggle="${esc(n.id)}" data-en="${n.enabled ? "0" : "1"}" data-name="${esc(n.name)}" type="button">${n.enabled ? "禁用" : "启用"}</button>
-          <button class="btn btn-sm btn-danger" data-del-node="${esc(n.id)}" data-name="${esc(n.name)}" type="button">删除</button>
+          <button class="btn btn-sm" data-m-move="${esc(n.id)}" data-delta="-1" type="button" ${idx === 0 ? "disabled" : ""} title="${t`上移`}">↑</button>
+          <button class="btn btn-sm" data-m-move="${esc(n.id)}" data-delta="1" type="button" ${idx === list.length - 1 ? "disabled" : ""} title="${t`下移`}">↓</button>
+          <button class="btn btn-sm" data-traffic-node="${esc(n.id)}" type="button">${t`流量`}</button>
+          <button class="btn btn-sm" data-rotate="${esc(n.id)}" data-name="${esc(n.name)}" type="button">${t`轮换Token`}</button>
+          <button class="btn btn-sm" data-toggle="${esc(n.id)}" data-en="${n.enabled ? "0" : "1"}" data-name="${esc(n.name)}" type="button">${n.enabled ? t`禁用` : t`启用`}</button>
+          <button class="btn btn-sm btn-danger" data-del-node="${esc(n.id)}" data-name="${esc(n.name)}" type="button">${t`删除`}</button>
         </div>
       </div>
     `).join("");
@@ -3368,8 +4185,8 @@
         if (!node) return;
         const tr = node.traffic || {};
         $("nt-node-id").value = node.id;
-        $("nt-title").textContent = `流量配额设置 · #${node.seq || "-"} ${node.name}`;
-        $("nt-stat").textContent = `${tr.iface || "-"} · ↑ ${fmtBytes(tr.tx_bytes)} / ↓ ${fmtBytes(tr.rx_bytes)} · 已用 ${fmtBytes(tr.used_bytes)}`;
+        $("nt-title").textContent = t`流量配额设置 · #${node.seq || "-"} ${node.name}`;
+        $("nt-stat").textContent = t`${tr.iface || "-"} · ↑ ${fmtBytes(tr.tx_bytes)} / ↓ ${fmtBytes(tr.rx_bytes)} · 已用 ${fmtBytes(tr.used_bytes)}`;
         $("nt-quota").value = String(tr.quota_gb || 0);
         $("nt-mode").value = tr.mode || "both";
         $("nt-reset-day").value = String(tr.reset_day || 1);
@@ -3386,7 +4203,7 @@
       b.addEventListener("click", async () => {
         const nid = b.getAttribute("data-rotate");
         const name = b.getAttribute("data-name") || nid;
-        if (!window.confirm(`确认轮换节点「${name}」的密钥？旧密钥将立即失效，需在目标服务器更新配置。`)) return;
+        if (!window.confirm(t`确认轮换节点「${name}」的密钥？旧密钥将立即失效，需在目标服务器更新配置。`)) return;
         const res = await api(`/api/nodes/${nid}/rotate-token`, { method: "POST" });
         showInstallCmd(nid, name, res.token, res.last_seen_at);
       });
@@ -3396,7 +4213,7 @@
         const nid = b.getAttribute("data-toggle");
         const name = b.getAttribute("data-name") || nid;
         const nextEnabled = b.getAttribute("data-en") === "1";
-        if (!window.confirm(`确认${nextEnabled ? "启用" : "禁用"}节点「${name}」？`)) return;
+        if (!window.confirm(nextEnabled ? t`确认启用节点「${name}」？` : t`确认禁用节点「${name}」？`)) return;
         await api(`/api/nodes/${nid}`, {
           method: "PATCH",
           body: JSON.stringify({ enabled: nextEnabled }),
@@ -3409,7 +4226,7 @@
       b.addEventListener("click", async () => {
         const nid = b.getAttribute("data-del-node");
         const name = b.getAttribute("data-name") || nid;
-        if (!window.confirm(`确认删除节点「${name}」？删除后节点配置不可恢复。`)) return;
+        if (!window.confirm(t`确认删除节点「${name}」？删除后节点配置不可恢复。`)) return;
         await api(`/api/nodes/${nid}`, { method: "DELETE" });
         await loadNodesManage();
         await loadSummary();
@@ -3448,7 +4265,7 @@
     const rules = data.rules || [];
     const box = $("wl-list");
     if (!rules.length) {
-      box.innerHTML = '<div class="muted">暂无白名单规则</div>';
+      box.innerHTML = `<div class="muted">${t`暂无白名单规则`}</div>`;
       return;
     }
     box.innerHTML = rules.map((r) => `
@@ -3457,10 +4274,10 @@
           <span class="mono">${esc(r.src_ip_or_cidr || "*")}</span>
           ${r.rule_id ? `<span class="rule-code">${esc(r.rule_id)}</span>` : ""}
           ${r.keyword ? `<span class="tag">${esc(r.keyword)}</span>` : ""}
-          <span class="tag">${r.action === "ignore" ? "忽略" : "降级INFO"}</span>
+          <span class="tag">${r.action === "ignore" ? t`忽略` : t`降级INFO`}</span>
           <div class="muted">${esc(r.note || "")}</div>
         </div>
-        <button class="btn btn-sm btn-danger" style="flex-shrink:0" data-del-wl="${r.id}" type="button">删除</button>
+        <button class="btn btn-sm btn-danger" style="flex-shrink:0" data-del-wl="${r.id}" type="button">${t`删除`}</button>
       </div>
     `).join("");
     box.querySelectorAll("[data-del-wl]").forEach((b) => {
@@ -3476,27 +4293,27 @@
     const data = await api("/api/settings/notifications");
     const polling = data.telegram_polling || {};
     const pollingLabel = {
-      idle: "等待轮询",
-      disabled: "未启用或尚未配置",
-      ok: "连接正常",
-      conflict: "HTTP 409，检查是否有其他实例或已配置 Telegram webhook",
-      error: "轮询或处理失败，正在重试",
-    }[polling.status] || "等待轮询";
-    $("n-tg-polling").textContent = "Telegram 轮询 · " + pollingLabel;
+      idle: t`等待轮询`,
+      disabled: t`未启用或尚未配置`,
+      ok: t`连接正常`,
+      conflict: t`HTTP 409，检查是否有其他实例或已配置 Telegram webhook`,
+      error: t`轮询或处理失败，正在重试`,
+    }[polling.status] || t`等待轮询`;
+    $("n-tg-polling").textContent = t`Telegram 轮询 · ${pollingLabel}`;
     const lastDelivery = data.last_delivery || {};
     $("notify-last-result").textContent = lastDelivery.at
-      ? "最近投递 · " + fmtTime(lastDelivery.at) + " · " + Object.entries(lastDelivery.channels)
-          .map(([channel, status]) => `${channel} ${status === "ok" ? "成功" : "失败 (" + status + ")"}`).join(" / ")
+      ? t`最近投递 · ${fmtTime(lastDelivery.at)} · ` + Object.entries(lastDelivery.channels)
+          .map(([channel, status]) => `${channel} ${status === "ok" ? t`成功` : t`失败 (${status})`}`).join(" / ")
       : "";
     if (!force && notifyFormDirty) return;
     $("n-tg-token").value = data.has_telegram_token ? "__KEEP__" : "";
-    $("n-tg-hint").textContent = data.has_telegram_token ? `当前已配置 (${data.telegram_bot_token_masked})` : "未配置";
+    $("n-tg-hint").textContent = data.has_telegram_token ? t`当前已配置 (${data.telegram_bot_token_masked})` : t`未配置`;
     $("n-tg-chat").value = data.telegram_chat_id || "";
     $("n-tg-interactive").checked = data.telegram_interactive;
     $("n-tg-group-actions").checked = data.telegram_group_actions;
     $("n-tg-users").value = data.telegram_allowed_user_ids || "";
     $("n-webhook").value = data.has_webhook_url ? "__KEEP__" : "";
-    $("n-webhook-hint").textContent = data.has_webhook_url ? `当前已配置 (${data.webhook_url_masked})` : "未配置";
+    $("n-webhook-hint").textContent = data.has_webhook_url ? t`当前已配置 (${data.webhook_url_masked})` : t`未配置`;
     $("n-cooldown").value = String(data.notify_cooldown_seconds ?? 300);
     $("n-notify-recovery").checked = data.notify_recovery !== false;
     notifyFormDirty = false;
@@ -3528,15 +4345,15 @@
     if (rev !== guestRevision) return;
     $("guest-list").innerHTML = data.accounts.map(g => {
       const expired = g.expires_at <= data.now;
-      const state = !g.enabled ? "已禁用" : expired ? "已过期" : "正常";
+      const status = !g.enabled ? t`已禁用` : expired ? t`已过期` : lang === "en" ? "Active" : t`正常`;
       const remaining = Math.ceil((g.expires_at-data.now)/60);
       const action = (key,label) => `<button type="button" class="btn btn-sm ${key==="delete"?"btn-danger":""}" data-guest-action="${key}" data-id="${g.id}">${label}</button>`;
-      return `<div class="guest-line"><div><b>${esc(g.username)}</b> <span class="badge ${state==="正常"?"st-resolved":"st-ignored"}">${state}</span>
-        <div class="muted">${expired?"已于":"到期 "}${fmtTime(g.expires_at)}${expired?" 过期":" · 剩余 "+Math.floor(remaining/60)+" 小时 "+remaining%60+" 分钟"}</div>
-        <div class="muted">${esc(g.note)}</div></div><div>${action("extend",expired?"续期":"延期")} ${g.enabled?action("disable","禁用"):action("enable","启用")} ${action("delete","删除")}</div></div>`;
-    }).join("") || '<p class="muted">暂无体验账号</p>';
-    const actions={create:"创建",disable:"禁用",enable:"启用",extend:"延期",delete:"删除",login:"登录"};
-    $("guest-audit").innerHTML = data.audit.map(a=>`<div>${fmtTime(a.ts)} · ${esc(a.actor)} · ${actions[a.action]} ${esc(a.target)} · ${esc(a.ip)}</div>`).join("") || "暂无记录";
+      return `<div class="guest-line"><div><b>${esc(g.username)}</b> <span class="badge ${g.enabled && !expired?"st-resolved":"st-ignored"}">${status}</span>
+        <div class="muted">${expired ? t`已于${fmtTime(g.expires_at)} 过期` : t`到期 ${fmtTime(g.expires_at)} · 剩余 ${Math.floor(remaining/60)} 小时 ${remaining%60} 分钟`}</div>
+        <div class="muted">${esc(g.note)}</div></div><div>${action("extend",expired?t`续期`:t`延期`)} ${g.enabled?action("disable",t`禁用`):action("enable",t`启用`)} ${action("delete",t`删除`)}</div></div>`;
+    }).join("") || `<p class="muted">${t`暂无体验账号`}</p>`;
+    const actions={create:t`创建`,disable:t`禁用`,enable:t`启用`,extend:t`延期`,delete:t`删除`,login:t`登录`};
+    $("guest-audit").innerHTML = data.audit.map(a=>`<div>${fmtTime(a.ts)} · ${esc(a.actor)} · ${actions[a.action]} ${esc(a.target)} · ${esc(a.ip)}</div>`).join("") || t`暂无记录`;
   }
   $("guest-add").onclick = () => {clearGuestForm();$("guest-form").classList.remove("hidden");$("guest-name").focus()};
   $("guest-dismiss").onclick = $("guest-cancel").onclick = clearGuestForm;
@@ -3552,11 +4369,11 @@
       if(body.action==="create"){
         clearGuestForm();
         if (data.generated_password && !$("modal-backdrop").classList.contains("hidden")) {
-          $("guest-result").querySelector("span").textContent = body.username+" 的密码仅显示一次，请保存好 "+data.generated_password;
+          $("guest-result").querySelector("span").textContent = t`${body.username} 的密码仅显示一次，请保存好 ${data.generated_password}`;
           $("guest-result").classList.remove("hidden");
         }
       }
-      showToast("体验账号已更新");
+      showToast(t`体验账号已更新`);
       await loadGuests();
     } catch(err) {showToast(err.message)} finally {button.disabled=false}
   }
@@ -3572,10 +4389,13 @@
     const body={action:b.dataset.guestAction,id:Number(b.dataset.id)};
     const name=b.closest(".guest-line").querySelector("b").textContent;
     if(body.action==="extend"){
-      const hours=prompt("为 "+name+" 增加多少小时？过期账号从现在起算，禁用状态保持不变。","24");
+      const hours=prompt(t`为 ${name} 增加多少小时？过期账号从现在起算，禁用状态保持不变。`,"24");
       if(hours===null)return;
       body.hours=Number(hours);
-    } else if(!confirm("确认"+b.textContent+"体验账号 "+name+"？"))return;
+    } else {
+      const question = { enable: t`确认启用体验账号 ${name}？`, disable: t`确认禁用体验账号 ${name}？`, delete: t`确认删除体验账号 ${name}？` };
+      if (!confirm(question[body.action])) return;
+    }
     clearGuestForm();
     guestChange(b,body);
   };
@@ -3587,7 +4407,7 @@
       api("/api/auth/login-history"),
     ]);
     const enabled = Boolean(st.enabled);
-    $("twofa-badge").textContent = enabled ? "已开启" : "未开启";
+    $("twofa-badge").textContent = enabled ? t`已开启` : t`未开启`;
     $("twofa-badge").className = `badge ${enabled ? "st-resolved" : "st-ignored"}`;
     $("twofa-off-box").classList.toggle("hidden", enabled);
     $("twofa-on-box").classList.toggle("hidden", !enabled);
@@ -3599,16 +4419,16 @@
     const rows = hist.history || [];
     const box = $("login-history-list");
     if (!rows.length) {
-      box.innerHTML = '<div class="muted">暂无登录记录</div>';
+      box.innerHTML = `<div class="muted">${t`暂无登录记录`}</div>`;
       return;
     }
     box.innerHTML = rows.map((h) => `
       <div class="list-item">
         <div>
-          <span class="badge ${h.success ? "st-resolved" : "sev-high"}">${h.success ? "成功" : "失败"}</span>
+          <span class="badge ${h.success ? "st-resolved" : "sev-high"}">${h.success ? t`成功` : t`失败`}</span>
           <span class="mono" style="margin-left:6px">${esc(h.ip)}</span>
           <span class="muted">${h.geo ? ` · ${esc(fmtGeo(h.geo))}` : ""}</span>
-          <div class="muted">${fmtTime(h.ts)} · 账号: ${esc(h.username || "-")}${h.reason && h.reason !== "ok" ? ` · 原因: ${esc(h.reason)}` : ""}</div>
+          <div class="muted">${fmtTime(h.ts)} · ${t`账号: ${esc(h.username || "-")}`}${h.reason && h.reason !== "ok" ? t` · 原因: ${esc(h.reason)}` : ""}</div>
         </div>
         <div class="muted" style="max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(h.user_agent || "-")}</div>
       </div>
@@ -3648,12 +4468,8 @@
       $("login-recovery").value = "";
       $("login-totp-wrap").classList.remove("hidden");
       $("login-recovery-wrap").classList.add("hidden");
-      if (res && res.guest) { location.replace("/"); return; }
-      if (res && res.via_recovery) {
-        showRecoveryRebind();
-      } else {
-        await showApp();
-      }
+      if (res.guest) { location.replace("/"); return; }
+      await resumeSession();
     } catch (err) {
       if (err.totpRequired && $("login-recovery-wrap").classList.contains("hidden")) {
         $("login-totp-wrap").classList.remove("hidden");
@@ -3698,7 +4514,7 @@
     $("btn-sound").setAttribute("aria-checked", String(Boolean(state.sound)));
   });
   $("btn-notify-perm").addEventListener("click", async () => {
-    if (!("Notification" in window)) { showToast("当前浏览器不支持桌面通知"); return; }
+    if (!("Notification" in window)) { showToast(t`当前浏览器不支持桌面通知`); return; }
     if (Notification.permission !== "granted") {
       await Notification.requestPermission();
     }
@@ -3709,7 +4525,7 @@
   $("btn-sort-nodes").addEventListener("click", () => {
     if (state.savingNodeOrder) return;
     state.sortMode = !state.sortMode;
-    $("btn-sort-nodes").textContent = state.sortMode ? "完成排序" : "调整排序";
+    $("btn-sort-nodes").textContent = state.sortMode ? t`完成排序` : t`调整排序`;
     $("btn-sort-nodes").classList.toggle("btn-primary", state.sortMode);
     renderNodes(state.nodes);
   });
@@ -3755,7 +4571,7 @@
       clearEventSelection();
       if (!document.hidden) state.suspended = false;
       loadEvents().catch((err) => {
-        if (err && err.name !== "AbortError") showToast(err.message || "事件加载失败，请重试");
+        if (err && err.name !== "AbortError") showToast(err.message || t`事件加载失败，请重试`);
       });
     });
   });
@@ -3790,7 +4606,7 @@
       clearEventSelection();
       if (!document.hidden) state.suspended = false;
       loadEvents().catch((err) => {
-        if (err && err.name !== "AbortError") showToast(err.message || "事件加载失败，请重试");
+        if (err && err.name !== "AbortError") showToast(err.message || t`事件加载失败，请重试`);
       });
     });
   });
@@ -3810,7 +4626,7 @@
     $("btn-next").disabled = true;
     state.offset = Math.max(0, state.offset - state.limit);
     loadEvents().catch((err) => {
-      if (err && err.name !== "AbortError") showToast(err.message || "翻页失败，请重试");
+      if (err && err.name !== "AbortError") showToast(err.message || t`翻页失败，请重试`);
       $("btn-prev").disabled = state.offset <= 0;
       $("btn-next").disabled = state.offset + state.limit >= (state.total || 0);
     });
@@ -3820,7 +4636,7 @@
     $("btn-next").disabled = true;
     state.offset += state.limit;
     loadEvents().catch((err) => {
-      if (err && err.name !== "AbortError") showToast(err.message || "翻页失败，请重试");
+      if (err && err.name !== "AbortError") showToast(err.message || t`翻页失败，请重试`);
       $("btn-prev").disabled = state.offset <= 0;
       $("btn-next").disabled = state.offset + state.limit >= (state.total || 0);
     });
@@ -3833,7 +4649,7 @@
     $("chk-all").checked = checked > 0 && checked === boxes.length;
     $("chk-all").indeterminate = checked > 0 && checked < boxes.length;
     const count = state.selectedEventIds.size;
-    $("btn-batch-resolve").textContent = count ? `批量标记已处理（${count}）` : "批量标记已处理";
+    $("btn-batch-resolve").textContent = count ? t`批量标记已处理（${count}）` : t`批量标记已处理`;
     $("btn-batch-resolve").disabled = state.batchSaving || !count;
     $("btn-clear-selection").classList.toggle("hidden", !count);
   }
@@ -3880,7 +4696,7 @@
         skipped += Number(res.skipped || 0);
         for (const id of batch) state.selectedEventIds.delete(id);
       }
-      showToast(skipped > 0 ? `已标记 ${updated} 条为已处理，跳过 ${skipped} 条已变更记录` : `已标记 ${updated} 条为已处理`);
+      showToast(skipped > 0 ? t`已标记 ${updated} 条为已处理，跳过 ${skipped} 条已变更记录` : t`已标记 ${updated} 条为已处理`);
     } catch (err) {
       showToast(err.message);
     } finally {
@@ -3895,8 +4711,8 @@
     const ids = [...$("fx-events").querySelectorAll('[data-fx-id][data-risk]:not([data-risk=""])')]
       .map((el) => Number(el.dataset.fxId))
       .filter((id) => Number.isSafeInteger(id) && id > 0);
-    if (!ids.length) { showToast("本页暂无待审核事件"); return; }
-    if (!window.confirm(`确认将本页 ${ids.length} 条待审核事件批量标记为已处理？`)) return;
+    if (!ids.length) { showToast(t`本页暂无待审核事件`); return; }
+    if (!window.confirm(t`确认将本页 ${ids.length} 条待审核事件批量标记为已处理？`)) return;
     state.batchSaving = true;
     $("fx-batch-resolve").disabled = true;
     try {
@@ -3906,7 +4722,7 @@
       });
       const updated = Number(res.updated || 0);
       const skipped = Number(res.skipped || 0);
-      showToast(skipped > 0 ? `已标记 ${updated} 条为已处理，跳过 ${skipped} 条已变更记录` : `已标记 ${updated} 条为已处理`);
+      showToast(skipped > 0 ? t`已标记 ${updated} 条为已处理，跳过 ${skipped} 条已变更记录` : t`已标记 ${updated} 条为已处理`);
     } catch (err) {
       showToast(err.message);
     } finally {
@@ -3926,14 +4742,14 @@
   $("d-btn-whitelist").addEventListener("click", async () => {
     const ev = state.currentEvent;
     if (!ev || !ev.can_whitelist) return;
-    const scopeName = ev.node_name || ev.node_id || "当前节点";
-    if (!window.confirm(`确认仅在节点「${scopeName}」的规则 ${ev.rule_id} 下加白 IP ${ev.src_ip}，并忽略此事件？`)) return;
+    const scopeName = ev.node_name || ev.node_id || t`当前节点`;
+    if (!window.confirm(t`确认仅在节点「${scopeName}」的规则 ${ev.rule_id} 下加白 IP ${ev.src_ip}，并忽略此事件？`)) return;
     const btn = $("d-btn-whitelist");
     btn.disabled = true;
     try {
       await api(`/api/events/${ev.id}/whitelist`, { method: "POST" });
       if (state.currentEvent && state.currentEvent.id === ev.id) closeDrawer();
-      showToast(`已为 ${scopeName} (${ev.rule_id}) 加白 ${ev.src_ip}`);
+      showToast(t`已为 ${scopeName} (${ev.rule_id}) 加白 ${ev.src_ip}`);
       await refreshAll();
     } catch (err) {
       showToast(err.message);
@@ -3943,7 +4759,7 @@
   });
 
   $("btn-manage").addEventListener("click", () => {
-    openManageModal().catch((err) => showToast(err.message || "加载失败"));
+    openManageModal().catch((err) => showToast(err.message || t`加载失败`));
   });
   $("btn-gap-entry").addEventListener("click", () => {
     openManageModal("diag", state.unviewedGapKeys.slice()).catch((err) => showToast(err.message));
@@ -3951,13 +4767,13 @@
   $("btn-backlog").addEventListener("click", async () => {
     const info = state.backlog;
     if (!info || !info.stale) return;
-    if (!window.confirm(`确认将 ${info.stale} 条超过 ${info.days} 天的未处理高危告警标记为已处理？\n\n标记后约 1 小时内会被自动删除，无法恢复。仍在持续的异常不受影响。`)) return;
+    if (!window.confirm(t`确认将 ${info.stale} 条超过 ${info.days} 天的未处理高危告警标记为已处理？\n\n标记后约 1 小时内会被自动删除，无法恢复。仍在持续的异常不受影响。`)) return;
     $("btn-backlog").disabled = true;
     try {
       const res = await api("/api/events/resolve-stale", { method: "POST" });
-      showToast(`已标记 ${Number(res.updated || 0)} 条为已处理`);
+      showToast(t`已标记 ${Number(res.updated || 0)} 条为已处理`);
     } catch (err) {
-      showToast(err.message || "操作失败");
+      showToast(err.message || t`操作失败`);
     } finally {
       $("btn-backlog").disabled = false;
       scheduleRefresh();
@@ -3969,13 +4785,14 @@
     const diagBox = $("diag-matrix");
     if (diagBox.requestId) {
       diagBox.requestId = null;
-      if (diagBox.textContent.trim() === "读取中…") diagBox.innerHTML = "";
+      if (diagBox.loading) diagBox.innerHTML = "";
     }
     $("modal-backdrop").classList.add("hidden");
+    reloadForLanguage();
   });
   $("modal-backdrop").querySelectorAll(".tab-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
-      switchModalTab(btn.getAttribute("data-tab")).catch((err) => showToast(err.message || "加载失败"));
+      switchModalTab(btn.getAttribute("data-tab")).catch((err) => showToast(err.message || t`加载失败`));
     });
   });
 
@@ -4007,7 +4824,7 @@
   });
   $("btn-copy-2fa-secret").addEventListener("click", async () => {
     await navigator.clipboard.writeText($("twofa-secret-txt").textContent);
-    showToast("2FA 密钥已复制");
+    showToast(t`2FA 密钥已复制`);
   });
   $("form-2fa-enable").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -4030,11 +4847,11 @@
         stopPolling();
         showRecoveryCodes(res.recovery_codes, () => {
           showLogin();
-          showToast("两步验证已开启，请等待下一组动态码再登录");
+          showToast(t`两步验证已开启，请等待下一组动态码再登录`);
         });
       } else {
         showLogin();
-        showToast("两步验证已开启，请等待下一组动态码再登录");
+        showToast(t`两步验证已开启，请等待下一组动态码再登录`);
       }
     } catch (err) {
       if (err.status === 409) clearTotpSetup();
@@ -4055,7 +4872,7 @@
       $("twofa-regen-pw").value = "";
       $("twofa-regen-code").value = "";
       showRecoveryCodes(res.recovery_codes || [], () => loadAccountSecurity());
-      showToast("已生成 10 个新恢复码，旧恢复码已失效");
+      showToast(t`已生成 10 个新恢复码，旧恢复码已失效`);
     } catch (err) {
       showToast(err.message);
     }
@@ -4091,7 +4908,7 @@
   });
   $("btn-copy-rebind-secret").addEventListener("click", async () => {
     await navigator.clipboard.writeText($("rebind-secret-txt").textContent);
-    showToast("新 2FA 密钥已复制");
+    showToast(t`新 2FA 密钥已复制`);
   });
   $("form-rebind-confirm").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -4105,10 +4922,10 @@
       $("recovery-rebind-backdrop").classList.add("hidden");
       showRecoveryCodes(res.recovery_codes || [], () => {
         if (res && res.relogin_required === false) {
-          showApp().then(() => showToast("新 2FA 已绑定，已为您切换至新会话")).catch(() => showLogin());
+          showApp().then(() => showToast(t`新 2FA 已绑定，已为您切换至新会话`)).catch(() => showLogin());
         } else {
           showLogin();
-          showToast("新 2FA 已绑定，请等待下一组动态码再登录");
+          showToast(t`新 2FA 已绑定，请等待下一组动态码再登录`);
         }
       });
     } catch (err) {
@@ -4118,7 +4935,7 @@
   });
   $("btn-rc-copy").addEventListener("click", async () => {
     await navigator.clipboard.writeText($("rc-list-box").textContent);
-    showToast("恢复码已复制");
+    showToast(t`恢复码已复制`);
   });
   $("btn-rc-download").addEventListener("click", () => {
     const blob = new Blob([$("rc-list-box").textContent + "\n"], { type: "text/plain;charset=utf-8" });
@@ -4135,6 +4952,7 @@
     const cb = _rcDoneCallback;
     _rcDoneCallback = null;
     if (cb) cb();
+    reloadForLanguage();
   });
   $("form-2fa-disable").addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -4150,7 +4968,7 @@
       $("twofa-dis-code").value = "";
       $("modal-backdrop").classList.add("hidden");
       showLogin();
-      showToast("两步验证已关闭，请重新登录");
+      showToast(t`两步验证已关闭，请重新登录`);
     } catch (err) {
       showToast(err.message);
     }
@@ -4169,7 +4987,7 @@
 
   $("btn-copy-install").addEventListener("click", async () => {
     await navigator.clipboard.writeText($("new-token-cmd").textContent);
-    showToast("安装命令已复制");
+    showToast(t`安装命令已复制`);
   });
   $("btn-hide-install").addEventListener("click", hideInstallCmd);
 
@@ -4196,7 +5014,7 @@
       });
       if (editorVersion === state.trafficEditorVersion) {
         parkTrafficBox(true);
-        showToast("流量配额设置已保存");
+        showToast(t`流量配额设置已保存`);
       }
       await Promise.all([loadNodesManage(), loadSummary()]);
     } catch (err) {
@@ -4221,7 +5039,7 @@
       });
       ["wl-ip", "wl-rule", "wl-kw", "wl-note"].forEach((id) => { $(id).value = ""; });
       await loadWhitelistManage();
-      showToast("白名单规则已添加");
+      showToast(t`白名单规则已添加`);
     } catch (err) {
       showToast(err.message);
     }
@@ -4246,19 +5064,19 @@
         }),
       });
       await loadNotifySettings({ force: true });
-      showToast("推送设置已保存");
+      showToast(t`推送设置已保存`);
     } catch (err) {
       showToast(err.message);
     }
   });
 
   $("btn-test-notify").addEventListener("click", async () => {
-    $("notify-test-result").textContent = "发送中...";
+    $("notify-test-result").textContent = t`发送中...`;
     try {
       const res = await api("/api/settings/notifications/test", { method: "POST" });
-      $("notify-test-result").textContent = `测试成功: ${JSON.stringify(res.results)}`;
+      $("notify-test-result").textContent = t`测试成功: ${JSON.stringify(res.results)}`;
     } catch (err) {
-      $("notify-test-result").textContent = `测试失败: ${err.message}`;
+      $("notify-test-result").textContent = t`测试失败: ${err.message}`;
     }
   });
 
@@ -4275,7 +5093,7 @@
       $("pw-old").value = "";
       $("pw-new").value = "";
       $("modal-backdrop").classList.add("hidden");
-      showToast("密码已更新，请重新登录");
+      showToast(t`密码已更新，请重新登录`);
       showLogin();
     } catch (err) {
       showToast(err.message);
@@ -4284,15 +5102,17 @@
 
   async function loadDiagnostics(gapKeys = null) {
     const box = $("diag-matrix");
+    box.loading = true;
     const requestId = box.requestId = Symbol();
     const current = () => box.requestId === requestId;
     const visible = () => current() && box.getClientRects().length && !document.hidden;
     const sum = $("diag-summary");
-    box.innerHTML = '<div class="muted">读取中…</div>';
+    box.innerHTML = `<div class="muted">${t`读取中…`}</div>`;
     const timeoutId = setTimeout(() => {
       if (!current()) return;
+      box.loading = false;
       box.requestId = null;
-      box.innerHTML = '<div class="muted" style="color:var(--critical)">读取超时，请点击「刷新诊断」重试</div>';
+      box.innerHTML = `<div class="muted" style="color:var(--critical)">${t`读取超时，请点击「刷新诊断」重试`}</div>`;
     }, 15000);
     try {
       const [nodesData, gapsData] = await Promise.all([
@@ -4300,10 +5120,11 @@
         api("/api/events?rule_id=AGENT-801&since_hours=24&limit=20"),
       ]);
       if (!current()) return;
+      box.loading = false;
       const nodes = nodesData.nodes || [];
       const online = nodes.filter((n) => n.status === "online").length;
-      const collectorNames = { ssh:"SSH", fim:"文件完整性", proc:"进程", network:"网络", docker:"Docker", web:"Web", firewall:"防火墙", frp:"FRP" };
-      const collectorStatuses = { ok:"正常", partial:"部分可用", failed:"失败", unavailable:"不可用", unknown:"未知" };
+      const collectorNames = { ssh:"SSH", fim:t`文件完整性`, proc:t`进程`, network:t`网络`, docker:"Docker", web:"Web", firewall:t`防火墙`, frp:"FRP" };
+      const collectorStatuses = { ok:t`正常`, partial:t`部分可用`, failed:t`失败`, unavailable:t`不可用`, unknown:t`未知` };
       const serviceNames = new Map(Object.entries({
         xray:"Xray", "sing-box":"sing-box", v2ray:"V2Ray", frps:"FRPS", frpc:"FRPC",
         hysteria:"Hysteria", hysteria2:"Hysteria 2", tuic:"TUIC", "tuic-server":"TUIC Server",
@@ -4312,9 +5133,9 @@
         brook:"Brook", "anytls-server":"AnyTLS", "shadow-tls":"ShadowTLS", danted:"Dante", "3proxy":"3proxy",
       }));
       const renderServices = (node, network) => {
-        const heading = '<div class="muted">已识别监控服务</div>';
+        const heading = `<div class="muted">${t`已识别监控服务`}</div>`;
         if (node.enabled === false || node.status !== "online" || network?.status !== "ok" || network.degraded || network.stale) {
-          return `<div class="diag-services">${heading}<div class="muted">当前监听状态不可确认</div></div>`;
+          return `<div class="diag-services">${heading}<div class="muted">${t`当前监听状态不可确认`}</div></div>`;
         }
         const tags = (node.monitored_services || []).map(({name, docker}) =>
           `<span class="badge diag-service">${esc(serviceNames.get(name) || name)}${docker ? " · Docker" : ""}</span>`
@@ -4324,28 +5145,28 @@
           (dockerHealth.degraded || dockerHealth.stale ||
             (dockerHealth.status && dockerHealth.status !== "ok" && dockerHealth.status !== "unknown")) &&
           dockerHealth.reason !== "not_installed" && dockerHealth.reason !== "not_configured");
-        const warning = partial ? '<div class="muted">部分 Docker 服务无法确认</div>' : "";
+        const warning = partial ? `<div class="muted">${t`部分 Docker 服务无法确认`}</div>` : "";
         const list = tags ? `<div class="diag-service-list">${tags}</div>` : "";
-        return `<div class="diag-services">${heading}${list}${warning}${list || warning ? "" : '<div class="muted">当前未识别到监控服务</div>'}</div>`;
+        return `<div class="diag-services">${heading}${list}${warning}${list || warning ? "" : `<div class="muted">${t`当前未识别到监控服务`}</div>`}</div>`;
       };
       const reasonNames = {
-        command_timeout:"采集超时", command_failed:"命令执行失败", io_error:"日志读取异常",
-        permission_denied:"权限不足", source_missing:"日志源缺失", not_installed:"未安装",
-        not_configured:"未配置", truncated:"日志洪峰熔断", cursor_reset:"游标重置续读",
-        incomplete:"采集不完整", hash_pending:"哈希计算排队", stale:"上报超时", invalid:"状态异常",
+        command_timeout:t`采集超时`, command_failed:t`命令执行失败`, io_error:t`日志读取异常`,
+        permission_denied:t`权限不足`, source_missing:t`日志源缺失`, not_installed:t`未安装`,
+        not_configured:t`未配置`, truncated:t`日志洪峰熔断`, cursor_reset:t`游标重置续读`,
+        incomplete:t`采集不完整`, hash_pending:t`哈希计算排队`, stale:t`上报超时`, invalid:t`状态异常`,
       };
       const fmtSpan = (start, end) => {
         if (!start || !end || end <= start) return "";
         const s = Math.max(1, Math.round(end - start));
-        if (s < 60) return s + " 秒";
+        if (s < 60) return t`${s} 秒`;
         const totalMin = Math.round(s / 60);
-        if (totalMin < 60) return totalMin + " 分钟";
+        if (totalMin < 60) return t`${totalMin} 分钟`;
         const h = Math.floor(totalMin / 60), m = totalMin % 60;
-        return m ? h + " 小时 " + m + " 分钟" : h + " 小时";
+        return m ? t`${h} 小时 ${m} 分钟` : t`${h} 小时`;
       };
       const raidBox = (n) => {
         const box = (title, lines) => lines && `<div class="diag-services"><div class="muted">${title}</div>${lines}</div>`;
-        return box("存储阵列", raidHtml(n, "muted")) + box("硬盘健康", diskDiagHtml(n));
+        return box(t`存储阵列`, raidHtml(n, "muted")) + box(t`硬盘健康`, diskDiagHtml(n));
       };
       const nowSec = Date.now() / 1000;
       const daySec = 86400;
@@ -4358,7 +5179,7 @@
           || (v.reason !== "not_configured" && v.reason !== "not_installed"))).map(([k, v]) => {
           const cls = v.degraded || v.stale || (v.status !== "ok" && v.status !== "unknown")
             ? "sev-high" : (v.status === "ok" ? "st-resolved" : "st-ignored");
-          const status = v.stale ? "上报超时" : (collectorStatuses[v.status] || v.status);
+          const status = v.stale ? t`上报超时` : (collectorStatuses[v.status] || v.status);
           return `<span class="badge ${cls}" style="margin:2px">${esc(collectorNames[k] || k)} · ${esc(status)}${v.reason ? " (" + esc(reasonNames[v.reason] || v.reason) + ")" : ""}</span>`;
         }).join("");
         let hasRecentDetail = false;
@@ -4369,35 +5190,35 @@
           hasRecentDetail = true;
           const label = collectorNames[k] || k;
           const code = v.last_issue_reason || v.reason || "";
-          const reason = v.stale ? "上报超时" : (reasonNames[code] || code || v.status || "异常");
+          const reason = v.stale ? t`上报超时` : (reasonNames[code] || code || v.status || t`异常`);
           if (!isRecovered(v)) {
-            const prefix = v.degraded ? "当前异常" : "待确认恢复";
+            const prefix = v.degraded ? t`当前异常` : t`待确认恢复`;
             const btnHtml = !state.isGuest && v.degraded && v.can_retire
-              ? ` <button class="btn btn-sm" type="button" data-retire-node="${esc(n.id)}" data-retire-name="${esc(n.name)}" data-retire-collector="${esc(k)}" data-retire-label="${esc(label)}" style="margin-left:8px;padding:1px 7px;font-size:11px">确认已停用</button>`
+              ? ` <button class="btn btn-sm" type="button" data-retire-node="${esc(n.id)}" data-retire-name="${esc(n.name)}" data-retire-collector="${esc(k)}" data-retire-label="${esc(label)}" style="margin-left:8px;padding:1px 7px;font-size:11px">${t`确认已停用`}</button>`
               : "";
             const lastFresh = v.ok_received_at || v.received_at;
             const timeText = v.stale
-              ? (lastFresh ? " · 上次上报 " + fmtTime(lastFresh) : "")
-              : (v.last_issue_at ? " · 最近 " + fmtTime(v.last_issue_at) : "");
-            return `<div class="diag-issue-row" data-diag-active>${esc(`${prefix}：${label} · ${reason}${timeText}`)}${btnHtml}</div>`;
+              ? (lastFresh ? t` · 上次上报 ${fmtTime(lastFresh)}` : "")
+              : (v.last_issue_at ? t` · 最近 ${fmtTime(v.last_issue_at)}` : "");
+            return `<div class="diag-issue-row" data-diag-active>${esc(t`${prefix}：${label} · ${reason}${timeText}`)}${btnHtml}</div>`;
           }
           const span = fmtSpan(v.issue_started_at || v.last_issue_at, v.recovered_at);
           const issueKey = v.issue_key || "";
-          return `<div class="diag-issue-row" data-diag-issue-key="${esc(issueKey)}">${esc(`近 24h 已恢复：${label} · ${reason}${span ? " · 持续 " + span : ""}${v.last_issue_at ? " · 发生 " + fmtTime(v.last_issue_at) : ""}${v.recovered_at ? " · 恢复 " + fmtTime(v.recovered_at) : ""}`)}${v.issue_viewed ? " · 已查看" : ""}</div>`;
+          return `<div class="diag-issue-row" data-viewed="${v.issue_viewed ? 1 : 0}" data-diag-issue-key="${esc(issueKey)}">${esc(t`近 24h 已恢复：${label} · ${reason}${span ? t` · 持续 ${span}` : ""}${v.last_issue_at ? t` · 发生 ${fmtTime(v.last_issue_at)}` : ""}${v.recovered_at ? t` · 恢复 ${fmtTime(v.recovered_at)}` : ""}`)}${v.issue_viewed ? t` · 已查看` : ""}</div>`;
         });
         if (!hasRecentDetail && n.last_issue_at && nowSec - n.last_issue_at < daySec) {
           recentIssuesTotal++;
-          details.push(`<div class="diag-issue-row" data-diag-active>${esc(`待确认恢复：节点存在近期采集异常记录 · 最近 ${fmtTime(n.last_issue_at)}`)}</div>`);
+          details.push(`<div class="diag-issue-row" data-diag-active>${esc(t`待确认恢复：节点存在近期采集异常记录 · 最近 ${fmtTime(n.last_issue_at)}`)}</div>`);
         }
         const detailHtml = details.length
           ? `<div class="muted" style="margin-top:6px;font-size:12px;line-height:1.5">${details.join("")}</div>`
           : "";
-        const healthFallback = Object.keys(ch).length ? "暂无在用采集器" : "暂无采集器健康上报";
-        return `<div class="cmd-card"><div class="cmd-top"><strong>#${esc(n.seq || "-")} ${esc(n.name)} (${esc(n.status)})</strong><span class="mono">Agent ${esc(n.agent_version || "-")} · 覆盖: ${esc(n.coverage_state || "unknown")}</span></div><div class="muted">采集器健康</div><div>${items || `<span class="muted">${healthFallback}</span>`}</div>${renderServices(n, ch.network)}${raidBox(n)}${detailHtml}</div>`;
+        const healthFallback = Object.keys(ch).length ? t`暂无在用采集器` : t`暂无采集器健康上报`;
+        return `<div class="cmd-card"><div class="cmd-top"><strong>#${esc(n.seq || "-")} ${esc(n.name)} (${esc(n.status)})</strong><span class="mono">Agent ${esc(n.agent_version || "-")} · ${t`覆盖: ${esc(n.coverage_state || "unknown")}`}</span></div><div class="muted">${t`采集器健康`}</div><div>${items || `<span class="muted">${healthFallback}</span>`}</div>${renderServices(n, ch.network)}${raidBox(n)}${detailHtml}</div>`;
       }).join("");
-      sum.textContent = `Hub v${nodesData.hub_version || "-"} · 最新 Agent v${nodesData.latest_agent_version || "-"} · 在线 ${online}/${nodes.length} 台 · 近 24h 采集缺口事件 ${gapsData.total || 0} 条 · 采集抖动/异常记录 ${recentIssuesTotal} 条`;
+      sum.textContent = t`Hub v${nodesData.hub_version || "-"} · 最新 Agent v${nodesData.latest_agent_version || "-"} · 在线 ${online}/${nodes.length} 台 · 近 24h 采集缺口事件 ${gapsData.total || 0} 条 · 采集抖动/异常记录 ${recentIssuesTotal} 条`;
       if (!nodes.length) {
-        box.innerHTML = '<div class="muted">暂无节点</div>';
+        box.innerHTML = `<div class="muted">${t`暂无节点`}</div>`;
         return;
       }
       box.innerHTML = cards;
@@ -4429,16 +5250,20 @@
           if (!visible()) return;
           for (const key of marked) {
             const row = rows.get(key);
-            if (row && !row.textContent.endsWith(" · 已查看")) row.textContent += " · 已查看";
+            if (row && row.dataset?.viewed !== "1") {
+              if (row.dataset) row.dataset.viewed = "1";
+              row.textContent += t` · 已查看`;
+            }
           }
-          if (marked.size) showToast(`已查看 ${marked.size} 项已恢复采集异常`);
+          if (marked.size) showToast(t`已查看 ${marked.size} 项已恢复采集异常`);
         } catch (err) {
-          if (visible()) showToast("标记已查看失败：" + err.message);
+          if (visible()) showToast(t`标记已查看失败：${err.message}`);
           break;
         }
       }
     } catch (err) {
       if (!current()) return;
+      box.loading = false;
       box.innerHTML = `<div class="muted" style="color:var(--critical)">${esc(err.message)}</div>`;
     } finally {
       clearTimeout(timeoutId);
@@ -4451,11 +5276,11 @@
     const nodeName = btn.getAttribute("data-retire-name") || nodeId;
     const collector = btn.getAttribute("data-retire-collector");
     const label = btn.getAttribute("data-retire-label") || collector;
-    if (!window.confirm(`确认「${nodeName}」的 ${label} 服务已主动停用？\n\n确认后将不再提示该项降级；若日后重新启动，监控会自动恢复。`)) return;
+    if (!window.confirm(t`确认「${nodeName}」的 ${label} 服务已主动停用？\n\n确认后将不再提示该项降级；若日后重新启动，监控会自动恢复。`)) return;
     btn.disabled = true;
     try {
       await api(`/api/nodes/${encodeURIComponent(nodeId)}/collectors/${encodeURIComponent(collector)}/retire`, { method: "POST" });
-      showToast(`已确认「${nodeName}」${label} 已停用`);
+      showToast(t`已确认「${nodeName}」${label} 已停用`);
       await Promise.all([loadDiagnostics(), refreshAll()]);
     } catch (err) {
       showToast(err.message);
@@ -4464,14 +5289,18 @@
   });
   $("btn-diag-refresh").addEventListener("click", () => loadDiagnostics());
 
+  async function resumeSession() {
+    const me = await api("/api/auth/me");
+    if (me.guest) return startGuest(me);
+    applyLanguage(me.lang);
+    if (me.via_recovery) return showRecoveryRebind();
+    return showApp();
+  }
+
   // Init
-  setLayout(localStorage.getItem(focusKey) === "focus");
+  applyLanguage(initialLang);
   applyThemeMode(state.themeMode);
-  api("/api/auth/me").then((me) => {
-    if (me && me.guest) startGuest(me);
-    else if (me && me.via_recovery) showRecoveryRebind();
-    else showApp();
-  }).catch(() => showLogin());
+  resumeSession().catch(() => showLogin()).finally(() => { document.body.hidden = false; });
 })();
 </script>
 </body>

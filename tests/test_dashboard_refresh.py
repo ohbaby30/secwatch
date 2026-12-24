@@ -32,7 +32,7 @@ async function advance(ms) {
   }
   now = end;
 }
-const ctx = vm.createContext({state, document:{hidden:false}, $:()=>({}), Date:{now:()=>now},
+const ctx = vm.createContext({t:String.raw, lang:"zh", state, document:{hidden:false}, $:()=>({}), Date:{now:()=>now},
   setTimeout:timer, setInterval:(fn,d)=>timer(fn,d,true), clearTimeout:id=>timers.delete(id),
   clearInterval:id=>timers.delete(id), beepAlert:()=>alerts++, updateFeed:(k,v)=>{if(v==="stale") stale.push(k)},
   api:async k=>{requests.push([k,now]);return {}},
@@ -126,7 +126,7 @@ const src=fs.readFileSync(process.argv[1],"utf8").split("<script>")[1].split("</
 const state={appActive:true,suspended:true,sessionVersion:1,startedAt:{},autoTimers:{},dashboardBases:{events:{url:"/api/events",revision:"old"}}};
 const calls=[];
 const rendered=[];
-const ctx=vm.createContext({
+const ctx=vm.createContext({t:String.raw, lang:"zh",
   state,
   document:{hidden:false},
   updateFeed(){},
@@ -173,7 +173,7 @@ const els = {
 let refreshCalled = 0;
 let cleared = false;
 const state1 = { selectedNodeId: "A", offset: 50, selectedEventIds: new Set([101]) };
-const ctx1 = vm.createContext({
+const ctx1 = vm.createContext({t:String.raw, lang:"zh",
   state: state1,
   $: id => els[id],
   clearEventSelection(){ cleared = true; state1.selectedEventIds.clear(); },
@@ -199,7 +199,7 @@ const errors = [];
 const rendered = [];
 let resolveA, resolveB;
 const state2 = { appActive: true, suspended: false, sessionVersion: 1, startedAt: {}, autoTimers: {} };
-const ctx2 = vm.createContext({
+const ctx2 = vm.createContext({t:String.raw, lang:"zh",
   state: state2,
   document: { hidden: false },
   updateFeed(feed, st){ if (st === "error") errors.push(feed); },
@@ -229,7 +229,7 @@ const loadSummary = ctx2.createRefresher(() => target, d => rendered.push(d.node
   const dEls = {};
   const d$ = id => (dEls[id] ||= { textContent:"", innerHTML:"", classList:{ add(){ this.hidden=true; }, remove(){ this.hidden=false; }, toggle(c,on){ this.hidden=!!on; } } });
   const resolvers = {};
-  const ctx3 = vm.createContext({
+  const ctx3 = vm.createContext({t:String.raw, lang:"zh",
     state: { currentEvent: null },
     $: d$,
     api: url => new Promise(res => { resolvers[url] = res; }),
@@ -272,7 +272,7 @@ const loadSummary = ctx2.createRefresher(() => target, d => rendered.push(d.node
 const fs=require("node:fs"), vm=require("node:vm"), assert=require("node:assert/strict");
 const src=fs.readFileSync(process.argv[1],"utf8").split("<script>")[1].split("</script>")[0];
 const state={sessionVersion:1}, limits=[]; let calls=0, dead=0, status=200;
-const ctx=vm.createContext({state,FormData,AbortController,showLogin(){},clearTimeout,
+const ctx=vm.createContext({t:String.raw, lang:"zh", state,FormData,AbortController,showLogin(){},clearTimeout,
   setTimeout:(fn,ms)=>{limits.push(ms);return setTimeout(fn,ms/200);},
   fetch:(url,o)=>{calls++;
     if(calls<=dead) return new Promise((_,no)=>o.signal.addEventListener("abort",()=>no(Object.assign(new Error("signal"),{name:"AbortError"}))));
@@ -302,7 +302,7 @@ function write(from,v){ if(v===stored) return; stored=v; for(const t of tabs) if
 function tab(sound){
   const t={pending:[],opened:0};
   t.state={appActive:true,suspended:false,sound,sse:{readyState:1,close(){}},sseLastAt:Date.now(),summaryAt:Date.now()};
-  t.ctx=vm.createContext({state:t.state,document:{hidden:false},Date,Math,cancelRefreshes(){},scheduleRefresh(){},abortStaleGets(){},
+  t.ctx=vm.createContext({t:String.raw, lang:"zh", state:t.state,document:{hidden:false},Date,Math,cancelRefreshes(){},scheduleRefresh(){},abortStaleGets(){},
     $:()=>null,setTimeout:(f,ms)=>{t.pending.push([f,ms]);return 1;},clearTimeout:()=>{t.pending.length=0;},
     connectSSE(){t.opened++;t.state.sse={readyState:1,close(){}};},
     localStorage:{getItem:()=>stored,setItem:(k,v)=>write(t,v),removeItem:()=>write(t,null)}});

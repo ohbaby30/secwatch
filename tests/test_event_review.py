@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
+SOURCE_LANG = 'const t = String.raw, lang = "zh";\n'  # Extracted dashboard code renders its Chinese source text.
 sys.path[:0] = [str(ROOT / "secwatch-agent"), str(ROOT / "secwatch-hub")]
 import secwatch_agent as agent
 from hub import app, auth, collector_health, db, geoip, notifier, rules
@@ -536,7 +537,7 @@ class ClueTests(unittest.TestCase):
         start = html.index("  function createRefresher(")
         end = html.index("  function summaryUrl()")
         js = html[start:end]
-        subprocess.run(["node", "-e", js + """
+        subprocess.run(["node", "-e", SOURCE_LANG + js + """
 const assert = require('node:assert/strict');
 let calls = 0, rendered = 0;
 const state = { appActive: true, suspended: true, sessionVersion: 1, startedAt: {}, autoTimers: {} };
@@ -611,7 +612,7 @@ class OraclePresentationTests(unittest.TestCase):
         import subprocess
         html = (ROOT / "secwatch-hub/hub/static/index.html").read_text()
         js = html[html.index("  function focusRow("):html.index("  function updateList(")]
-        subprocess.run(["node", "-e", js + """
+        subprocess.run(["node", "-e", SOURCE_LANG + js + """
 const assert = require('node:assert/strict');
 const esc = x => String(x).replaceAll('<','&lt;'), severityLabel = String, fmtTime = String;
 const a = {id:1,oracle_action:'A',oracle_revision:'4',ts:102,node_id:'node',node_name:'<bad>',status:'open'};
@@ -667,7 +668,7 @@ class FocusStateTests(unittest.TestCase):
         functions = [re.search(r"^  function " + name + r"\([\s\S]*?^  }$", html, re.M)[0]
                      for name in names]
         loading = re.search(r"^  const focusLoading = .*;$", html, re.M)[0]
-        subprocess.run(["node", "-e", "\n".join(functions) + loading + """
+        subprocess.run(["node", "-e", SOURCE_LANG + "\n".join(functions) + loading + """
 const assert = require('node:assert/strict'), elements = {};
 const state = {focus:true, feeds:{summary:'ok'}, nodes:[], limit:50, offset:0, selectedNodeId:''};
 const $ = id => elements[id] ||= {value:'',options:[],textContent:'',querySelectorAll:()=>[],
@@ -1020,7 +1021,7 @@ const api = async url => {
   }
 })().catch(e => { console.error(e); process.exitCode = 1; });
 """
-        subprocess.run(["node", "-e", script], check=True)
+        subprocess.run(["node", "-e", SOURCE_LANG + script], check=True)
 
     def test_visitor_node_selection(self):
         import re
@@ -1028,7 +1029,7 @@ const api = async url => {
         html = (ROOT / "secwatch-hub/hub/static/index.html").read_text()
         script = "\n".join(re.search(r"^  function " + name + r"\([\s\S]*?^  }$", html, re.M)[0]
                            for name in ("toggleNode", "renderVisitors"))
-        subprocess.run(["node", "-e", script + """
+        subprocess.run(["node", "-e", SOURCE_LANG + script + """
 const assert = require('node:assert/strict'), handlers = {}, state = {nodes:[{id:'n1',seq:7,name:'Node-A'}], selectedNodeId:'', offset:20};
 let refresh = 0, scroll = 0, prevented = 0, hidden;
 const row = {getAttribute: () => 'n1'};
@@ -1069,7 +1070,7 @@ assert.deepEqual([refresh, scroll, prevented], [1,4,2]);
         names = ("renderSummary", "renderTrend", "renderFocusVisitors", "focusSummary", "updateList")
         script = "\n".join(re.search(r"^  function " + name + r"\([\s\S]*?^  }$", html, re.M)[0]
                            for name in names)
-        subprocess.run(["node", "-e", script + """
+        subprocess.run(["node", "-e", SOURCE_LANG + script + """
 const assert = require('node:assert/strict');
 const els = {};
 const el = (id) => els[id] ||= {value:'', innerHTML:'', textContent:'', options:[],
@@ -1117,7 +1118,7 @@ assert.match(el('fx-visitors').innerHTML, /上海 · 联通/);
         names = ("getActiveModalTab", "loadModalTab", "switchModalTab", "openManageModal")
         script = "\n".join(re.search(r"^  (?:async )?function " + name + r"\([\s\S]*?^  }$", html, re.M)[0]
                            for name in names)
-        subprocess.run(["node", "-e", script + """
+        subprocess.run(["node", "-e", SOURCE_LANG + script + """
 const assert = require('node:assert/strict');
 const calls = [];
 const state = {isGuest:false};
@@ -1147,7 +1148,7 @@ const loadDiagnostics = async () => calls.push('diag');
         html = (ROOT / "secwatch-hub/hub/static/index.html").read_text()
         start = html.index("  const _regionNames = ")
         end = html.index("  function fmtBytes(")
-        subprocess.run(["node", "-e", html[start:end] + """
+        subprocess.run(["node", "-e", SOURCE_LANG + html[start:end] + """
 const assert = require('node:assert/strict');
 assert.equal(fmtGeo({is_private: true}), '内网');
 assert.equal(
@@ -1305,7 +1306,7 @@ const api = async (url, opts) => {
   }
 })().catch(e => { console.error(e); process.exitCode = 1; });
 """
-        subprocess.run(["node", "-e", script], check=True)
+        subprocess.run(["node", "-e", SOURCE_LANG + script], check=True)
 
     def test_retire_optional_collector_lifecycle_and_auth(self):
         from test_security_hardening import _HubTestHarness
