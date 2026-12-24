@@ -185,6 +185,8 @@ CREATE TABLE IF NOT EXISTS geoip_cache (
     country_code TEXT NOT NULL DEFAULT '',
     country_name TEXT NOT NULL DEFAULT '',
     city TEXT NOT NULL DEFAULT '',
+    country_en TEXT NOT NULL DEFAULT '',
+    city_en TEXT NOT NULL DEFAULT '',
     asn TEXT NOT NULL DEFAULT '',
     org TEXT NOT NULL DEFAULT '',
     is_private INTEGER NOT NULL DEFAULT 0,
@@ -448,6 +450,11 @@ def _sum_ssh_fails(rows: Iterable[sqlite3.Row]) -> Dict[str, int]:
     return {"total": total, "password_fail": pwd_fails, "pubkey_fail": pub_fails}
 
 
+def _geo_fields(row):
+    keys = ("country_code", "country_name", "city", "country_en", "city_en", "asn", "org")
+    return {**{key: row[key] or "" for key in keys}, "is_private": bool(row["is_private"])}
+
+
 class Database:
     """Thread-safe SQLite database wrapper for SecWatch Hub."""
 
@@ -569,6 +576,10 @@ class Database:
             self._conn.execute("ALTER TABLE nodes ADD COLUMN smart_json TEXT NOT NULL DEFAULT '{}'")
         if "collector_health_json" not in node_cols:
             self._conn.execute("ALTER TABLE nodes ADD COLUMN collector_health_json TEXT NOT NULL DEFAULT '{}'")
+        geo_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(geoip_cache)")}
+        for name in ("country_en", "city_en"):
+            if name not in geo_cols:
+                self._conn.execute(f"ALTER TABLE geoip_cache ADD COLUMN {name} TEXT NOT NULL DEFAULT ''")
         event_cols = {r["name"] for r in self._conn.execute("PRAGMA table_info(events)")}
         with self.tx(immediate=True) as conn:
             for name, spec in (
@@ -1070,7 +1081,7 @@ class Database:
             rows = self._conn.execute(
                 """
                 SELECT l.id, l.ip, l.ts, l.success, l.username, l.user_agent, l.reason,
-                       g.country_code, g.country_name, g.city, g.asn, g.org, g.is_private
+                       g.country_code, g.country_name, g.city, g.country_en, g.city_en, g.asn, g.org, g.is_private
                 FROM login_attempts l
                 LEFT JOIN geoip_cache g ON g.ip = l.ip
                 ORDER BY l.ts DESC, l.id DESC
@@ -1082,14 +1093,7 @@ class Database:
             for r in rows:
                 geo = None
                 if r["ip"] and r["country_name"] is not None:
-                    geo = {
-                        "country_code": r["country_code"] or "",
-                        "country_name": r["country_name"] or "",
-                        "city": r["city"] or "",
-                        "asn": r["asn"] or "",
-                        "org": r["org"] or "",
-                        "is_private": bool(r["is_private"]),
-                    }
+                    geo = _geo_fields(r)
                 out.append({
                     "id": int(r["id"]),
                     "ip": r["ip"],
@@ -2590,7 +2594,7 @@ class Database:
         with self._lock:
             row = self._conn.execute(
                 f"""
-                SELECT e.*, g.country_code, g.country_name, g.city, g.asn, g.org, g.is_private
+                SELECT e.*, g.country_code, g.country_name, g.city, g.country_en, g.city_en, g.asn, g.org, g.is_private
                 FROM events e
                 LEFT JOIN geoip_cache g ON g.ip = e.src_ip
                 WHERE e.id = ? {_guest_filter(guest)}
@@ -2702,7 +2706,7 @@ class Database:
             total = int(total_row["c"]) if total_row else 0
             rows = self._conn.execute(
                 f"""
-                SELECT e.*, g.country_code, g.country_name, g.city, g.asn, g.org, g.is_private
+                SELECT e.*, g.country_code, g.country_name, g.city, g.country_en, g.city_en, g.asn, g.org, g.is_private
                 FROM events e
                 LEFT JOIN geoip_cache g ON g.ip = e.src_ip
                 {where_sql}
@@ -2839,14 +2843,7 @@ class Database:
     def _serialize_event(row: sqlite3.Row) -> Dict[str, Any]:
         geo = None
         if row["src_ip"] and row["country_name"] is not None:
-            geo = {
-                "country_code": row["country_code"] or "",
-                "country_name": row["country_name"] or "",
-                "city": row["city"] or "",
-                "asn": row["asn"] or "",
-                "org": row["org"] or "",
-                "is_private": bool(row["is_private"]),
-            }
+            geo = _geo_fields(row)
         event_dict = {
             "id": int(row["id"]),
             "node_id": row["node_id"],
@@ -2950,23 +2947,32 @@ class Database:
         asn: str = "",
         org: str = "",
         is_private: bool = False,
+        lang: str = "zh",
     ) -> None:
+        """Store names in one language. The other language is kept while the country is unchanged."""
         now = int(time.time())
+        zh, en = ((country_name, city), ("", "")) if lang == "zh" else (("", ""), (country_name, city))
+        own, other = ("country_name", "city"), ("country_en", "city_en")
+        if lang != "zh":
+            own, other = other, own
+        names = ",\n                    ".join(
+            [f"{col} = excluded.{col}" for col in own]
+            + [f"{col} = CASE WHEN country_code = excluded.country_code THEN {col} ELSE '' END" for col in other])
         with self.tx() as conn:
             conn.execute(
-                """
-                INSERT INTO geoip_cache(ip, country_code, country_name, city, asn, org, is_private, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                f"""
+                INSERT INTO geoip_cache(ip, country_code, country_name, city, country_en, city_en,
+                                        asn, org, is_private, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(ip) DO UPDATE SET
+                    {names},
                     country_code = excluded.country_code,
-                    country_name = excluded.country_name,
-                    city = excluded.city,
                     asn = excluded.asn,
                     org = excluded.org,
                     is_private = excluded.is_private,
                     updated_at = excluded.updated_at
                 """,
-                (ip, country_code, country_name, city, asn, org, 1 if is_private else 0, now),
+                (ip, country_code, *zh, *en, asn, org, 1 if is_private else 0, now),
             )
 
     def get_telegram_cursor(self, bot_key: str) -> Optional[Tuple[int, int]]:
@@ -3123,7 +3129,7 @@ class Database:
                 SELECT e.src_ip, COALESCE(SUM({_event_count_sql('e.count')}), 0) AS hits, COUNT(DISTINCT e.node_id) AS node_count,
                        MAX(e.ts) AS last_ts,
                        GROUP_CONCAT(DISTINCT e.rule_id) AS rules,
-                       g.country_code, g.country_name, g.city, g.asn, g.org, g.is_private
+                       g.country_code, g.country_name, g.city, g.country_en, g.city_en, g.asn, g.org, g.is_private
                 FROM events e
                 LEFT JOIN geoip_cache g ON g.ip = e.src_ip
                 WHERE e.ts BETWEEN ? AND ? AND e.src_ip != '' AND e.status != 'ignored' AND e.severity != 'info' AND NOT (e.rule_id = 'SSH-102' AND e.status = 'resolved') AND e.rule_id IN ({attack_rules}){EXCLUDE_UNBAN_SQL}{node_filter_e_sql}
@@ -3141,12 +3147,7 @@ class Database:
                 "node_count": int(r["node_count"]),
                 "last_ts": int(r["last_ts"]),
                 "rules": sorted({x for x in (r["rules"] or "").split(",") if x}),
-                "country_code": r["country_code"] or "",
-                "country_name": r["country_name"] or "",
-                "city": r["city"] or "",
-                "asn": r["asn"] or "",
-                "org": r["org"] or "",
-                "is_private": bool(r["is_private"]) if r["is_private"] is not None else False,
+                **_geo_fields(r),
             }
             for r in top_ip_rows
         ]
@@ -3180,7 +3181,7 @@ class Database:
             with self._lock:
                 placeholders = ",".join("?" for _ in geo_lookup_ips)
                 for gr in self._conn.execute(
-                    f"SELECT ip, country_code, country_name, city, asn, org, is_private FROM geoip_cache WHERE ip IN ({placeholders})",
+                    f"SELECT ip, country_code, country_name, city, country_en, city_en, asn, org, is_private FROM geoip_cache WHERE ip IN ({placeholders})",
                     list(geo_lookup_ips),
                 ).fetchall():
                     geo_map[gr["ip"]] = dict(gr)

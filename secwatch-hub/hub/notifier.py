@@ -813,6 +813,8 @@ class Notifier:
             url = cfg["webhook_url"]
             lang = self.language()
             event.update(i18n.resolution(event, lang))
+            if event.get("geo"):
+                event["geo"] = i18n.localize_geo(event["geo"], lang)
             text = format_event_text(event, lang)
             try:
                 results["webhook"] = (

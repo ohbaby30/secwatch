@@ -156,7 +156,7 @@ An administrator can switch between English and Simplified Chinese under **Displ
 
 On a new Hub, the initial language follows the browser of the first administrator to sign in. A Hub upgraded from an earlier version remains in Chinese until changed. Guest accounts can select a language for their own browser only.
 
-Original records in event details are preserved as collected and may contain Chinese text.
+Original records in event details are preserved as collected and may contain Chinese text. After switching to English, only the country is shown for an IP address until its location is queried again. Language changes by guest accounts do not trigger queries.
 
 ## Data retention
 

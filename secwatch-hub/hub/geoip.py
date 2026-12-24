@@ -4,6 +4,7 @@ import ipaddress
 import json
 import logging
 import queue
+import re
 import threading
 import time
 from typing import Any, Callable, Dict, Optional
@@ -11,6 +12,7 @@ import urllib.request
 from urllib.parse import urlsplit
 
 from hub.config import HubConfig
+from hub import i18n
 from hub.db import Database
 from hub.notifier import NoRedirectHandler, is_http_url
 
@@ -109,7 +111,7 @@ class GeoIPWorker:
             self._thread.join(timeout=2.0)
 
     def enqueue(self, ip_str: str, *, node_id: str = "hub") -> None:
-        """Schedule an IP for geo resolution if not cached."""
+        """Schedule an IP for geo resolution if not cached in the Hub language."""
         if not ip_str or len(ip_str) > 45 or "%" in ip_str or self._stop.is_set():
             return
         try:
@@ -124,14 +126,15 @@ class GeoIPWorker:
         with self.db.active(self._stop) as active:
             if not active:
                 return
+            lang = self.db.ui_language() or "zh"
             cached = self.db.get_geoip(normalized)
             if cached is not None:
                 stale_apnic = (
                     not cached.get("is_private")
-                    and not cached.get("city")
+                    and not (cached.get("city") or cached.get("city_en"))
                     and str(cached.get("org") or "").strip().lower() == "asia pacific network information centre"
                 )
-                if not stale_apnic:
+                if not stale_apnic and not i18n.geo_missing(cached, lang):
                     return
 
         with self._lock:
@@ -176,20 +179,32 @@ class GeoIPWorker:
             return False
         try:
             url = self._endpoint.format(ip=ip_str)
+            lang = self.db.ui_language() or "zh"
+            if lang == "en":
+                url = re.sub(r"([?&]lang=)[^&#]*", r"\g<1>en", url)
             data = self.fetcher(url)
             if not isinstance(data, dict) or data.get("success") is False or data.get("status", "success") != "success":
                 return False
             connection = data.get("connection")
             if not isinstance(connection, dict):
                 connection = {}
+            code = str(data.get("country_code") or data.get("countryCode") or "")[:8]
+            country = str(data.get("country") or "")[:64]
+            city = str(data.get("city") or data.get("region") or data.get("regionName") or "")[:64]
+            if lang == "en":
+                # Custom endpoints may ignore the language.
+                country, city = ("" if i18n.HAN.search(name) else name for name in (country, city))
+            # "-" records a completed lookup without a usable name. The dashboard falls back to the country code.
+            country = country or "-"
             with self.db.active(self._stop) as active:
                 if not active:
                     return False
                 self.db.upsert_geoip(
                     ip_str,
-                    country_code=str(data.get("country_code") or data.get("countryCode") or "")[:8],
-                    country_name=str(data.get("country") or "")[:64],
-                    city=str(data.get("city") or data.get("region") or data.get("regionName") or "")[:64],
+                    country_code=code,
+                    country_name=country,
+                    city=city,
+                    lang=lang,
                     asn=str(connection.get("asn") or data.get("as") or "")[:120],
                     org=str(connection.get("isp") or data.get("isp") or connection.get("org") or data.get("org") or "")[:120],
                     is_private=False,

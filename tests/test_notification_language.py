@@ -25,9 +25,7 @@ class NotificationLanguageTests(SyncCase):
         return self.runtime.store_hub_event(**event(rule, **fields))
 
     def assert_english(self, payload):
-        text = payload.get("text", "")
-        visible = "\n".join(line for line in text.splitlines() if not line.startswith("Original record: "))
-        self.assertNotRegex(visible, HAN)
+        self.assertNotRegex(payload.get("text", ""), HAN)
         self.assertNotRegex(json.dumps(payload.get("reply_markup"), ensure_ascii=False), HAN)
 
     def test_pending_retry_and_cooldown(self):

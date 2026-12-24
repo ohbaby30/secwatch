@@ -654,6 +654,21 @@ def make_handler(runtime: HubRuntime):
         def lang(self):
             return self._request_language(self.guest)
 
+        def _localize_geo(self, items, lang, *, inline=False):
+            """Return names in one language. Guests never trigger external lookups."""
+            for item in items:
+                geo = item if inline else item.get("geo")
+                if not geo:
+                    continue
+                if not self.guest and i18n.geo_missing(geo, lang):
+                    runtime.geoip.enqueue(item.get("ip") or item.get("src_ip"), node_id="display")
+                localized = i18n.localize_geo(geo, lang)
+                if inline:
+                    item.clear()
+                    item.update(localized)
+                else:
+                    item["geo"] = localized
+
         def _send_json(
             self,
             status: int,
@@ -876,6 +891,8 @@ def make_handler(runtime: HubRuntime):
                 _annotate_nodes_version(summary.get("nodes", []), latest_ver)
                 summary["lang"] = self.lang
                 summary["active_service_visitors"] = _public_visitors(summary["active_service_visitors"], summary["lang"])
+                self._localize_geo(summary["top_ips"], summary["lang"], inline=True)
+                self._localize_geo(summary["active_service_visitors"], summary["lang"])
                 summary["generated_at"] = int(time.time())
                 summary["hub_version"] = HUB_VERSION
                 summary["latest_agent_version"] = latest_ver
@@ -924,7 +941,9 @@ def make_handler(runtime: HubRuntime):
             if path == "/api/auth/login-history":
                 if not self._require_user():
                     return
-                self._send_json(200, {"history": runtime.db.list_login_history(limit=50)})
+                history = runtime.db.list_login_history(limit=50)
+                self._localize_geo(history, self.lang)
+                self._send_json(200, {"history": history})
                 return
             if path == "/api/auth/2fa/status":
                 user = self._require_user(allow_recovery=True)
@@ -2264,6 +2283,7 @@ def make_handler(runtime: HubRuntime):
                 offset=_qi("offset", 0),
             )
             lang = self.lang
+            self._localize_geo(items, lang)
             for item in items:
                 view = i18n.presentation(item, lang)
                 view.pop("action_steps")
@@ -2279,6 +2299,7 @@ def make_handler(runtime: HubRuntime):
                 self._send_json(404, {"error": "事件不存在"})
                 return
             lang = self.lang
+            self._localize_geo([ev], lang)
             ev.update(i18n.presentation(ev, lang))
             ev["recent_clues"] = i18n.clues(runtime.db.recent_clue_data(ev, guest=bool(self.guest)), lang)
             ev["can_whitelist"] = ev["status"] == "open" and can_whitelist_source(
@@ -2487,6 +2508,7 @@ def make_handler(runtime: HubRuntime):
             LOG.info("Admin action=event_whitelist target=%s rule_id=%s", event_id, rule["rule_id"])
             runtime.sse.publish("event_update", {"id": event_id, "status": "ignored", "notify": False})
             runtime.notifier.request_sync()
+            self._localize_geo([ev], self.lang)
             self._send_json(200, {"ok": True, "event": ev, "rule": rule})
 
         def _handle_create_whitelist(self) -> None:

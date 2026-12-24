@@ -188,6 +188,39 @@ def resolution(event, lang):
     return dict(status_code=code, status_badge=badge, status_reason=reason)
 
 
+HAN = re.compile(r"[\u3400-\u9fff]")
+
+
+def geo_missing(geo, lang):
+    """True if cached names must be looked up again in this language."""
+    if geo.get("is_private"):
+        return False
+    country, city, country_en = geo.get("country_name") or "", geo.get("city") or "", geo.get("country_en")
+    if lang == "en":
+        return not country_en and bool(HAN.search(country + city) or not country and geo.get("country_code"))
+    return bool(country_en) and not country
+
+
+def localize_geo(geo, lang):
+    """Reduce cached names to one language. English output never contains Chinese names."""
+    if not geo:
+        return geo
+    geo = dict(geo)
+    names_en = geo.pop("country_en", ""), geo.pop("city_en", "")
+    names = geo.get("country_name") or "", geo.get("city") or ""
+    if lang == "en":
+        if geo.get("is_private"):
+            names = "Private network", ""
+        elif names_en[0]:
+            names = names_en
+        geo.update({key: "" for key in ("asn", "org") if HAN.search(geo.get(key) or "")})
+        names = ["" if HAN.search(name) else name for name in names]
+    elif not names[0]:
+        names = names_en
+    geo["country_name"], geo["city"] = "" if names[0] == "-" else names[0], names[1]
+    return geo
+
+
 def presentation(event, lang):
     view = english.presentation(event) if lang == "en" else rules.event_presentation(event)
     return {**view, **resolution(event, lang)}
@@ -195,6 +228,8 @@ def presentation(event, lang):
 
 def broadcast(event, lang):
     data = {**event, **resolution(event, lang)}
+    if "geo" in event:
+        data["geo"] = localize_geo(event["geo"], lang)
     if lang == "en":
         view = english.presentation(event)
         data.update(title=view["display_title"], summary=view["display_summary"])
