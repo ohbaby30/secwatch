@@ -21,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from hub import english, i18n
 from hub.config import HubConfig
 from hub.db import Database, OUTBOX_MAX_AGE
 from hub.plain_text import render as render_plain_text
@@ -57,19 +58,19 @@ def is_recovery_event(event: dict) -> bool:
     return (rule_id in NODE_STATE_RULES and raw.get("recovered") is True) or rule_id == "NET-305"
 
 
-def build_event_inline_keyboard(event: dict) -> dict | None:
+def build_event_inline_keyboard(event: dict, lang="zh") -> dict | None:
     if is_recovery_event(event):
         return None
     event_id = event.get("id")
     if type(event_id) is not int or event_id <= 0:
         return None
     first_row = [
-        {"text": "✅ 标记已处理", "callback_data": f"ev:resolve:{event_id}"},
-        {"text": "🔇 忽略", "callback_data": f"ev:ignore:{event_id}"},
+        {"text": i18n.tr(lang, "✅ 标记已处理"), "callback_data": f"ev:resolve:{event_id}"},
+        {"text": i18n.tr(lang, "🔇 忽略"), "callback_data": f"ev:ignore:{event_id}"},
     ]
-    second_row = [{"text": "📋 排查命令", "callback_data": f"ev:cmd:{event_id}"}]
+    second_row = [{"text": i18n.tr(lang, "📋 排查命令"), "callback_data": f"ev:cmd:{event_id}"}]
     if event.get("rule_id") not in HUB_ONLY_RULES and whitelist_source_ip(event.get("src_ip")) is not None:
-        second_row.append({"text": "🛡️ 本规则加白IP", "callback_data": f"ev:wl_ask:{event_id}"})
+        second_row.append({"text": i18n.tr(lang, "🛡️ 本规则加白IP"), "callback_data": f"ev:wl_ask:{event_id}"})
     return {"inline_keyboard": [first_row, second_row]}
 
 
@@ -82,8 +83,28 @@ def review_note(event: dict) -> str:
     return "已处理"
 
 
-def format_event_text(event: dict) -> str:
-    return render_plain_text(redact_fields(event), recovered=is_recovery_event(event))
+def format_event_text(event: dict, lang="zh") -> str:
+    render = english.render if lang == "en" else render_plain_text
+    return render(redact_fields(event), recovered=is_recovery_event(event))
+
+
+def telegram_payload(event, cfg, lang, *, message_id=None):
+    editing = message_id is not None
+    opened = event.get("status", "open") == "open"
+    note = ""
+    if editing and not opened:
+        note = f"\n\n{i18n.tr(lang, '状态')} · {i18n.tr(lang, review_note(event))}"
+    payload = {
+        "chat_id": cfg["telegram_chat_id"],
+        "text": format_event_text(event, lang)[:TELEGRAM_MESSAGE_LIMIT - len(note)] + note,
+        "disable_web_page_preview": True,
+    }
+    markup = build_event_inline_keyboard(event, lang) if opened and cfg["telegram_interactive"] else None
+    if editing:
+        payload["message_id"] = message_id
+    if markup or editing:
+        payload["reply_markup"] = markup or {"inline_keyboard": []}
+    return payload
 
 
 def is_http_url(url: str) -> bool:
@@ -628,16 +649,11 @@ class Notifier:
             return False
 
         status = event["status"]
-        note = "" if status == "open" else f"\n\n状态 · {review_note(event)}"
-        markup = build_event_inline_keyboard(event) if status == "open" and cfg["telegram_interactive"] else None
         token = urllib.parse.quote(cfg["telegram_bot_token"], safe=":")
-        result = self._send_telegram(cfg, f"https://api.telegram.org/bot{token}/editMessageText", {
-            "chat_id": cfg["telegram_chat_id"],
-            "message_id": item["message_id"],
-            "text": format_event_text(event)[:TELEGRAM_MESSAGE_LIMIT - len(note)] + note,
-            "disable_web_page_preview": True,
-            "reply_markup": markup or {"inline_keyboard": []},
-        })
+        result = self._send_telegram(
+            cfg, f"https://api.telegram.org/bot{token}/editMessageText",
+            lambda lang: telegram_payload(event, cfg, lang, message_id=item["message_id"]),
+        )
         self._sync_after = 0.0
         if result == "discarded":
             return False
@@ -754,7 +770,11 @@ class Notifier:
             LOG.warning("Notification transport failed (%s)", type(exc).__name__)
             return "failed"
 
-    def _send_telegram(self, cfg, url, payload, on_ok=None) -> str:
+    def language(self):
+        with self.db.active(self._stop) as active:
+            return (self.db.ui_language() or "zh") if active else "zh"
+
+    def _send_telegram(self, cfg, url, build_payload, on_ok=None) -> str:
         chat = cfg["telegram_chat_id"]
         interval = TELEGRAM_GROUP_INTERVAL if chat.startswith("-") else TELEGRAM_PRIVATE_INTERVAL
         with self._telegram_lock:
@@ -771,7 +791,7 @@ class Notifier:
                 if len(self._chat_next) > 128:
                     self._chat_next.popitem(last=False)
                 try:
-                    return self._send(url, payload, channel="telegram", on_ok=on_ok)
+                    return self._send(url, build_payload(self.language()), channel="telegram", on_ok=on_ok)
                 except RateLimited as exc:
                     self._chat_next[chat] = max(self._chat_next[chat], time.monotonic() + exc.retry_after)
                     if attempt or exc.retry_after > MAX_RETRY_AFTER:
@@ -781,28 +801,22 @@ class Notifier:
     def _send_all(self, event: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str, str]:
         results: Dict[str, str] = {}
         event = redact_fields(event)
-        text = format_event_text(event)
 
         if cfg["telegram_bot_token"] and cfg["telegram_chat_id"] and self._is_current(cfg):
             token = urllib.parse.quote(cfg["telegram_bot_token"], safe=":")
             tg_url = f"https://api.telegram.org/bot{token}/sendMessage"
-            payload = {
-                "chat_id": cfg["telegram_chat_id"],
-                "text": text[:TELEGRAM_MESSAGE_LIMIT],
-                "disable_web_page_preview": True,
-            }
-            if cfg["telegram_interactive"]:
-                markup = build_event_inline_keyboard(event)
-                if markup:
-                    payload["reply_markup"] = markup
             results["telegram"] = self._send_telegram(
-                cfg, tg_url, payload, lambda reply: self._remember_message(cfg, event, reply))
+                cfg, tg_url, lambda lang: telegram_payload(event, cfg, lang),
+                lambda reply: self._remember_message(cfg, event, reply))
 
         if cfg["webhook_url"] and self._is_current(cfg):
             url = cfg["webhook_url"]
+            lang = self.language()
+            event.update(i18n.resolution(event, lang))
+            text = format_event_text(event, lang)
             try:
                 results["webhook"] = (
-                    self._send(url, {"source": "secwatch", "text": text, "event": event})
+                    self._send(url, {"source": "secwatch", "lang": lang, "text": text, "event": event})
                     if is_safe_webhook_url(url, allow_private=self.config.allow_private_webhook)
                     else "failed: webhook URL disallowed"
                 )
@@ -820,14 +834,15 @@ class Notifier:
                 self._last_delivery = {"at": int(time.time()), "channels": channels}
         return delivered
 
-    def send_notice(self, text: str) -> bool:
+    def send_notice(self, text: str | Callable[[str], str]) -> bool:
         """Send one maintenance notice to Telegram. It has no event and no buttons."""
         cfg = self.get_effective_settings(include_version=True)
         if not (cfg["telegram_bot_token"] and cfg["telegram_chat_id"]):
             return False
         token = urllib.parse.quote(cfg["telegram_bot_token"], safe=":")
-        return self._send_telegram(cfg, f"https://api.telegram.org/bot{token}/sendMessage", {
-            "chat_id": cfg["telegram_chat_id"], "text": text, "disable_web_page_preview": True,
+        return self._send_telegram(cfg, f"https://api.telegram.org/bot{token}/sendMessage", lambda lang: {
+            "chat_id": cfg["telegram_chat_id"], "text": text(lang) if callable(text) else text,
+            "disable_web_page_preview": True,
         }) == "ok"
 
     def send_test(self) -> Dict[str, Any]:

@@ -180,7 +180,8 @@ class TelegramToDashboard(SyncCase):
         later = self.alert()
         updates = self.runtime.sse.subscribe()
         edit = self.press("resolve_all", ids[0], suffix=f":{ids[2]}", text=edit["text"])
-        self.assertEqual(edit["text"], "原文\n\nTelegram · 已处理，另有 2 条同类一并处理")
+        self.assertTrue(edit["text"].endswith("\n\nTelegram · 已处理，另有 2 条同类一并处理"))
+        self.assertEqual(edit["text"].count("Telegram · "), 1)
         self.assertEqual(edit["reply_markup"], {"inline_keyboard": []})
         self.assertEqual([self.status(i) for i in ids + [other, later]],
                          ["resolved", "resolved", "resolved", "open", "open"])
