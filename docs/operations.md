@@ -2,122 +2,143 @@
 
 **English** | [简体中文](运维与救援.md)
 
-For everyday commands to upgrade, back up, start, stop and view logs, see [README · Updates and Operations](../README.md#updates-and-operations). If you installed with `--project-name`, or the install directory name differs from the project name, add `-p <project>` to the `docker compose` commands on this page.
+Run Hub commands as root in the Compose directory, `/opt/secwatch-hub` by default. If a custom project name was set during installation, add `-p <project>` to `docker compose`. For upgrades, see [Upgrade and Uninstall](../README.md#upgrade-and-uninstall).
+
+## Routine commands
+
+| Action | Hub | Agent |
+| :--- | :--- | :--- |
+| Status | `docker compose ps` | `sudo systemctl status secwatch-agent` |
+| Logs | `docker compose logs --tail=100 secwatch-hub` | `sudo journalctl -u secwatch-agent -n 100 --no-pager` |
+| Stop | `docker compose stop` | `sudo systemctl stop secwatch-agent` |
+| Start | `docker compose start` | `sudo systemctl start secwatch-agent` |
+| Apply `.env` changes | `docker compose up -d` | — |
 
 ## Account recovery
 
-| Situation | What to do |
+| Situation | Resolution |
 | :--- | :--- |
-| Authenticator lost, recovery codes available | On the sign-in page, choose 改用恢复码 (use a recovery code), enter your password and a one-time recovery code, then follow the prompts to set up the authenticator again and save the new recovery codes |
-| Authenticator and recovery codes both lost | Issue an emergency recovery code on the Hub host (command below), then sign in with it as above |
-| Too many failed sign-ins | First find out which limit applies. The username, global and per-IP limits are independent, and a per-IP lock can only expire on its own |
+| Authenticator lost, recovery codes available | Select 改用恢复码 (use a recovery code) on the sign-in page and follow the prompts to set up the authenticator again |
+| Authenticator and recovery codes both lost | Issue an emergency recovery code on the Hub host |
+| Too many failed sign-ins | Reset the account or global failure count; per-IP limits must expire |
 
-### Host recovery commands
+Replace `admin` in the following commands with the actual account.
 
-For administrators of the Hub host only.
-
-Run the command you need in the Hub's Compose directory, replacing `admin` with the actual account. The commands run as container user `10001` so that SQLite helper files are not created with root ownership.
-
-**Issue a one-time emergency recovery code** (immediately revokes the account's current sessions; two-factor authentication stays on)
+Issue a one-time recovery code. Existing sessions for the account are revoked immediately, and two-factor authentication remains enabled:
 
 ```bash
 docker compose exec -u 10001 secwatch-hub python3 -m hub.cli issue-recovery-code --username admin
 ```
 
-**Reset the failure count for one user**
+Reset the failure count for an account:
 
 ```bash
 docker compose exec -u 10001 secwatch-hub python3 -m hub.cli unlock --username admin
 ```
 
-**Reset the global failure count**
+Reset the global failure count:
 
 ```bash
 docker compose exec -u 10001 secwatch-hub python3 -m hub.cli unlock --global
 ```
 
-Both unlock commands keep the existing audit records and add a `HUB-900` event. They do not affect the per-IP limit.
-
 ## Version rollback
 
-Run the Agent commands below in a root session.
+### Hub
 
-- **Hub rollback**: In the Compose directory, change the Hub image in `docker-compose.yml` to the exact version tag you used before the upgrade. If the old version is compatible with the current database, run `docker compose up -d`. If you need to restore the database, first run `docker compose down` and save a separate copy of the current data. Then restore the complete `./data/` from the backup made before the upgrade, check `.env` and the directory permissions, and run `docker compose up -d`. Restoring a backup returns the data to the time it was made.
-- **Agent rollback**: If the first readiness check after an update fails, the updater tries to roll back automatically. Before rolling back manually, confirm that the backup is the version you want. With the default state directory, run `install -m 0755 /var/lib/secwatch-agent/secwatch_agent.py.bak /opt/secwatch-agent/secwatch_agent.py && systemctl restart secwatch-agent`. If you set a custom `SECWATCH_STATE_DIR`, take the backup from that directory.
+1. Run `docker compose down` and save a separate copy of the current `./data/`.
+2. Restore `.env`, `docker-compose.yml` and the complete `./data/` from the pre-upgrade backup, preserving ownership and permissions.
+3. Confirm that the image tag is the exact pre-upgrade version, then run `docker compose up -d`.
 
-After a rollback, check the service status and logs with the [commands in the README](../README.md#updates-and-operations), and confirm the version and node reports in the dashboard.
+Data recorded after the backup is lost. If the earlier version is compatible with the current database, changing the image tag and running `docker compose up -d` is sufficient.
 
-### Update signatures
+### Agent
 
-`secwatch-update` checks the offline signature of the Agent and the updater against built-in public keys. It refuses to install when the signature is missing, a file does not match, or the version goes backwards. The running Agent is not affected.
+If the startup check fails after an update, the updater attempts to roll back automatically. To roll back to the previous version manually:
 
-- **Requirement**: The node needs `ssh-keygen` from OpenSSH 8.1 or later. If it is missing, run `sudo apt-get install -y openssh-client`, or `sudo dnf install -y openssh-clients` on the RHEL family.
-- **First update**: When upgrading from an Agent older than v4.3.0, the old updater cannot check signatures yet, so this one update still relies on trusting the Hub. Make sure the Hub is healthy first.
-- **Scope**: A first installation, or running the install command again, takes files directly from the Hub without checking a signature. Do not add or reinstall nodes if you suspect the Hub is compromised.
-- **"签名验证失败" (signature check failed) or "文件与签名清单不一致" (file does not match the signed list)**: Do not update. If the Hub was being upgraded, try once more when it is done. If the message remains, treat the Hub as possibly compromised.
-- **Downgrade**: To install an older signed version on purpose, run `sudo secwatch-update --allow-downgrade`. The updater cannot downgrade to a Hub version that ships no signature.
+```bash
+sudo install -m 0755 /var/lib/secwatch-agent/secwatch_agent.py.bak /opt/secwatch-agent/secwatch_agent.py && sudo systemctl restart secwatch-agent
+```
 
-## Temporary read-only access
+To install an earlier signed version, first roll the Hub back to the corresponding version, then run `sudo secwatch-update --allow-downgrade`.
 
-Administrators can open 节点与系统设置 → 账号安全 → 体验账号管理 (Nodes & System Settings → Account Security → Guest Accounts) and create a guest account with an expiry date. Set a password yourself, or leave it empty to generate one. A generated password is shown only once. Guests sign in at the same dashboard address, with no environment changes or restarts needed.
+## Update signatures
 
-Guest accounts see the full dashboard in read-only mode, including node names, event details, today's traffic, system diagnostics and the rule library. They can also analyze and export suspicious IPs seen across nodes. Alert events for successful and failed dashboard sign-ins are not shown to them. Node IPs are hidden and the IPs of active service visitors are partly masked. Attack source IPs, logs and host information in events may still be sensitive, so give access only to people you trust. Administrators can extend, disable, enable or delete an account at any time, and view its sign-in sources and management records. When an account expires or is disabled, its existing sessions end, and extending it does not restore them.
+`secwatch-update` verifies offline signatures against built-in public keys. It rejects updates with a missing signature, mismatched files or an older version. The running Agent is not affected.
 
-## Resource, container and collection alerts
+- **Dependency**: `ssh-keygen` from OpenSSH 8.1+. Install `openssh-client` on Debian / Ubuntu or `openssh-clients` on the RHEL family.
+- **Scope**: Does not cover initial installation, rerunning the installation command, or the first upgrade from an Agent earlier than v4.3.0.
+- **Verification failure**: Stop the update. If the Hub is being upgraded, retry once the upgrade is complete. If verification still fails, treat the Hub as potentially compromised and do not add or reinstall nodes.
 
-These conditions send a notification. Each incident is sent once.
+<a name="resource-container-and-collection-alerts"></a>
 
-| Alert | Trigger | Recovery notice |
+## Alert reference
+
+High and critical events are sent to the configured channels; other events are recorded in the dashboard only. Similar alerts are sent once per cooldown period, 300 seconds by default. Allowlists can be set by node, rule or IP.
+
+| Alert | Trigger | Recovery |
 | :--- | :--- | :--- |
-| Low disk space | Root partition at 90% for 5 minutes; raised to critical at 97% | Yes |
-| Low memory | 95% for 10 minutes | Yes |
-| High load | 1-minute load average at or above the number of CPU cores for 15 minutes | Yes |
-| Storage array fault | Software RAID, ZFS or Btrfs degraded or failed (critical), or rebuilding or reporting I/O errors (high), for 1 minute | After 5 healthy minutes |
-| Disk health fault | Failed self-check (critical); bad sectors, 90% of SSD life used, or an attribute below the vendor threshold (high). Alerts again when bad sectors grow markedly | After 5 healthy minutes |
-| Disk overheating | Hard disk 60°C, SATA SSD 70°C, NVMe 80°C, or heat reported by the disk itself, for 65 minutes | After 65 minutes at 5°C below the limit |
-| Collection failure | Any collector failing for 10 minutes, except optional ones that are not configured or installed | Yes |
-| Container exited abnormally | Non-zero exit code or killed for lack of memory; 130, 137 and 143, common after a manual stop, are only recorded | No |
-| Container restart loop | At least 3 automatic restarts in 10 minutes; at most one notification per container every 6 hours | No |
+| Low disk space | Root partition ≥ 90% for 5 minutes; raised to critical at ≥ 97% | < 87% for 5 minutes |
+| Low memory | ≥ 95% for 10 minutes | < 90% for 5 minutes |
+| High system load | 1-minute load average ≥ number of CPU cores for 15 minutes | < 80% of the core count for 5 minutes |
+| Storage array fault | Degraded, failed, rebuilding or reporting I/O errors for 1 minute | Healthy for 5 minutes |
+| Disk health fault | Failed self-assessment, bad sectors, 90% of SSD life used, or an attribute below the vendor threshold | Healthy for 5 minutes |
+| High disk temperature | HDD 60°C, SATA SSD 70°C, NVMe 80°C, or overheating reported by the disk, for 65 minutes | 5°C below the threshold for 65 minutes |
+| Node offline | No heartbeat for more than 90 seconds | Reporting resumes |
+| Collection failure | A collector fails for 10 minutes; optional collectors that are not configured or installed are excluded | Collector recovers |
+| Abnormal container exit | Non-zero exit code or out-of-memory kill; exit codes 130, 137 and 143 are recorded only | Not sent |
+| Container restart loop | ≥ 3 automatic restarts within 10 minutes; at most one alert per container every 6 hours | Not sent |
+| Monthly traffic quota | 85%, 95% and 100% reached | Not sent |
+| Daily traffic | More than 100 GB in both directions combined; once per node per day | Not sent |
 
-The Agent detects arrays automatically, with nothing to configure. Hardware RAID cards and LVM RAID need dedicated tools, so the dashboard marks them as unreadable, never as healthy. Virtual machines and containers cannot see physical disks; install the Agent on the host. Btrfs keeps its error counters, so the alert only recovers after you clear them with `btrfs device stats -z <mount point>`.
+### Adjust thresholds
+
+Set the following variables in the Hub's `.env`. They apply to all nodes, and `0` disables the corresponding alert. Run `docker compose up -d` to apply changes.
+
+| Variable | Default |
+| :--- | :--- |
+| `SECWATCH_DISK_ALERT_PCT` | `90` |
+| `SECWATCH_MEMORY_ALERT_PCT` | `95` |
+| `SECWATCH_LOAD_ALERT_PCT` | `100` (the number of CPU cores) |
+| `SECWATCH_DAILY_TRAFFIC_ALERT_GB` | `100` |
+
+Recovery thresholds for disk, memory and load are 3, 5 and 20 percentage points below the alert thresholds. Durations and the 97% critical disk threshold are fixed. Monthly traffic quotas are set per node in the dashboard.
+
+### Storage arrays
+
+Software RAID, ZFS and Btrfs are detected automatically. Hardware RAID controllers and LVM RAID are shown only as 无法读取状态 (status unreadable). Virtual machines and containers cannot access physical disks; install the Agent on the host. Btrfs error counters must be cleared with `btrfs device stats -z <mount point>` after the fault is resolved before the alert can recover.
 
 ### Enable disk health checks
 
-For physical machines, and virtual machines with real disks passed through. An ordinary VPS uses virtual disks and does not need this. On each server to be checked, run the following (on the RHEL family, use `dnf` instead of `apt-get`):
+For physical machines and virtual machines with passthrough disks. Requires smartctl 7.0+. On the RHEL family, replace `apt-get` with `dnf`.
 
 ```bash
-sudo apt-get install -y smartmontools
+sudo apt-get install -y smartmontools && sudo secwatch-update
 ```
 
-```bash
-sudo secwatch-update
-```
+Once enabled, a read-only check runs hourly. It does not start self-tests or wake sleeping disks. The check runs as root without access to the network or node token, and only the last four characters of serial numbers are reported. Results appear under **系统诊断** (System Diagnostics). To check immediately, run `sudo systemctl start secwatch-smart.service`.
 
-Once the updater finds `smartctl`, it enables `secwatch-smart.timer`, a read-only check every hour. It starts no self-tests and does not wake sleeping disks. The task runs as root but has no network access and does not read the node key; the Agent itself still has no access to disk devices. Only the last four characters of a serial number are reported. See the results under Settings → System Diagnostics, or check at once with `sudo systemctl start secwatch-smart.service`.
+To disable the checks, uninstall `smartmontools` and run `sudo secwatch-update` again. SMART cannot predict all disk failures and is not a substitute for backups.
 
-To disable it, uninstall `smartmontools` and run `sudo secwatch-update` again. smartctl 7.0 or later is required. Some disks fail without any warning, so always keep backups.
+## Notification channels
 
-### Adjust resource thresholds
+- **Telegram**: `/status` returns node status and `/pending` lists open alerts. Group chats are query-only by default; restrict the allowed user IDs before enabling alert handling.
+- **Webhook**: Retries independently of Telegram. Private addresses are blocked by default and can be allowed with `SECWATCH_ALLOW_PRIVATE_WEBHOOK=true`. Loopback, link-local and cloud metadata addresses are always blocked.
 
-Adjust the resource thresholds in the Hub's `.env`. They apply to all nodes:
+## Data retention
 
-| Variable | Default | Recovery at the default threshold |
-| :--- | :--- | :--- |
-| `SECWATCH_DISK_ALERT_PCT` | `90` | Below 87% for 5 minutes |
-| `SECWATCH_MEMORY_ALERT_PCT` | `95` | Below 90% for 5 minutes |
-| `SECWATCH_LOAD_ALERT_PCT` | `100` | Below 80% for 5 minutes |
+| Data | Default retention |
+| :--- | :--- |
+| Critical and high events | 30 days; open or ongoing events are not deleted automatically |
+| Medium events | 14 days |
+| Informational events | 7 days |
+| Dashboard sign-in history | 7 days; records used to identify new IPs are kept for 90 days |
+| IP geolocation cache | 30 days |
 
-- Values range from 0 to 100; `0` turns the alert off. Variables missing from `.env` use the default, so add a line only to change one.
-- Run `docker compose up -d` in the Compose directory to apply changes.
-- The recovery level follows the threshold: 3 points below it for disk, 5 for memory and 20 for load.
-- A load of 100% means the 1-minute load average equals the number of CPU cores, for example 2 on a 2-core server.
-- Only the root partition is checked for disk space. The durations and the 97% critical level for disk are fixed.
+The dashboard shows a notice when 100 open high-severity alerts exceed the retention period or the database reaches 500 MB. Expired alerts marked as handled in bulk are permanently deleted at the next cleanup.
 
-## Notifications and data retention
+## Read-only guest accounts
 
-- **Telegram**: Uses outbound long polling and supports `/status` and `/pending` to check the running status and open events. In group chats only queries are allowed by default. Before allowing actions there, you must configure the permitted user IDs.
-- **Review status sync**: When you handle an alert in the dashboard or in Telegram, the other side updates automatically. Similar alerts within the cooldown are pushed only once, so after handling one in Telegram you can choose to handle the rest together. Messages sent before upgrading to a version with this feature are not updated automatically.
-- **Webhook**: Retries independently of Telegram. Private addresses are blocked by default and can be allowed with `SECWATCH_ALLOW_PRIVATE_WEBHOOK=1`. Loopback, link-local, cloud metadata and other restricted addresses are always rejected.
-- **Data retention**: By default, high and critical events are kept for 30 days, and those that are unreviewed or still ongoing are never deleted automatically. Medium events are kept for 14 days and informational for 7 days. Login history is kept for 7 days, and the records used to recognize logins from new IPs for 90 days.
-- **Backlog reminder**: When 100 high or critical alerts are still unreviewed past the retention period, or the database reaches 500 MB, the dashboard shows a reminder at the top and Telegram sends one at most once a week. After you mark these alerts as handled in bulk from the dashboard, the next cleanup deletes them permanently.
-- **IP geolocation**: Public IPs are looked up through `ipwho.is` by default and results are cached locally for 30 days. To change this on an existing instance, see [GeoIP privacy and how to turn it off](install-hub.md#geoip-privacy-and-how-to-turn-it-off).
+Create read-only accounts with an expiry date under **节点与系统设置 → 账号安全 → 体验账号管理** (Nodes & System Settings → Account Security → Guest Accounts). They can be extended, disabled or deleted at any time.
+
+Guest accounts can view node names, event details, traffic and system diagnostics. Node IPs are hidden, service visitor IPs are partially masked, and dashboard sign-in events are not shown. Source IPs, logs and host information in event details may still be sensitive; grant access only to trusted individuals.

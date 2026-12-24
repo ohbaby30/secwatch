@@ -2,56 +2,57 @@
 
 **English** | [简体中文](手动部署.md)
 
-Use this guide if you want to manage the Compose file and reverse proxy yourself. You need:
+For environments where Docker Compose and the reverse proxy are managed directly. Prerequisites:
 
-- A Linux host (AMD64 / ARM64) with Docker and the Compose plugin installed
-- An HTTPS domain that browsers and all nodes can reach
-- An account that can manage Docker and the data directory
+- A Linux host (AMD64 / ARM64) with Docker and Compose v2
+- An HTTPS domain reachable from browsers and all nodes
 
-## 1. Prepare the directory and configuration
+Run all commands below as root.
 
-Run on the Hub server:
+## 1. Prepare the files
 
 ```bash
 umask 077
-mkdir secwatch-hub && cd secwatch-hub
+mkdir -p /opt/secwatch-hub && cd /opt/secwatch-hub
 curl -fL https://raw.githubusercontent.com/ohbaby30/secwatch/main/secwatch-hub/docker-compose.yml -o docker-compose.yml
 curl -fL https://raw.githubusercontent.com/ohbaby30/secwatch/main/secwatch-hub/.env.example -o .env.example
 cp -n .env.example .env
-chmod 600 .env
-sudo install -d -m 700 -o 10001 -g 10001 ./data
-vi .env
+install -d -m 700 -o 10001 -g 10001 ./data
 ```
 
-## 2. Configure privacy and listening settings
+The `latest` image is used by default. For production, specify an [exact version](https://github.com/ohbaby30/secwatch/releases) in `docker-compose.yml`.
 
-If you do not want public IPs to be sent to an external geolocation service, set `SECWATCH_GEOIP_ENABLED=false` in `.env` before the first start.
+## 2. Configure `.env`
 
-The [configuration template](../secwatch-hub/.env.example) listens on `0.0.0.0:8780` and enables secure cookies by default. We recommend that browsers and Agents all connect over HTTPS.
+| Deployment | `SECWATCH_BIND_ADDR` | `SECWATCH_TRUST_PROXY` | `SECWATCH_TRUSTED_PROXIES` |
+| :--- | :--- | :--- | :--- |
+| Reverse proxy on the same host | `127.0.0.1` | `true` | Gateway address of the Hub's Docker network |
+| Reverse proxy on another host | Private or tunnel address of the Hub host | `true` | Private source address of the reverse proxy |
+| No reverse proxy (trusted private networks only) | Private address of the Hub host | `false` | Leave empty |
 
-| Deployment | Recommended configuration |
-| :--- | :--- |
-| Reverse proxy on the same host (host process) | Set `SECWATCH_BIND_ADDR=127.0.0.1`; see the [Caddy example](../secwatch-hub/Caddyfile.example) |
-| Reverse proxy on a separate host | Bind to the Hub's private or tunnel address and allow only the proxy host through the firewall; see the [Nginx Proxy Manager example](../secwatch-hub/npm-advanced.conf.example) to turn off SSE buffering |
-| Direct access without a reverse proxy | Set `SECWATCH_TRUST_PROXY=false` to ignore forwarded headers. Never expose the plaintext management port to the internet |
+- **Trusted proxies**: Specify the source address the Hub actually observes. A reverse proxy on the same host reaches the Hub through Docker port mapping, so the source is the gateway address, not `127.0.0.1`. An incorrect value results in wrong sign-in source IPs and affects sign-in rate limiting.
+- **HTTPS**: `SECWATCH_SECURE_COOKIE` is enabled by default, which requires the dashboard to be accessed over HTTPS. Without a reverse proxy it must be set to `false`, in which case credentials and reported data are transmitted in plaintext. Do not expose port 8780 to the public internet.
+- **Privacy**: To disable external IP geolocation, set `SECWATCH_GEOIP_ENABLED=false` before the first start. See [GeoIP privacy](install-hub.md#geoip-privacy).
 
-With a reverse proxy, keep `SECWATCH_TRUST_PROXY=true` and set `SECWATCH_TRUSTED_PROXIES` explicitly to the **proxy source IP or range that the Hub actually sees**. With container networking, this may differ from the address the host listens on.
-
-## 3. Start and sign in
+## 3. Start the Hub
 
 ```bash
-docker compose config --quiet
-docker compose pull
-docker compose up -d
-docker compose ps
+docker compose config --quiet && docker compose pull && docker compose up -d
 ```
 
-Open the dashboard at your HTTPS domain. The default administrator account is `admin`. `SECWATCH_ADMIN_PASS` only takes effect when the database is first created. If you did not set it, read the generated initial password in a private terminal on the Hub server:
+For a reverse proxy on the same host, look up the gateway address, set it as `SECWATCH_TRUSTED_PROXIES`, and run `docker compose up -d` again to apply it:
 
 ```bash
-sudo cat ./data/secwatch.db.initial-password
+docker inspect secwatch-hub -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}'
 ```
 
-After signing in, change the password and delete the initial password file. We recommend enabling two-factor authentication and storing the recovery codes offline. Then [add your first server](../README.md#add-your-first-server).
+`docker compose down` removes the network, and the gateway address may change when it is recreated. Verify the address again afterwards.
 
-For upgrades, backups and everyday commands, see [README · Updates and Operations](../README.md#updates-and-operations).
+## 4. Configure the reverse proxy
+
+The reverse proxy must disable response buffering so that the real-time event stream (SSE) works correctly. Reference configurations:
+
+- [Caddy](../secwatch-hub/Caddyfile.example)
+- [Nginx Proxy Manager](../secwatch-hub/npm-advanced.conf.example)
+
+Confirm that `https://<domain>/healthz` returns `{"status":"ok"}`, then [sign in](../README.md#2-sign-in) and [add a server](../README.md#3-add-a-server).
