@@ -26,11 +26,11 @@ The `latest` image is used by default. For production, specify an [exact version
 
 | Deployment | `SECWATCH_BIND_ADDR` | `SECWATCH_TRUST_PROXY` | `SECWATCH_TRUSTED_PROXIES` |
 | :--- | :--- | :--- | :--- |
-| Reverse proxy on the same host | `127.0.0.1` | `true` | Gateway address of the Hub's Docker network |
+| Reverse proxy on the same host | `127.0.0.1` | `true` | Leave empty |
 | Reverse proxy on another host | Private or tunnel address of the Hub host | `true` | Private source address of the reverse proxy |
 | No reverse proxy (trusted private networks only) | Private address of the Hub host | `false` | Leave empty |
 
-- **Trusted proxies**: Specify the source address the Hub actually observes. A reverse proxy on the same host reaches the Hub through Docker port mapping, so the source is the gateway address, not `127.0.0.1`. An incorrect value results in wrong sign-in source IPs and affects sign-in rate limiting.
+- **Trusted proxies**: The Hub accepts visitor IPs only from trusted proxies. When left empty, all private sources are trusted, which suits a same-host reverse proxy with the Hub listening on `127.0.0.1` only; the related startup log notice can be ignored. Do not set `127.0.0.1` for a same-host reverse proxy: inside the container, the Hub sees the Docker gateway as the source, and all visitors would appear under a single IP.
 - **HTTPS**: `SECWATCH_SECURE_COOKIE` is enabled by default, which requires the dashboard to be accessed over HTTPS. Without a reverse proxy it must be set to `false`, in which case credentials and reported data are transmitted in plaintext. Do not expose port 8780 to the public internet.
 - **Privacy**: To disable external IP geolocation, set `SECWATCH_GEOIP_ENABLED=false` before the first start. See [GeoIP privacy](install-hub.md#geoip-privacy).
 
@@ -39,14 +39,6 @@ The `latest` image is used by default. For production, specify an [exact version
 ```bash
 docker compose config --quiet && docker compose pull && docker compose up -d
 ```
-
-For a reverse proxy on the same host, look up the gateway address, set it as `SECWATCH_TRUSTED_PROXIES`, and run `docker compose up -d` again to apply it:
-
-```bash
-docker inspect secwatch-hub -f '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}'
-```
-
-`docker compose down` removes the network, and the gateway address may change when it is recreated. Verify the address again afterwards.
 
 ## 4. Configure the reverse proxy
 

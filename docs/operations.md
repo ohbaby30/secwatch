@@ -42,6 +42,20 @@ Reset the global failure count:
 docker compose exec -u 10001 secwatch-hub python3 -m hub.cli unlock --global
 ```
 
+## Incorrect visitor IPs
+
+If dashboard sign-in records and node IPs all show the same private address (such as `172.18.0.1`), `SECWATCH_TRUSTED_PROXIES` is usually misconfigured. This also makes all visitors share one sign-in failure limit and disables new-IP sign-in alerts. Agent installation, updates and event reporting are not affected.
+
+Check `.env`, then run `docker compose up -d` after making changes:
+
+| Deployment | `SECWATCH_TRUSTED_PROXIES` |
+| :--- | :--- |
+| Manual deployment, reverse proxy on the same host | Leave empty, and confirm `SECWATCH_BIND_ADDR=127.0.0.1` |
+| Reverse proxy on another host | Private source address of the reverse proxy |
+| Installed with `install-hub` | Keep the generated value; in `npm-same` mode it must match the current IP of the NPM container |
+
+Changes apply to new records only. If the problem persists, confirm that the reverse proxy passes `X-Forwarded-For`.
+
 ## Version rollback
 
 ### Hub
