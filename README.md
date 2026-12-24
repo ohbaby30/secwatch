@@ -17,7 +17,7 @@
 
 <p align="center">
   <strong>Self-hosted security event monitoring and correlation for Linux servers</strong><br>
-  Collect, correlate and alert on logins, privilege escalation, ports and container events across your servers.
+  Watch security events, system load and disk status across your servers, and get alerted when something goes wrong.
 </p>
 
 <p align="center">
@@ -30,30 +30,64 @@
   <a href="#how-it-works">How It Works</a>
 </p>
 
-SecWatch is a self-hosted security dashboard for Debian / Ubuntu servers. Each monitored server runs a lightweight Agent that reports security events. The Hub runs as a single container and handles storage, correlation and alerting. You can review and act on alerts in the browser or in Telegram. **The dashboard never needs SSH keys to your servers.**
+SecWatch is a self-hosted security dashboard for Debian / Ubuntu servers. Each monitored server runs a lightweight Agent that reports security events and system status. The Hub runs as a single container and handles storage, correlation and alerting. You can review and act on alerts in the browser or in Telegram. **The dashboard never needs SSH keys to your servers.**
 
 | Component | Runs on | Role |
 | :--- | :--- | :--- |
 | **Hub** | One Linux server with Docker | Serves the dashboard, stores and analyzes events, sends alerts |
-| **Agent** | Every monitored Debian / Ubuntu server | Collects security events and reports them to the Hub over HTTPS |
+| **Agent** | Every monitored Debian / Ubuntu server | Collects security events and system status and reports them to the Hub over HTTPS |
 
 > [!NOTE]
 > The dashboard and notifications are currently in Chinese only. The installer and the documentation are available in both English and Chinese.
 
 ## Features
 
+### Security events
+
 | Capability | Coverage |
 | :--- | :--- |
-| **System change auditing** | SSH authentication, `sudo` / `su` escalation, account changes, changes to critical files and systemd timers, suspicious processes |
-| **Port monitoring** | New listening ports; critical ports missing for two consecutive checks, and their recovery |
-| **Container diagnostics** | Abnormal exits, `OOMKilled`, restart count changes; privileged containers and host root mounts |
-| **Proxy service visitors** | Active connection sources for Xray, sing-box, v2ray, frps and similar services; FRP log anomalies; monthly traffic quota warnings |
-| **Resource usage** | Alerts for a nearly full root partition, or sustained high memory or load, and their recovery |
-| **Storage arrays** | Detects software RAID, ZFS and Btrfs automatically; alerts on degraded or failed arrays and I/O errors, and on recovery; hardware RAID cards are listed as unreadable |
-| **Disk health** | Optional, for machines with direct access to their disks: reads SMART data and alerts on failed self-checks, bad sectors, worn-out SSDs and overheating |
-| **Collection health** | Node heartbeats, collector status, missing permissions or logs, so that "no alerts" is never confused with "not collecting" |
+| **Logins and privilege escalation** | Successful and failed SSH logins, `sudo` / `su` escalation, account and password changes; a login that follows repeated failures from the same IP is raised to critical |
+| **Critical files** | Additions, changes and deletions in account and `sudoers` files, SSH configuration and `authorized_keys`, cron jobs, systemd services and timers |
+| **Suspicious processes** | Programs running from temporary directories or after their file was deleted, and commands that look like reverse shells, miners or download-and-run |
+| **Listening ports** | New listening ports; critical ports you specify that stop listening, and their recovery |
+| **Web and firewall** | Sensitive path probes, injection and path traversal in Caddy / Nginx logs; Fail2ban bans and frequent firewall blocks |
+| **Containers** | Abnormal exits, out-of-memory kills and restart loops; privileged containers and host root mounts |
+| **Proxies and FRP** | Active connection sources for Xray, sing-box, v2ray, frps and similar services; FRP authentication failures and tunnel errors |
 
-When a login looks suspicious, open the event to trace earlier failed attempts, use the cross-node IP view to see what the same address did on other servers, then copy the suggested commands and verify on the host. SecWatch only records your review. It never blocks IPs automatically or runs dashboard commands on your nodes.
+### System status
+
+| Capability | Coverage |
+| :--- | :--- |
+| **System load** | Root partition space, memory and load average, with alerts when a threshold is exceeded for a sustained period |
+| **Storage arrays** | Detects software RAID, ZFS and Btrfs automatically; alerts on degraded, failed or rebuilding arrays and I/O errors; hardware RAID cards and LVM RAID are only listed as unreadable |
+| **Disk health** | Optional, for machines with direct access to their disks: reads SMART data to find failed self-checks, bad sectors, worn-out SSDs and overheating. [How to enable](docs/operations.md#enable-disk-health-checks) |
+| **Traffic** | Usage for today and the current billing cycle; alerts for monthly quotas and high daily traffic |
+| **Nodes and collection** | Offline nodes, failing collectors, missing permissions or logs, so that "no alerts" is never confused with "not collecting" |
+
+### Notifications
+
+High and critical alerts can be sent to **Telegram** and a **webhook**. Other events are only recorded in the dashboard. Set this up under **节点与系统设置 → 告警推送** (Nodes & System Settings → Notifications), where you can also send a test message. System status alerts are triggered by default as follows:
+
+| Alert | Default trigger | Recovery notice |
+| :--- | :--- | :---: |
+| Low disk space | Root partition at 90% for 5 minutes; raised to critical at 97% | Yes |
+| Low memory | 95% for 10 minutes | Yes |
+| High load | 1-minute load average at or above the number of CPU cores for 15 minutes | Yes |
+| Storage array fault | Degraded, failed, rebuilding or reporting I/O errors for 1 minute | Yes |
+| Disk health fault | Failed self-check, bad sectors, 90% of SSD life used, or sustained overheating | Yes |
+| Node offline | No heartbeat for more than 90 seconds | Yes |
+| Collection failure | A collector failing for 10 minutes | Yes |
+| Traffic limit | 85%, 95% and 100% of the monthly quota, or more than 100 GB in both directions in one day | No |
+
+- **Less noise**: Similar alerts within the cooldown are sent only once, and you can whitelist by node, rule or IP.
+- **Handle alerts in Telegram**: Mark as handled, ignore, whitelist an IP or get investigation commands. The status syncs both ways with the dashboard. `/status` shows your nodes and `/pending` lists open alerts.
+- **Adjust thresholds**: Change the disk, memory, load and daily traffic thresholds in the Hub's `.env`, or set them to `0` to turn them off. Monthly quotas are set per node in the dashboard. For the full trigger and recovery conditions, see [Operations and Recovery](docs/operations.md#resource-container-and-collection-alerts).
+
+### Dashboard and investigation
+
+When a login looks suspicious, open the event to trace earlier failed attempts, use the cross-node IP view to see what the same address did on other servers, then copy the suggested commands and verify on the host. To show the dashboard to someone else, create a [read-only guest account](docs/operations.md#temporary-read-only-access) with an expiry date.
+
+SecWatch only records your review. It never blocks IPs automatically or runs dashboard commands on your nodes.
 
 ## Security by Design
 
@@ -107,7 +141,7 @@ If you already run Nginx, Caddy or Nginx Proxy Manager, or if the installation f
 
 ### Add your first server
 
-Monitored servers need Python 3.8+ and systemd.
+Monitored servers need Python 3.8+ and systemd. Later updates also need `ssh-keygen` from OpenSSH 8.1 or later to verify signatures.
 
 1. In the dashboard, open **节点与系统设置 → 服务器节点** (Nodes & System Settings → Server Nodes) and create a node.
 2. Run the generated install command on the server you want to monitor.
@@ -152,7 +186,7 @@ Debian / Ubuntu                         Docker Compose
 
 - **Collection**: The Agent is normally limited to `CPUQuota=10%` and `MemoryMax=80M`. While offline, it stores events in a 5 MiB local queue and sends them after reconnecting. The Hub removes duplicates.
 - **Storage**: The Hub uses SQLite in WAL mode. The front end does not depend on any external CDN.
-- **Updates**: The updater downloads files from an authenticated Hub endpoint, verifies the SHA-256 checksum and syntax before replacing them, and attempts to roll back if startup fails.
+- **Updates**: The updater downloads files from an authenticated Hub endpoint, checks the offline signature, version and syntax before replacing them, and attempts to roll back if startup fails.
 
 ## Security and Contributing
 
