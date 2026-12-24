@@ -18,7 +18,7 @@ Run Hub commands as root in the Compose directory, `/opt/secwatch-hub` by defaul
 
 | Situation | Resolution |
 | :--- | :--- |
-| Authenticator lost, recovery codes available | Select 改用恢复码 (use a recovery code) on the sign-in page and follow the prompts to set up the authenticator again |
+| Authenticator lost, recovery codes available | Select **Use recovery code** on the sign-in page and follow the prompts to set up the authenticator again |
 | Authenticator and recovery codes both lost | Issue an emergency recovery code on the Hub host |
 | Too many failed sign-ins | Reset the account or global failure count; per-IP limits must expire |
 
@@ -131,7 +131,7 @@ Recovery thresholds for disk, memory and load are 3, 5 and 20 percentage points 
 
 ### Storage arrays
 
-Software RAID, ZFS and Btrfs are detected automatically. Hardware RAID controllers and LVM RAID are shown only as 无法读取状态 (status unreadable). Virtual machines and containers cannot access physical disks; install the Agent on the host. Btrfs error counters must be cleared with `btrfs device stats -z <mount point>` after the fault is resolved before the alert can recover.
+Software RAID, ZFS and Btrfs are detected automatically. Hardware RAID controllers and LVM RAID are shown only as "Status unavailable". Virtual machines and containers cannot access physical disks; install the Agent on the host. Btrfs error counters must be cleared with `btrfs device stats -z <mount point>` after the fault is resolved before the alert can recover.
 
 ### Enable disk health checks
 
@@ -141,14 +141,22 @@ For physical machines and virtual machines with passthrough disks. Requires smar
 sudo apt-get install -y smartmontools && sudo secwatch-update
 ```
 
-Once enabled, a read-only check runs hourly. It does not start self-tests or wake sleeping disks. The check runs as root without access to the network or node token, and only the last four characters of serial numbers are reported. Results appear under **系统诊断** (System Diagnostics). To check immediately, run `sudo systemctl start secwatch-smart.service`.
+Once enabled, a read-only check runs hourly. It does not start self-tests or wake sleeping disks. The check runs as root without access to the network or node token, and only the last four characters of serial numbers are reported. Results appear under **Settings → Diagnostics**. To check immediately, run `sudo systemctl start secwatch-smart.service`.
 
 To disable the checks, uninstall `smartmontools` and run `sudo secwatch-update` again. SMART cannot predict all disk failures and is not a substitute for backups.
 
 ## Notification channels
 
 - **Telegram**: `/status` returns node status and `/pending` lists open alerts. Group chats are query-only by default; restrict the allowed user IDs before enabling alert handling.
-- **Webhook**: Retries independently of Telegram. Private addresses are blocked by default and can be allowed with `SECWATCH_ALLOW_PRIVATE_WEBHOOK=true`. Loopback, link-local and cloud metadata addresses are always blocked.
+- **Webhook**: Retries independently of Telegram. Private addresses are blocked by default and can be allowed with `SECWATCH_ALLOW_PRIVATE_WEBHOOK=true`. Loopback, link-local and cloud metadata addresses are always blocked. The `lang` field (`en` or `zh`) in the payload indicates the message language.
+
+## Language
+
+An administrator can switch between English and Simplified Chinese under **Display and account → Language** in the upper right. The setting applies to the entire Hub, including Telegram messages, webhooks and bot commands. Telegram messages already sent are not translated immediately; they adopt the current language when their alert status is next updated.
+
+On a new Hub, the initial language follows the browser of the first administrator to sign in. A Hub upgraded from an earlier version remains in Chinese until changed. Guest accounts can select a language for their own browser only.
+
+Original records in event details are preserved as collected and may contain Chinese text.
 
 ## Data retention
 
@@ -164,6 +172,6 @@ The dashboard shows a notice when 100 open high-severity alerts exceed the reten
 
 ## Read-only guest accounts
 
-Create read-only accounts with an expiry date under **节点与系统设置 → 账号安全 → 体验账号管理** (Nodes & System Settings → Account Security → Guest Accounts). They can be extended, disabled or deleted at any time.
+Create read-only accounts with an expiry date under **Settings → Account security → Guest accounts**. They can be extended, disabled or deleted at any time.
 
 Guest accounts can view node names, event details, traffic and system diagnostics. Node IPs are hidden, service visitor IPs are partially masked, and dashboard sign-in events are not shown. Source IPs, logs and host information in event details may still be sensitive; grant access only to trusted individuals.
