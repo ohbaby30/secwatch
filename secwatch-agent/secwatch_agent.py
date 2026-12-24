@@ -35,7 +35,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "4.3.0"
+AGENT_VERSION = "4.4.0"
 CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
@@ -83,7 +83,8 @@ RE_SUDO_FAIL_MARKER = re.compile(
     re.I,
 )
 RE_SUDO_COMMAND = re.compile(r"\bCOMMAND=(.+)")
-RE_SU_FAIL = re.compile(r"(?:FAILED SU|pam_unix\(su:auth\): authentication failure).*?(?:user=(\S+)|for\s+(\S+))")
+# su writes one such line for every attempt. The PAM lines around it would only repeat it.
+RE_SU = re.compile(r"(FAILED SU )?\(to (\S+)\) (\S*) on (\S+)")
 ACCOUNT_TOOLS = ("useradd", "usermod", "userdel", "groupadd", "passwd", "chpasswd", "adduser", "deluser", "gpasswd")
 RE_ACCOUNT_USER = re.compile(
     r"(?:\bnew user:\s*name=|\bpassword (?:changed|change failed) for (?:user )?|"
@@ -1099,20 +1100,25 @@ def parse_ssh_auth_lines(
                 })
                 continue
 
-        m_su = RE_SU_FAIL.match(message) if ident == "su" else None
+        m_su = RE_SU.fullmatch(message) if ident == "su" else None
         if m_su:
-            target_u = m_su.group(1) or m_su.group(2) or "root"
+            failed, account, actor, _ = m_su.groups()
+            # Files name only the login account. For journald, _trusted_auth_line has checked the real UID.
+            if actor == "root" and batch_source != "journald":
+                continue
+            actor = actor or "unknown"
             events.append({
                 "rule_id": "PRIV-103",
                 "ts": ts,
-                "severity": "high",
+                "severity": "high" if failed or account == "root" else "medium",
                 "category": "privilege",
-                "title": f"su 提权失败: {target_u}",
-                "summary": f"检测到向 {target_u} 的 su 认证失败",
+                "title": f"su {'切换失败' if failed else '切换账号'}: {actor} → {account}",
+                "summary": f"{actor} 使用 su 切换到 {account}" + ("失败" if failed else ""),
                 "src_ip": "",
-                "target": target_u,
+                "target": actor,
                 "count": 1,
-                "raw": {"line": redact_node_secret(line)[:400]},
+                "raw": {"actor": actor, "su_target": account, "outcome": "auth_failed" if failed else "su",
+                        "line": redact_node_secret(line)[:400]},
             })
             continue
 
@@ -1302,6 +1308,7 @@ def _read_journal(
 
 # Newer Ubuntu releases install sudo-rs and the original sudo under these resolved paths.
 SUDO_EXECUTABLES = {"/usr/bin/sudo", "/bin/sudo", "/usr/bin/sudo.ws", "/usr/lib/cargo/bin/sudo"}
+SU_EXECUTABLES = {"/usr/bin/su", "/bin/su"}
 SSH_JOURNAL_UNITS = {"ssh.service", "sshd.service", "ssh@.service", "sshd@.service", "sshd-session.service"}
 
 
@@ -1315,9 +1322,12 @@ def _trusted_auth_line(item: Dict[str, Any]) -> Optional[str]:
         unit in SSH_JOURNAL_UNITS or
         (unit.startswith(("ssh@", "sshd@", "sshd-session@")) and unit.endswith(".service"))
     )
-    # sudo's syslog record can carry the invoking user's real UID.
-    trusted_sudo = ident == "sudo" and item.get("_EXE") in SUDO_EXECUTABLES
-    if item.get("_UID") != "0" and not (ident in {"ssh", "sshd", "sshd-session"} and ssh_unit) and not trusted_sudo:
+    # Records of sudo and su carry the invoking user's real UID.
+    trusted_exe = item.get("_EXE") in {"sudo": SUDO_EXECUTABLES, "su": SU_EXECUTABLES}.get(ident, ())
+    if item.get("_UID") != "0" and not (ident in {"ssh", "sshd", "sshd-session"} and ssh_unit) and not trusted_exe:
+        return None
+    # root needs no password for su and gains nothing, as in service scripts and cron jobs.
+    if ident == "su" and item.get("_UID") == "0":
         return None
     pid = item.get("_PID")
     # Keep the PID in su/account-management evidence.
@@ -2208,9 +2218,30 @@ def _gap_event(path: str, limit: int) -> Dict[str, Any]:
 
 
 def collect_firewall(state: StateStore, max_lines: int, *, issues=None) -> Tuple[List[Dict[str, Any]], bool]:
+    """Read Fail2ban's own log, and firewall blocks from the kernel log."""
     events: List[Dict[str, Any]] = []
     active = False
-    for path in ("/var/log/fail2ban.log", "/var/log/ufw.log", "/var/log/kern.log"):
+    paths = ["/var/log/fail2ban.log"]
+    records = None
+    journal_issues: List[str] = []
+    # Debian 12 and later have no kernel log files by default. A container never sees kernel messages.
+    if shutil.which("journalctl") and not os.path.exists("/run/systemd/container"):
+        records, recovered = _read_journal(
+            state, "journal_kernel_cursor", ["_TRANSPORT=kernel"], max_lines, issues=journal_issues,
+        )
+    if records is None:
+        paths += ["/var/log/ufw.log", "/var/log/kern.log"]
+        if issues is not None and not any(os.path.exists(path) for path in paths[1:]):
+            issues.extend(journal_issues)
+    else:
+        active = True
+        if issues is not None:
+            issues.extend(journal_issues)
+        if recovered:
+            events.append(_journal_recovery_event("journald"))
+        events.extend(parse_firewall_lines(
+            item["MESSAGE"] for item in records if isinstance(item.get("MESSAGE"), str)))
+    for path in paths:
         if os.path.exists(path):
             active = True
             lines, skipped = read_incremental_lines(path, state, max_lines, issues=issues)
