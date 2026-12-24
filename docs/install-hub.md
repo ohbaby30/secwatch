@@ -120,7 +120,7 @@ If installation fails, the wizard retains existing files and data. It performs n
 
 ## GeoIP privacy
 
-By default, the Hub queries [ipwho.is](https://ipwhois.io/privacy) for the location of public IPs from logins, visitors and security event sources. Requests contain only the IP being queried; the provider can also see the Hub's egress IP. Private and reserved addresses are not sent. Results are cached locally for 30 days.
+By default, the Hub queries [ipwho.is](https://ipwhois.io/privacy) for the location of public IPs from logins, visitors and security event sources. Requests contain only the IP being queried; the provider can also see the Hub's egress IP. Private and reserved addresses are not sent. Results are cached locally for 30 days, separately for each interface language. After a language change, displayed addresses are queried again if no result is cached in that language.
 
 To disable queries:
 

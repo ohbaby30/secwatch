@@ -287,7 +287,7 @@ def presentation(event, *, compact=False):
     gone = event.get("presence_state") == "gone" or raw.get("target_gone_at_ingest") is True
     recovered = rule in rules.NODE_STATE_RULES and raw.get("recovered") is True
     title, summary = name, FALLBACK
-    steps = ["Verify the timestamp, target and original record against expected activity."]
+    steps = ["Verify the timestamp, target and event record against expected activity."]
     extra = {}
     if rule == "TEST-000":
         title, summary, steps = "Test notification", "SecWatch Hub notification delivery test.", []
@@ -489,7 +489,10 @@ def render(event, recovered):
     view = presentation(event, compact=True)
     level = "🟢" if recovered else LEVELS.get(str(event.get("severity") or "").lower(), LEVELS["info"])
     node = _text(event.get("node_name") or event.get("node_id")) or "-"
-    lines = [f"{level} {view['display_title']} · {node}", _clean(view["display_summary"], DETAIL_LIMIT)]
+    summary = view["display_summary"]
+    if summary == FALLBACK:
+        summary = "Review this event in the SecWatch dashboard for details."
+    lines = [f"{level} {view['display_title']} · {node}", _clean(summary, DETAIL_LIMIT)]
     lines.extend(view["action_steps"][:1])
     lines += ["", "—— Technical details ——"]
     ts = event.get("ts")
@@ -499,6 +502,4 @@ def render(event, recovered):
     if event.get("src_ip"):
         lines.append(f"Source IP: {_text(event['src_ip'])}")
     lines.append(f"Rule: {_text(event.get('rule_id')) or '-'}")
-    if event.get("rule_id") != "TEST-000":
-        lines.append(f"Original record: {_clean(event.get('title'), 200) or '-'} | {_clean(event.get('summary'), DETAIL_LIMIT) or '-'}")
     return "\n".join(lines)
