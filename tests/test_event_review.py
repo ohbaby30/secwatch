@@ -76,6 +76,16 @@ class EvidenceTests(unittest.TestCase):
                                             batch_source="/var/log/auth.log")
         self.assertEqual((event["target"], event["raw"]["su_target"]), ("bob", "root"))
 
+    def test_users_changing_their_own_password_are_reported(self):
+        item = dict(SYSLOG_IDENTIFIER="passwd", _UID="1000", _EXE="/usr/bin/passwd", _PID="7",
+                    MESSAGE="pam_unix(passwd:chauthtok): password changed for bob")
+        event, = agent.parse_ssh_auth_lines([agent._trusted_auth_line(item)], batch_source="journald")
+        self.assertEqual((event["rule_id"], event["severity"], event["target"]), ("ACCT-104", "high", "bob"))
+        failure = "pam_unix(passwd:chauthtok): authentication failure; logname= uid=1000 euid=0 tty= ruser= rhost=  user=bob"
+        for change in (dict(MESSAGE=failure), dict(_EXE="/usr/bin/logger")):
+            with self.subTest(change=change):
+                self.assertIsNone(agent._trusted_auth_line(dict(item, **change)))
+
     def test_firewall_blocks_come_from_journald_without_log_files(self):
         lines = [json.dumps({"__CURSOR": f"k{port}", "MESSAGE":
                  f"[UFW BLOCK] IN=eth0 OUT= SRC=203.0.113.9 DST=192.0.2.1 PROTO=TCP SPT=1 DPT={port}"}).encode()

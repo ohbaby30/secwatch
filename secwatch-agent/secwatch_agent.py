@@ -1309,6 +1309,7 @@ def _read_journal(
 # Newer Ubuntu releases install sudo-rs and the original sudo under these resolved paths.
 SUDO_EXECUTABLES = {"/usr/bin/sudo", "/bin/sudo", "/usr/bin/sudo.ws", "/usr/lib/cargo/bin/sudo"}
 SU_EXECUTABLES = {"/usr/bin/su", "/bin/su"}
+PASSWD_EXECUTABLES = {"/usr/bin/passwd", "/bin/passwd"}
 SSH_JOURNAL_UNITS = {"ssh.service", "sshd.service", "ssh@.service", "sshd@.service", "sshd-session.service"}
 
 
@@ -1322,8 +1323,13 @@ def _trusted_auth_line(item: Dict[str, Any]) -> Optional[str]:
         unit in SSH_JOURNAL_UNITS or
         (unit.startswith(("ssh@", "sshd@", "sshd-session@")) and unit.endswith(".service"))
     )
-    # Records of sudo and su carry the invoking user's real UID.
-    trusted_exe = item.get("_EXE") in {"sudo": SUDO_EXECUTABLES, "su": SU_EXECUTABLES}.get(ident, ())
+    # Records of these setuid programs carry the invoking user's real UID.
+    trusted_exe = item.get("_EXE") in {
+        "sudo": SUDO_EXECUTABLES, "su": SU_EXECUTABLES, "passwd": PASSWD_EXECUTABLES,
+    }.get(ident, ())
+    # A user's mistyped current password is not an account change.
+    if ident == "passwd" and item.get("_UID") != "0" and "password changed for " not in msg:
+        return None
     if item.get("_UID") != "0" and not (ident in {"ssh", "sshd", "sshd-session"} and ssh_unit) and not trusted_exe:
         return None
     # root needs no password for su and gains nothing, as in service scripts and cron jobs.
