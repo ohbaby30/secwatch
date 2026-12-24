@@ -1,4 +1,4 @@
 {
-  "manifest": "{\"files\": {\"secwatch-update\": \"b26ffa644039cfa8ffb048612918571bd6f612994c4827c0bb081ab2590a7cfd\", \"secwatch_agent.py\": \"65ddfed60da3a6049736bbd51859348fb9c7f10d038c4af6db06f9a01291f92e\"}, \"schema\": 1, \"version\": \"4.5.0\"}",
-  "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAglaxUP6uTlvP2RjqJx7KyUleDse\nAMk18mzmCUQjhL6EsAAAAOc2Vjd2F0Y2gtYWdlbnQAAAAAAAAABnNoYTUxMgAAAFMAAAAL\nc3NoLWVkMjU1MTkAAABAd+b4beRwlOBHNl1tNbgHVXjtx4ckSlCwg6w830oFL+6PrrCfYH\nHeM1FIgG0skZdTdw7j3wLEYG5F0UxMY7i5Cg==\n-----END SSH SIGNATURE-----\n"
+  "manifest": "{\"files\": {\"secwatch-update\": \"b26ffa644039cfa8ffb048612918571bd6f612994c4827c0bb081ab2590a7cfd\", \"secwatch_agent.py\": \"7c76a55b8d9e5054ad41224fc14cd4239bbb0dc63d796f70a84e4b0669dcde9a\"}, \"schema\": 1, \"version\": \"4.5.1\"}",
+  "signature": "-----BEGIN SSH SIGNATURE-----\nU1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAglaxUP6uTlvP2RjqJx7KyUleDse\nAMk18mzmCUQjhL6EsAAAAOc2Vjd2F0Y2gtYWdlbnQAAAAAAAAABnNoYTUxMgAAAFMAAAAL\nc3NoLWVkMjU1MTkAAABAbx3GXqPaAcjZb6s6wfKkG9jT17dcSEupn+GTdcJztj9ySBDpbh\nKJ/Q9ylL4zXCNgvnTS69t7w9u5j1ZZbEA5Dg==\n-----END SSH SIGNATURE-----\n"
 }
