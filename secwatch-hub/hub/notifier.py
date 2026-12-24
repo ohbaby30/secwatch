@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 
 from hub import english, i18n
-from hub.config import HubConfig
+from hub.config import MAX_NOTIFY_COOLDOWN, HubConfig
 from hub.db import Database, OUTBOX_MAX_AGE
 from hub.plain_text import render as render_plain_text
 from hub.redaction import redact_fields
@@ -414,7 +414,7 @@ class Notifier:
                 "telegram_allowed_user_ids", ",".join(map(str, self.config.telegram_allowed_user_ids)),
             ),
             "webhook_url": stored.get("webhook_url", self.config.webhook_url),
-            "notify_cooldown_seconds": max(0, cooldown),
+            "notify_cooldown_seconds": min(max(0, cooldown), MAX_NOTIFY_COOLDOWN),
             "notify_recovery": enabled("notify_recovery", True),
         }
         if include_version:

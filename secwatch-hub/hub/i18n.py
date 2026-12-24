@@ -108,6 +108,7 @@ ERRORS = {
     "至少填写一项匹配条件（IP/CIDR、规则编号、分类或关键字）": "Specify an IP address or CIDR, rule ID, category or keyword.",
     "Telegram Bot Token 必须是字符串": "Telegram bot token must be a string.",
     "Telegram Bot Token 格式无效": "Invalid Telegram bot token format.",
+    "通知冷却时间须为 0 至 604800 的整数秒": "The notification cooldown must be a whole number of seconds from 0 to 604800.",
     "Webhook URL 必须为合法 HTTP/HTTPS 地址（禁止回环、链路本地及云元数据地址）":
         "Use a valid HTTP or HTTPS webhook URL. Loopback, link-local and cloud metadata addresses are prohibited.",
     "实时连接数已达上限": "Live stream connection limit reached.",

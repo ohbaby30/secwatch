@@ -42,6 +42,8 @@ CASES = {
     "AGENT-801": ("日志采集存在缺口", "达到单轮读取上限，部分日志已跳过（上限 50 行）", "/var/log/ufw.log",
                   dict(collector="firewall", reason="truncated", limit=50)),
     "AGENT-802": ("监控采集失效", "防火墙日志（权限不足）", "firewall", dict(collectors={"firewall": "permission_denied"})),
+    "AGENT-803": ("监控状态文件损坏", "状态文件无法解析，原文件已备份，监控基线已重建，此前的变更可能漏报",
+                  "/var/lib/secwatch-agent/state.json", dict(backup="state.json.corrupt-0123456789abcdef")),
     "RES-711": ("根分区使用率过高: 98%", "根分区使用率 98%，达到告警阈值 90%", "disk", dict(value_pct=98, limit_pct=90, duration_sec=300)),
     "RES-712": ("内存使用率过高: 96%", "内存使用率 96%，达到告警阈值 95%", "memory", dict(value_pct=96, limit_pct=95)),
     "RES-713": ("系统负载过高: 130%", "系统负载 130%，达到告警阈值 100%", "load", dict(value_pct=130, limit_pct=100)),

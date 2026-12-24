@@ -256,6 +256,8 @@ def _finite_or_none(raw: str) -> Optional[float]:
 FAIL2BAN_ACTION_SQL = """CASE WHEN rule_id='FW-401' AND json_valid(raw_json)
     THEN lower(json_extract(raw_json, '$.action')) END"""
 GUEST_EVENT_FILTER = "rule_id NOT IN ('HUB-900','HUB-901')"
+# Guests see these events with the visitor address masked, so no query may confirm the address.
+GUEST_VISITOR_FILTER = "rule_id != 'SVC-501'"
 KNOWN_IP_SECONDS = 90 * 86400
 EXCLUDE_UNBAN_SQL = f" AND ({FAIL2BAN_ACTION_SQL}) IS NOT 'unban'"
 
@@ -2610,13 +2612,16 @@ class Database:
         """Only called for one drawer. Group by rule so bursts cannot bury a successful login."""
         if not event.get("src_ip") or not event.get("node_id"):
             return None
+        if guest and event.get("rule_id") == "SVC-501":
+            return None
+        visitor_filter = " AND " + GUEST_VISITOR_FILTER if guest else ""
         node, ts = event["node_id"], event["ts"]
         window = (ts - 1800, ts + 1800)
         with self._lock:
             rows = self._conn.execute(
                 f"""SELECT rule_id, {FAIL2BAN_ACTION_SQL} AS action,
                            MIN(ts) AS first_ts, MAX(ts) AS last_ts, SUM({_event_count_sql('count')}) AS count
-                    FROM events WHERE node_id=? AND src_ip=? AND ts BETWEEN ? AND ? AND id!=? {_guest_filter(guest)}
+                    FROM events WHERE node_id=? AND src_ip=? AND ts BETWEEN ? AND ? AND id!=? {_guest_filter(guest)}{visitor_filter}
                     GROUP BY rule_id, action ORDER BY first_ts, rule_id""",
                 (node, event["src_ip"], *window, event["id"]),
             ).fetchall()
@@ -2689,12 +2694,17 @@ class Database:
         if src_ip:
             where.append("e.src_ip = ?")
             params.append(src_ip)
+            if guest:
+                where.append("e." + GUEST_VISITOR_FILTER)
         if since_hours > 0:
             where.append("e.ts >= ?")
             params.append(int(time.time()) - since_hours * 3600)
         if q:
             like = f"%{q}%"
-            where.append("(e.title LIKE ? OR e.summary LIKE ? OR e.src_ip LIKE ? OR e.target LIKE ? OR e.rule_id LIKE ?)")
+            private = "(e.summary LIKE ? OR e.src_ip LIKE ?)"
+            if guest:
+                private = f"(e.{GUEST_VISITOR_FILTER} AND {private})"
+            where.append(f"(e.title LIKE ? OR {private} OR e.target LIKE ? OR e.rule_id LIKE ?)")
             params.extend([like, like, like, like, like])
 
         where_sql = f"WHERE {' AND '.join(where)}" if where else ""

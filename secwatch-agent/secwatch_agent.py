@@ -36,7 +36,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "4.5.0"
+AGENT_VERSION = "4.5.1"
 CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
@@ -328,6 +328,9 @@ def _atomic_write(path: str, write: Callable) -> None:
                 os.unlink(fh.name)
 
 
+STATE_BACKUPS = 3
+
+
 class StateStore:
     """Persists collector cursors, FIM baselines, and cooldowns."""
 
@@ -343,16 +346,47 @@ class StateStore:
         self._next_docker_prune = 0.0
 
     def _load(self) -> Dict[str, Any]:
-        if not os.path.exists(self.path):
-            return {"files": {}, "fim": {}, "ports": [], "svc_seen": {}, "docker": {}}
+        empty: Dict[str, Any] = {"files": {}, "fim": {}, "ports": [], "svc_seen": {}, "docker": {}}
         try:
-            with open(self.path, "r", encoding="utf-8") as fh:
-                loaded = json.load(fh)
+            with open(self.path, "rb") as fh:
+                content = fh.read()
+        except FileNotFoundError:
+            return empty
+        except OSError as exc:
+            raise RuntimeError(f"状态文件读取失败（{type(exc).__name__}）") from exc
+        try:
+            loaded = json.loads(content.decode("utf-8"))
             if isinstance(loaded, dict):
                 return loaded
-        except Exception:
+        except (ValueError, RecursionError):
             pass
-        return {"files": {}, "fim": {}, "ports": [], "svc_seen": {}, "docker": {}}
+        return self._reset(content, empty)
+
+    def _reset(self, content: bytes, state: Dict[str, Any]) -> Dict[str, Any]:
+        """Keep the damaged file, then persist an empty state that still owes an alert.
+
+        The marker is written with the new state, so a crash before the alert is queued
+        cannot turn the loss of every baseline into a silent first run.
+        """
+        backup = f"{self.path}.corrupt-{hashlib.sha256(content).hexdigest()[:16]}"
+        state["state_reset"] = {"event_uid": secrets.token_hex(16), "ts": int(time.time()),
+                                "backup": os.path.basename(backup)}
+        try:
+            _atomic_write(backup, lambda fh: fh.write(content))
+            _atomic_write(self.path, lambda fh: fh.write(json.dumps(state).encode("utf-8")))
+        except OSError as exc:
+            raise RuntimeError(f"状态文件损坏，备份或重建失败（{type(exc).__name__}）") from exc
+        print(f"[SecWatch Agent] state.json is damaged: saved as {backup}, baselines were reset",
+              file=sys.stderr, flush=True)
+        try:
+            others = [entry for entry in os.scandir(self.state_dir)
+                      if entry.name.startswith("state.json.corrupt-") and entry.path != backup]
+            others.sort(key=lambda entry: entry.stat().st_mtime, reverse=True)
+            for entry in others[STATE_BACKUPS - 1:]:
+                os.unlink(entry.path)
+        except OSError:
+            pass
+        return state
 
     def _serialize(self) -> bytes:
         return json.dumps(self.data, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -2256,6 +2290,14 @@ def parse_firewall_lines(lines: Iterable[str], now: Optional[int] = None) -> Lis
     return events
 
 
+def _state_reset_event(path: str, reset: Dict[str, Any]) -> Dict[str, Any]:
+    # A fixed event_uid lets the Hub drop the copy if saving fails after the event is queued.
+    return {"rule_id": "AGENT-803", "severity": "high", "category": "system", "ts": reset["ts"],
+            "event_uid": reset["event_uid"], "title": "监控状态文件损坏",
+            "summary": "状态文件无法解析，原文件已备份，监控基线已重建，此前的变更可能漏报",
+            "src_ip": "", "target": _safe_utf8(path), "count": 1, "raw": {"backup": reset["backup"]}}
+
+
 def _gap_event(path: str, limit: int) -> Dict[str, Any]:
     return {"rule_id": "AGENT-801", "severity": "medium", "category": "system", "ts": int(time.time()),
             "title": "日志采集存在缺口", "summary": f"达到单轮读取上限，部分日志已跳过（上限 {limit} 行）",
@@ -4116,7 +4158,11 @@ class SecWatchAgent:
         now = now_mono if now_mono is not None else time.monotonic()
         last_scan = self._last_scan
         try:
-            self.queue.append_events(self._collect_events(now))
+            events = self._collect_events(now)
+            reset = self.state.data.pop("state_reset", None)
+            if reset:
+                events.insert(0, _state_reset_event(self.state.path, reset))
+            self.queue.append_events(events)
             self.state.save()
         except Exception:
             self.state.rollback()

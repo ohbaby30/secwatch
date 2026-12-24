@@ -257,6 +257,54 @@ class GuestTests(unittest.TestCase):
                 for slot in slots:
                     server._requests.pop(slot, None)
 
+    def test_service_visitor_addresses_stay_masked(self):
+        _, _, cookie = self.create()
+        node = "node-12345678"
+        self.db.create_node(node, "server", auth.sha256_hex(secrets.token_urlsafe()))
+        now = int(time.time())
+
+        def put(rule, ip, category, raw):
+            return self.db.insert_event(
+                node_id=node, node_name="server", rule_id=rule, ts=now, severity="info", category=category,
+                title=f"{rule} record", summary=f"公网 IP {ip} 持续连接", src_ip=ip, target="xray:443", count=1,
+                status="resolved", whitelisted=0, raw=raw)["id"]
+
+        def get(path, reader=cookie, headers=None):
+            code, _, raw = self.h.request("GET", path, cookie=reader, headers=headers)
+            self.assertEqual(code, 200, path)
+            return json.loads(raw)
+
+        long_v6 = "2001:0db8:0000:0000:0000:0000:0000:0007"
+        for ip, forms, masked in (("203.0.113.44", ("203.0.113.44",), "203.0.*.*"),
+                                  ("2001:db8::7", ("2001:db8::7", long_v6, "2001:DB8::7"), "***")):
+            with self.subTest(ip=ip):
+                visit = put("SVC-501", ip, "service",
+                            dict(service="xray", ip=forms[-1], port=443, connections=1, scans=2, note=list(forms)))
+                login = put("SSH-101", ip, "ssh", dict(users=["demo"]))
+                detail = f"/api/events/{visit}"
+                for path, headers in ((detail, None), ("/api/events?rule_id=SVC-501", None),
+                                      ("/api/events?rule_id=SVC-501", {"X-SecWatch-Base": ""})):
+                    text = json.dumps(get(path, headers=headers), ensure_ascii=False).lower()
+                    for form in forms:
+                        self.assertNotIn(form.lower(), text, path)
+                event = get(detail)["event"]
+                self.assertEqual((event["src_ip"], event["raw"]["ip"]), (masked, masked))
+                self.assertIn(f"公网 IP {masked} 持续连接", event["summary"])
+                self.assertIsNone(event["recent_clues"])
+                self.assertTrue(event["remediation_commands"])
+                self.assertNotIn("grep -F", json.dumps(event["remediation_commands"]))
+                # Searching must not confirm a guessed address. Attack sources stay visible.
+                for query in ("src_ip=" + ip, "q=" + ip):
+                    self.assertEqual([e["id"] for e in get("/api/events?" + query)["events"]], [login], query)
+                    self.assertEqual(get("/api/events?" + query, self.admin)["total"], 2, query)
+                self.assertGreaterEqual(get("/api/events?q=SVC-501")["total"], 1)
+                source = get(f"/api/events/{login}")["event"]
+                self.assertEqual((source["src_ip"], source["recent_clues"]["events"]), (ip, []))
+                full = get(detail, self.admin)["event"]
+                self.assertEqual((full["src_ip"], full["raw"]["ip"]), (ip, forms[-1]))
+                self.assertIn(f"grep -F {ip}", json.dumps(full["remediation_commands"]))
+                self.assertEqual([e["rule_id"] for e in full["recent_clues"]["events"]], ["SSH-101"])
+
     def test_private_login_events_and_caches(self):
         _, _, cookie = self.create()
         ip = "203.0.113.18"
