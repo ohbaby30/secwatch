@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SecWatch Agent manual updater — pulls latest script from Hub, verifies SHA-256 & syntax, and restarts."""
+"""SecWatch Agent manual updater — pulls latest script from Hub, verifies its offline signature, and restarts."""
 
 import argparse
 import ast
@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Dict, Optional, Tuple
@@ -33,6 +34,15 @@ UPDATER_BACKUP = "secwatch-update.bak"
 MAX_DOWNLOAD_BYTES = 2 * 1024 * 1024
 DOWNLOAD_TIMEOUT = 30
 READY_TIMEOUT = 90
+AGENT_FILE = "secwatch_agent.py"
+UPDATER_FILE = "secwatch-update"
+SIGNATURE_NAMESPACE = "secwatch-agent"
+# Public keys only (primary, then backup). The private keys never touch the Hub, the repository or CI.
+# To replace a key, publish an update that lists the new one and is signed by a key listed here.
+RELEASE_KEYS: Tuple[str, ...] = (
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJWsVD+rk5bz9kY6iceyslJXg7HgDJNfJs5glEI4S+hL",
+    "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICSiw7Ribwo0DGBsmT3uTWnU0eQcN5/nhoU/gdjTm+2i",
+)
 UNIT_DIR = "/etc/systemd/system"
 # Reads SMART data only. It has no network and never sees the node key, and the Agent keeps no device access.
 SMART_UNITS = {
@@ -137,16 +147,9 @@ def _download_deadline():
         signal.signal(signal.SIGALRM, previous)
 
 
-def download_and_verify(
-    hub_url: str,
-    token: str,
-    insecure_tls: bool = False,
-    *,
-    update_self: bool = False,
-    allow_http: bool = False,
-) -> Tuple[bytes, str]:
+def _download(hub_url: str, token: str, asset: str, insecure_tls: bool, allow_http: bool) -> Tuple[bytes, str]:
+    """Fetch one Agent asset. The digest comes from the Hub, so it only detects transfer errors."""
     _validate_hub_url(hub_url, allow_http or os.environ.get("SECWATCH_ALLOW_HTTP") == "1")
-    asset = "updater" if update_self else "script"
     url = f"{hub_url.rstrip('/')}/api/v1/agent/{asset}"
     req = urllib.request.Request(
         url,
@@ -178,10 +181,93 @@ def download_and_verify(
     actual_sha = hashlib.sha256(raw).hexdigest()
     if not expected_sha or expected_sha != actual_sha:
         raise RuntimeError(f"SHA-256 校验失败 (expected={expected_sha}, actual={actual_sha})")
-
-    # Syntax check without creating __pycache__
-    compile(raw.decode("utf-8"), url, "exec")
     return raw, actual_sha
+
+
+def download_and_verify(
+    hub_url: str,
+    token: str,
+    insecure_tls: bool = False,
+    *,
+    update_self: bool = False,
+    allow_http: bool = False,
+) -> Tuple[bytes, str]:
+    asset = "updater" if update_self else "script"
+    raw, digest = _download(hub_url, token, asset, insecure_tls, allow_http)
+    # Syntax check without creating __pycache__
+    compile(raw.decode("utf-8"), asset, "exec")
+    return raw, digest
+
+
+def _version_tuple(version: object) -> Optional[Tuple[int, ...]]:
+    if isinstance(version, str) and re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version):
+        return tuple(map(int, version.split(".")))
+    return None
+
+
+def verify_signature(bundle: bytes) -> dict:
+    """Return the signed manifest, or raise if no built-in public key vouches for it."""
+    if not RELEASE_KEYS:
+        raise RuntimeError("更新器未内置签名公钥，已拒绝更新")
+    try:
+        release = json.loads(bundle)
+        manifest, signature = release["manifest"].encode("utf-8"), release["signature"].encode("utf-8")
+    except (ValueError, KeyError, TypeError, AttributeError) as exc:
+        raise RuntimeError("签名文件格式无效，已拒绝更新") from exc
+    tool = shutil.which("ssh-keygen", path="/usr/bin:/bin:/usr/local/bin")
+    if tool is None:
+        raise RuntimeError("缺少 ssh-keygen，无法验证签名。请先执行: apt-get install -y openssh-client")
+    with tempfile.TemporaryDirectory(prefix="secwatch-verify-") as tmp:
+        signers, sig = os.path.join(tmp, "signers"), os.path.join(tmp, "sig")
+        with open(signers, "w", encoding="utf-8") as fh:
+            for key in RELEASE_KEYS:
+                fh.write(f'secwatch namespaces="{SIGNATURE_NAMESPACE}" {key}\n')
+        with open(sig, "wb") as fh:
+            fh.write(signature)
+        result = subprocess.run(
+            [tool, "-Y", "verify", "-f", signers, "-I", "secwatch", "-n", SIGNATURE_NAMESPACE, "-s", sig],
+            input=manifest, capture_output=True, timeout=15, check=False, env={"LC_ALL": "C"},
+        )
+    if result.returncode != 0:
+        if b"option -- Y" in result.stderr:
+            raise RuntimeError("ssh-keygen 版本过旧，验证签名需要 OpenSSH 8.1 或更高版本")
+        raise RuntimeError("签名验证失败，已拒绝更新。文件可能被篡改，请先检查 Hub")
+    # Parsed only after the signature has been accepted.
+    data = json.loads(manifest)
+    if data.get("schema") != 1 or _version_tuple(data.get("version")) is None:
+        raise RuntimeError("签名清单格式不受支持，已拒绝更新")
+    return data
+
+
+def verify_release(
+    hub_url: str,
+    token: str,
+    raw: bytes,
+    installed_version: Optional[str],
+    insecure_tls: bool = False,
+    *,
+    update_self: bool = False,
+    allow_http: bool = False,
+    allow_downgrade: bool = False,
+) -> None:
+    """Refuse a file that is not covered by an offline signature, or that is older than the installed Agent."""
+    try:
+        bundle, _ = _download(hub_url, token, "release", insecure_tls, allow_http)
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            raise RuntimeError("Hub 未提供更新签名，已拒绝更新。请先升级 Hub") from exc
+        raise
+    release = verify_signature(bundle)
+    if release["files"].get(UPDATER_FILE if update_self else AGENT_FILE) != hashlib.sha256(raw).hexdigest():
+        raise RuntimeError("文件与签名清单不一致，已拒绝更新。文件可能被篡改，请先检查 Hub")
+    if not update_self and _agent_version(raw) != release["version"]:
+        raise RuntimeError("Agent 版本与签名清单不一致，已拒绝更新")
+    installed = _version_tuple(installed_version)
+    if installed and _version_tuple(release["version"]) < installed and not allow_downgrade:
+        raise RuntimeError(
+            f"Hub 提供的版本 {release['version']} 低于已安装的 {installed_version}，已拒绝更新。"
+            "确需降级时加 --allow-downgrade"
+        )
 
 
 def _sync_directory(path: str) -> None:
@@ -383,6 +469,13 @@ def _health_version(raw: Optional[bytes]) -> Optional[str]:
     return None
 
 
+def _installed_version(path: str) -> Optional[str]:
+    try:
+        return _agent_version(_read_file(path) or b"")
+    except (SyntaxError, ValueError):
+        return None
+
+
 def apply_update(
     *,
     env_path: str = ENV_PATH,
@@ -390,6 +483,7 @@ def apply_update(
     restart_service: bool = True,
     update_self: bool = False,
     allow_http: bool = False,
+    allow_downgrade: bool = False,
 ) -> Tuple[bool, str]:
     """Atomically replace the verified Agent or updater. Return (updated, message)."""
     if target_path is None:
@@ -444,6 +538,9 @@ def apply_update(
                 return False, f"已是最新版本 ({new_sha[:12]})，已重新启动服务，{_readiness_message(reported)}。"
             return False, f"已是最新版本 ({new_sha[:12]})。"
 
+        verify_release(hub_url, token, raw, _installed_version(TARGET_PATH if update_self else target_path),
+                       insecure_tls=insecure, update_self=update_self, allow_http=allow_http,
+                       allow_downgrade=allow_downgrade)
         version = _health_version(raw) if restart_service else None
         if restart_service and version is None:
             raise RuntimeError("下载的 Agent 版本缺少本地就绪协议，请先升级 Hub")
@@ -512,6 +609,7 @@ def main() -> None:
     parser.add_argument("--update-self", action="store_true", help="仅更新 secwatch-update")
     parser.add_argument("--no-self-update", action="store_true", help="跳过自动检查并更新 secwatch-update")
     parser.add_argument("--allow-http", action="store_true", help="允许明文 HTTP，仅供本地测试")
+    parser.add_argument("--allow-downgrade", action="store_true", help="允许安装比当前更旧的已签名版本")
     parser.add_argument("--sync-disk-health", action="store_true",
                         help="仅按是否装有 smartctl 启用或停用硬盘健康检测")
     args = parser.parse_args()
@@ -527,7 +625,8 @@ def main() -> None:
             and not args.no_self_update
             and os.environ.get("SECWATCH_UPDATER_REEXEC") != "1"
         ):
-            self_updated, self_msg = apply_update(update_self=True, allow_http=args.allow_http)
+            self_updated, self_msg = apply_update(update_self=True, allow_http=args.allow_http,
+                                                 allow_downgrade=args.allow_downgrade)
             if self_updated:
                 print(f"[SecWatch] 更新器{self_msg} 正在继续升级 Agent...", flush=True)
                 reexec_env = dict(os.environ)
@@ -537,7 +636,8 @@ def main() -> None:
                     [sys.executable, os.path.realpath(__file__), *sys.argv[1:]],
                     reexec_env,
                 )
-        _, msg = apply_update(update_self=args.update_self, allow_http=args.allow_http)
+        _, msg = apply_update(update_self=args.update_self, allow_http=args.allow_http,
+                              allow_downgrade=args.allow_downgrade)
         print(f"[SecWatch] {msg}")
         if not args.update_self:
             _report_disk_health()

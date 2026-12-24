@@ -66,7 +66,7 @@ A monitoring tool should not become a new way in. SecWatch limits its own risk i
 - **Open to review**: The Hub and Agent are fully open source, and the Agent uses only the Python standard library.
 
 > [!IMPORTANT]
-> The Agent runs as root so that it can read system logs. On standard systems, systemd limits it to writing only to its own state directory. You run updates manually on each node, and both the update files and their SHA-256 checksums come from the Hub, with no separate offline signature yet. Protect the Hub carefully: use HTTPS and two-factor authentication, and restrict access to its host.
+> The Agent runs as root so that it can read system logs. On standard systems, systemd limits it to writing only to its own state directory. You run updates manually on each node, and the updater checks an offline signature. The Hub does not hold the private key, so even a compromised Hub cannot forge an update. Installing the Agent for the first time still relies on trusting the Hub. Protect the Hub carefully: use HTTPS and two-factor authentication, and restrict access to its host.
 
 ## Quick Start
 

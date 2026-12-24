@@ -81,6 +81,7 @@ STATIC_AGENT_PATH = os.path.join(STATIC_DIR, "secwatch_agent.py")
 STATIC_UPDATER_PATH = os.path.join(STATIC_DIR, "secwatch-update")
 STATIC_INSTALLER_PATH = os.path.join(STATIC_DIR, "install-agent.sh")
 STATIC_SERVICE_TMPL_PATH = os.path.join(STATIC_DIR, "secwatch-agent.service.tmpl")
+STATIC_RELEASE_PATH = os.path.join(STATIC_DIR, "agent-release.json")
 STATIC_FAVICON_ICO_PATH = os.path.join(STATIC_DIR, "favicon.ico")
 STATIC_FAVICON_PNG_PATH = os.path.join(STATIC_DIR, "favicon.png")
 STATIC_FAVICON_SVG_PATH = os.path.join(STATIC_DIR, "favicon.svg")
@@ -1010,6 +1011,12 @@ def make_handler(runtime: HubRuntime):
             if path == "/api/v1/agent/updater":
                 self._handle_agent_download(
                     static_path=STATIC_UPDATER_PATH,
+                )
+                return
+            if path == "/api/v1/agent/release":
+                self._handle_agent_download(
+                    static_path=STATIC_RELEASE_PATH,
+                    content_type="application/json; charset=utf-8",
                 )
                 return
             if path == "/api/v1/agent/install":
