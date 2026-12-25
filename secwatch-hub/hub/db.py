@@ -960,6 +960,14 @@ class Database:
             conn.execute("DELETE FROM sessions WHERE user_id = ?", (user_id,))
             return True
 
+    def upgrade_password_hash(self, user_id: int, old_hash: str, new_hash: str) -> None:
+        """Store a stronger hash of the same password. Sessions stay valid; a concurrent change wins."""
+        with self.tx() as conn:
+            conn.execute(
+                "UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?",
+                (new_hash, user_id, old_hash),
+            )
+
     def create_session(
         self, token_hash: str, user_id: int, ip: str, user_agent: str,
         expires_at: int, *, auth_version: int, matched_step: Optional[int] = None,
