@@ -112,6 +112,57 @@ class _HubTestHarness:
         return status, new_cookie, json.loads(data.decode("utf-8"))
 
 
+class PasswordHashUpgradeTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.db = db.Database(str(Path(temp.name) / "hub.db"))
+        self.addCleanup(self.db.close)
+        with patch("hub.auth.PBKDF2_ITERATIONS", 200_000):
+            self.old_hash = auth.hash_password(FIXTURE_PASSWORD)
+        self.user_id = self.db.create_user("admin", self.old_hash)
+
+    def login(self, password=FIXTURE_PASSWORD):
+        return auth.attempt_login(self.db, hub_app.load_config(), username="admin", password=password,
+                                  ip="192.0.2.1", user_agent="test")
+
+    def stored(self):
+        return self.db.get_user_by_username("admin")["password_hash"]
+
+    def test_login_upgrades_old_hash_once_and_keeps_sessions(self):
+        with patch.object(auth, "_upgrade_password_hash"):
+            earlier = self.login()["token"]
+        self.assertEqual(self.stored(), self.old_hash)
+        current = self.login()["token"]
+        upgraded = self.stored()
+        self.assertTrue(upgraded.startswith("pbkdf2_sha256$600000$"))
+        for token in (earlier, current):
+            self.assertIsNotNone(self.db.get_session_user(auth.sha256_hex(token)))
+        self.assertTrue(self.login()["ok"])
+        self.assertEqual(self.stored(), upgraded)
+
+    def test_failed_or_incomplete_login_keeps_old_hash(self):
+        self.assertFalse(self.login("not-the-password")["ok"])
+        self.db.set_user_totp(self.user_id, "JBSWY3DPEHPK3PXP", True)
+        self.assertTrue(self.login()["totp_required"])
+        self.assertEqual(self.stored(), self.old_hash)
+
+    def test_concurrent_password_change_wins(self):
+        user = self.db.get_user_by_username("admin")
+        changed = auth.hash_password("another-fixture-password")
+        self.db.update_user_password(self.user_id, changed)
+        auth._upgrade_password_hash(self.db, user, FIXTURE_PASSWORD)
+        self.assertEqual(self.stored(), changed)
+
+    def test_old_hash_costs_as_much_as_unknown_username(self):
+        def cost(stored):
+            with patch.object(auth.hashlib, "pbkdf2_hmac", wraps=auth.hashlib.pbkdf2_hmac) as kdf:
+                self.assertFalse(auth.verify_password("not-the-password", stored))
+            return sum(call.args[3] for call in kdf.call_args_list)
+
+        self.assertEqual(cost(self.old_hash), cost(auth.DUMMY_PASSWORD_HASH))
+
+
 class HubLoginMemoryTests(unittest.TestCase):
     def test_restart_before_first_login_and_retention(self):
         with tempfile.TemporaryDirectory() as tmp:

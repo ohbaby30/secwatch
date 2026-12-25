@@ -17,7 +17,7 @@ from hub.config import HubConfig
 from hub.db import Database, normalize_login_username
 
 
-PBKDF2_ITERATIONS = 200_000
+PBKDF2_ITERATIONS = 600_000
 DUMMY_PASSWORD_HASH = (
     f"pbkdf2_sha256${PBKDF2_ITERATIONS}$"
     "AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
@@ -48,7 +48,16 @@ def verify_password(password: str, stored_hash: str) -> bool:
         return False
 
     actual = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, iters)
+    if iters < PBKDF2_ITERATIONS:
+        # Older hashes must cost the same as DUMMY_PASSWORD_HASH, or timing reveals valid usernames.
+        hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PBKDF2_ITERATIONS - iters)
     return hmac.compare_digest(actual, expected)
+
+
+def _upgrade_password_hash(db: Database, user: Dict[str, Any], password: str) -> None:
+    """Rehash a just-verified password that was stored with fewer iterations."""
+    if int(user["password_hash"].split("$", 2)[1]) < PBKDF2_ITERATIONS:
+        db.upgrade_password_hash(user["id"], user["password_hash"], hash_password(password))
 
 
 def sha256_hex(raw: str) -> str:
@@ -437,6 +446,8 @@ def attempt_login(
         db.finish_totp_challenge(ch_reservation, commit=challenge_committed, now=int(time.time()))
     if lockout_failures and on_lockout is not None:
         on_lockout(ip, lockout_failures)
+    if user and result["ok"]:
+        _upgrade_password_hash(db, user, password)
     return result
 
 

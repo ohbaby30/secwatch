@@ -97,7 +97,7 @@ def telegram_payload(event, cfg, lang, *, message_id=None):
     payload = {
         "chat_id": cfg["telegram_chat_id"],
         "text": format_event_text(event, lang)[:TELEGRAM_MESSAGE_LIMIT - len(note)] + note,
-        "disable_web_page_preview": True,
+        "link_preview_options": {"is_disabled": True},
     }
     markup = build_event_inline_keyboard(event, lang) if opened and cfg["telegram_interactive"] else None
     if editing:
@@ -844,7 +844,7 @@ class Notifier:
         token = urllib.parse.quote(cfg["telegram_bot_token"], safe=":")
         return self._send_telegram(cfg, f"https://api.telegram.org/bot{token}/sendMessage", lambda lang: {
             "chat_id": cfg["telegram_chat_id"], "text": text(lang) if callable(text) else text,
-            "disable_web_page_preview": True,
+            "link_preview_options": {"is_disabled": True},
         }) == "ok"
 
     def send_test(self) -> Dict[str, Any]:
