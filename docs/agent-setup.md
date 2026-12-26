@@ -50,6 +50,7 @@ sudo systemctl restart secwatch-agent
 An optional feature that shows active public connection sources for proxies and similar services. It does not affect security monitoring.
 
 - **Recognized by default**: `xray`, `sing-box`, `v2ray`, `frps`, `hysteria`, `hysteria2`, `tuic`, `tuic-server`, `trojan`, `trojan-go`, `realm`, `gost`, `snell-server`, `ssserver`, `ss-server`, `go-shadowsocks2`, `brook`, `anytls-server`, `shadow-tls`, `danted`, `3proxy`.
+- **Unanswered connections**: For built-in services, TCP connections are excluded from visitor counts when the server is confirmed to have sent no data. This rule does not determine whether authentication succeeded.
 - **Custom services**: Add process names as shown by `ss -lntup`. They are merged with the built-in list.
 - **Web services**: `caddy`, `nginx`, `haproxy` and `naive` are not in the built-in list. If a proxy and a website share a process, specify the proxy port with `--watch-ports`.
 - **Docker**: Host mode and Bridge containers with published ports are supported.

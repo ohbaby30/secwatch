@@ -9,7 +9,7 @@ import os
 import re
 
 
-HUB_VERSION = "4.13.3"
+HUB_VERSION = "4.13.4"
 MAX_NOTIFY_COOLDOWN = 7 * 86400
 TELEGRAM_TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]{20,}")
 

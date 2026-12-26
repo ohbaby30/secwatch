@@ -36,7 +36,7 @@ import urllib.parse
 import urllib.request
 
 
-AGENT_VERSION = "4.5.1"
+AGENT_VERSION = "4.5.2"
 CGNAT_NETWORK = ipaddress.ip_network("100.64.0.0/10")
 MAX_QUEUE_BYTES = 5 * 1024 * 1024
 MAX_FIM_FILE_BYTES = 2 * 1024 * 1024
@@ -1807,6 +1807,57 @@ def _match_watch_service(
     return ""
 
 
+def _exclude_unanswered(clients, candidates, pid=None, deadline=None):
+    """Subtract only confirmed silent TCP sockets from the visitor counts."""
+    if not candidates:
+        return
+    timeout = 1.0 if deadline is None else min(1.0, deadline - time.monotonic())
+    if timeout <= 0:
+        return
+    cmd = ["nsenter", "-t", str(pid), "-n"] if pid is not None else []
+    cmd.extend(["ss", "-tni"])
+    ports = sorted({local[1] for local, _ in candidates})
+    if len(ports) <= 16:
+        cmd.append("(")
+        for i, port in enumerate(ports):
+            if i:
+                cmd.append("or")
+            cmd.extend(["sport", "=", f":{port}"])
+        cmd.append(")")
+    silent = set()
+    current = None
+
+    def accept(raw):
+        nonlocal current
+        fields = raw.decode("ascii", errors="replace").split()
+        if not fields:
+            current = None
+        elif fields[0] == "ESTAB" and len(fields) >= 5:
+            current = (parse_host_port(fields[3]), parse_host_port(fields[4]))
+        elif current is not None:
+            # Only the immediately following TCP info line belongs to this socket.
+            if (current in candidates and raw[:1].isspace()
+                    and not fields[0].lower().startswith("mptcp")):
+                counters = dict(token.split(":", 1) for token in fields if ":" in token)
+                if (counters.get("segs_in", "").isdigit()
+                        and counters.get("bytes_sent", "0") == "0"
+                        and counters.get("bytes_acked", "0") == "0"):
+                    silent.add(current)
+            current = None
+        return True
+
+    try:
+        if _stream_log_lines(cmd, accept, timeout=timeout) != "ok":
+            return
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return
+    for socket_key in silent:
+        key = candidates[socket_key]
+        clients[key] -= 1
+        if not clients[key]:
+            del clients[key]
+
+
 def parse_ss_output(
     ss_stdout: str,
     watch_services: Tuple[str, ...],
@@ -1819,7 +1870,8 @@ def parse_ss_output(
     listening: List[Dict[str, Any]] = []
     client_counter: Dict[Tuple[str, int, str], int] = Counter()
     watched_listen_ports: Dict[Tuple[str, int], str] = {}
-    established: List[Tuple[str, int, str, str]] = []
+    established = []
+    candidates = {}
 
     for line in io.StringIO(ss_stdout):
         match = RE_SS_LINE.match(line.lstrip())
@@ -1854,13 +1906,19 @@ def parse_ss_output(
             if matched_service:
                 watched_listen_ports[(proto, port)] = display_proc or matched_service
         elif status == "ESTAB" and 1 <= port <= 65535:
-            peer, _ = parse_host_port(_safe_utf8(peer_ep))
-            established.append((proto, port, peer, display_proc or ""))
+            peer, peer_port = parse_host_port(_safe_utf8(peer_ep))
+            established.append((proto, host, port, peer, peer_port, display_proc or ""))
 
-    for proto, port, peer, service in established:
+    for proto, host, port, peer, peer_port, service in established:
         if ((proto, port) in watched_listen_ports or port in watch_ports) and peer and "%" not in peer and not is_private_ip(peer):
             resolved = service or watched_listen_ports.get((proto, port)) or f"port-{port}"
-            client_counter[(resolved, port, peer)] += 1
+            key = (resolved, port, peer)
+            client_counter[key] += 1
+            if (proto == "tcp" and (proto, port) in watched_listen_ports
+                    and resolved.lower() in DEFAULT_WATCH_SERVICES and peer_port):
+                candidates[((host, port), (peer, peer_port))] = key
+
+    _exclude_unanswered(client_counter, candidates)
 
     service_clients = [
         {"service": svc, "port": port, "ip": ip, "connections": cnt}
@@ -2008,12 +2066,20 @@ def _docker_socket_owners(pid, watched, proc="/proc"):
     return owners
 
 
-def _bridge_services(pid, published, watched, proc="/proc"):
+def _proc_socket_ip(addr):
+    packed = b"".join(int(addr[i:i+8], 16).to_bytes(4, sys.byteorder)
+                      for i in range(0, len(addr), 8))
+    ip = ipaddress.ip_address(packed)
+    return str(getattr(ip, "ipv4_mapped", None) or ip)
+
+
+def _bridge_services(pid, published, watched, proc="/proc", *, pending_checks=None):
     """Use the container network tables, never the host docker-proxy process."""
     owners = _docker_socket_owners(pid, watched, proc)
     services, clients = set(), Counter()
     if not owners:
         return services, clients
+    candidates = {}
     for table in ("tcp", "tcp6", "udp", "udp6"):
         proto = table[:3]
         if not any(key[0] == proto for key in published):
@@ -2022,7 +2088,7 @@ def _bridge_services(pid, published, watched, proc="/proc"):
             stream = open(f"{proc}/{pid}/net/{table}", encoding="ascii")
         except FileNotFoundError:
             continue
-        listeners, peers = set(), Counter()
+        listeners, peers = set(), []
         with stream:
             next(stream, None)
             for idx, line in enumerate(stream):
@@ -2048,15 +2114,25 @@ def _bridge_services(pid, published, watched, proc="/proc"):
                     listeners.add((name, port))
                     services.add(name)
                 elif proto == "tcp" and fields[3] == "01":
-                    packed = b"".join(int(rem_addr[i:i+8], 16).to_bytes(4, sys.byteorder)
-                                      for i in range(0, len(rem_addr), 8))
-                    ip = ipaddress.ip_address(packed)
-                    peer = str(getattr(ip, "ipv4_mapped", None) or ip)
+                    peer = _proc_socket_ip(rem_addr)
                     if not is_private_ip(peer):
-                        peers[(name, port, peer)] += 1
-        for (name, port, peer), count in peers.items():
+                        peers.append((name, port, peer, fields[1], rem_port))
+        for name, port, peer, local, rem_port in peers:
             if (name, port) in listeners:
-                clients[(name, published[(proto, port)], peer)] += count
+                key = (name, published[(proto, port)], peer)
+                clients[key] += 1
+                if name in DEFAULT_WATCH_SERVICES:
+                    try:
+                        host = _proc_socket_ip(local.split(":")[0])
+                        peer_port = int(rem_port, 16)
+                    except (ValueError, OverflowError):
+                        continue
+                    if peer_port:
+                        candidates[((host, port), (peer, peer_port))] = key
+    if pending_checks is None:
+        _exclude_unanswered(clients, candidates, pid)
+    elif candidates:
+        pending_checks.append((pid, candidates))
     return services, clients
 
 
@@ -4089,17 +4165,22 @@ class SecWatchAgent:
                                                      self.state, published_containers=published)
             bridge_names, bridge_clients = set(), Counter()
             bridge_partial = bool(docker and targets is None)
+            pending_checks = []
             deadline = time.monotonic() + 2.0 if published else 0
             for pid, ports in published:
                 if time.monotonic() >= deadline:
                     bridge_partial = True
                     break
                 try:
-                    names, peers = _bridge_services(pid, ports, cfg.watch_services)
+                    names, peers = _bridge_services(pid, ports, cfg.watch_services,
+                                                    pending_checks=pending_checks)
                     bridge_names.update(names)
                     bridge_clients.update(peers)
                 except (OSError, ValueError, IndexError):
                     bridge_partial = True
+            # Give the original container inventory priority over optional TCP details.
+            for pid, candidates in pending_checks:
+                _exclude_unanswered(bridge_clients, candidates, pid, deadline)
             _, listening, clients = collect("network", collect_network_and_services, ([], [], []),
                                             self.state, cfg, bridge_clients=bridge_clients)
             self._listening_ports, self._service_clients = listening, clients

@@ -10,11 +10,98 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "secwatch-agent"))
 import secwatch_agent as agent
 
 
+def fake_stream(output, result="ok"):
+    def run(cmd, accept, **kwargs):
+        for line in output.encode().splitlines():
+            accept(line)
+        return result
+    return run
+
+
 class WatchServicesTest(unittest.TestCase):
     @staticmethod
     def config(extra):
         with patch.dict(os.environ, {"SECWATCH_WATCH_SERVICES": extra}, clear=True):
             return agent.AgentConfig.from_env()
+
+    listener = 'tcp LISTEN 0 128 *:443 *:* users:(("xray",pid=42,fd=3))\n'
+    socket_row = 'tcp ESTAB 0 0 10.0.0.1:443 1.1.1.1:50001\n'
+    detail = 'ESTAB 0 0 10.0.0.1:443 [::ffff:1.1.1.1]:50001\n\t'
+
+    def test_detail_port_filter(self):
+        for ports in ([8388, 443, 8388], range(1, 17), range(1, 18)):
+            rows = "".join((self.listener + self.socket_row).replace(":443", f":{port}")
+                           .replace("50001", str(50001 + i)) for i, port in enumerate(ports))
+            with self.subTest(ports=ports), patch.object(agent, "_stream_log_lines", return_value="ok") as run:
+                agent.parse_ss_output(rows, ("xray",), ())
+                expected = ["ss", "-tni"]
+                if len(ports) <= 16:
+                    expr = " or ".join(f"sport = :{port}" for port in sorted(set(ports)))
+                    expected += ["(", *expr.split(), ")"]
+                self.assertEqual(run.call_args.args[0], expected)
+
+    def test_tcp_response_counters(self):
+        for info, expected in [
+            ("cubic segs_in:2", 0), ("segs_in:3 bytes_sent:0 bytes_acked:0", 0),
+            ("segs_in:2 bytes_sent:1", 1), ("segs_in:2 bytes_acked:1", 1),
+            ("data_segs_in:2", 1), ("cubic rto:204", 1), ("", 1),
+            ("mptcp segs_in:3", 1), ("cubic\n\tmptcp segs_in:3", 1),
+        ]:
+            with self.subTest(info=info), patch.object(
+                    agent, "_stream_log_lines", side_effect=fake_stream(self.detail + info)):
+                listening, clients = agent.parse_ss_output(self.listener + self.socket_row, ("xray",), ())
+                self.assertEqual(len(listening), 1)
+                self.assertEqual(len(clients), expected)
+
+    def test_same_peer_mixed_connections_and_missing_match(self):
+        rows = self.listener + self.socket_row + self.socket_row.replace("50001", "50002")
+        rows += self.socket_row.replace("10.0.0.1", "10.0.0.2")
+        info = self.detail + "segs_in:5\n" + self.detail.replace("50001", "50002") + "segs_in:5 bytes_sent:1"
+        with patch.object(agent, "_stream_log_lines", side_effect=fake_stream(info)):
+            self.assertEqual(agent.parse_ss_output(rows, ("xray",), ())[1],
+                             [dict(service="xray", port=443, ip="1.1.1.1", connections=2)])
+
+    def test_custom_port_only_and_udp_do_not_query_tcp(self):
+        rows = self.listener + self.socket_row
+        with patch.object(agent, "_stream_log_lines") as run:
+            for sample in (rows.replace("xray", "custom"), self.socket_row,
+                           rows.replace("tcp", "udp").replace("LISTEN", "UNCONN")):
+                self.assertEqual(len(agent.parse_ss_output(sample, ("xray", "custom"), (443,))[1]), 1)
+            run.assert_not_called()
+
+    def test_silent_then_responding_starts_fresh_scans(self):
+        cfg = self.config("")
+        cfg.svc_min_scans = 2
+        state = SimpleNamespace(data={})
+        for scan in range(4):
+            info = self.detail + "segs_in:3" + (" bytes_acked:1" if scan >= 2 else "")
+            with patch.object(agent, "_stream_log_lines", side_effect=fake_stream(info)):
+                events, _, clients = agent.collect_network_and_services(state, cfg, self.listener + self.socket_row)
+            self.assertEqual([e["rule_id"] for e in events], ["SVC-501"] if scan == 3 else [])
+            self.assertEqual(len(clients), int(scan == 3))
+            self.assertEqual([v["scans"] for v in state.data["svc_pending"].values()],
+                             [] if scan < 2 else [scan - 1])
+
+    def test_detail_failure_preserves_main_scan(self):
+        cfg = self.config("")
+        cfg.critical_ports = (("tcp", 443),)
+        cfg.svc_min_scans = 1
+        for result in ("error", "timeout", "limit"):
+            state = SimpleNamespace(data={"critical_ports": {"tcp/443": {"down": True}}})
+            issues = []
+
+            def run(cmd, accept, **kwargs):
+                if cmd == ["ss", "-tunap"]:
+                    return fake_stream(self.listener + self.socket_row)(cmd, accept)
+                self.assertEqual(cmd, ["ss", "-tni", "(", "sport", "=", ":443", ")"])
+                return fake_stream(self.detail + "segs_in:2", result)(cmd, accept)
+
+            with patch.object(agent.shutil, "which", return_value="ss"), \
+                    patch.object(agent, "_stream_log_lines", side_effect=run):
+                events, listening, clients = agent.collect_network_and_services(state, cfg, issues=issues)
+            self.assertEqual(issues, [])
+            self.assertEqual((len(listening), len(clients)), (1, 1))
+            self.assertEqual([e["rule_id"] for e in events], ["NET-305", "SVC-501"])
 
     def test_pending_scan_gap(self):
         peer = {("xray", 443, "1.1.1.1"): 1}
@@ -59,7 +146,8 @@ class WatchServicesTest(unittest.TestCase):
                                        dict(service="xray", ip="1.1.1.1", port=443, connections=3)])
         self.assertEqual(clients[2]["ip"], "1.1.1.10")
 
-    def test_defaults_match_listeners_without_explicit_ports(self):
+    @patch.object(agent, "_stream_log_lines", return_value="ok")
+    def test_defaults_match_listeners_without_explicit_ports(self, _stream):
         cfg = self.config("")
         self.assertEqual(cfg.watch_ports, ())
         expected = (
@@ -86,6 +174,72 @@ class WatchServicesTest(unittest.TestCase):
 
 
 class DockerBridgeTest(unittest.TestCase):
+    @staticmethod
+    def mapped_bridge(tmp, pid, service):
+        root = Path(tmp) / str(pid)
+        for folder in ("ns", "fd", "net", f"task/{pid}"):
+            (root / folder).mkdir(parents=True)
+        (root / "ns/net").symlink_to(f"net:[{pid}]")
+        (root / "comm").write_text(service)
+        for inode in ("100", "101"):
+            (root / "fd" / inode).symlink_to(f"socket:[{inode}]")
+        (root / "net/tcp6").write_text(
+            "header\n0: 00000000000000000000000000000000:20C4 00000000000000000000000000000000:0000 0A 0 0 0 0 0 100\n"
+            "1: 0000000000000000FFFF0000020011AC:20C4 0000000000000000FFFF000001010101:1234 01 0 0 0 0 0 101\n")
+
+    def test_custom_bridge_skips_nsenter(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp, patch.object(agent, "_stream_log_lines") as run:
+            self.mapped_bridge(tmp, 42, "custom")
+            self.assertEqual(agent._bridge_services(42, {("tcp", 8388): 18388}, ("custom",), tmp),
+                             ({"custom"}, {("custom", 18388, "1.1.1.1"): 1}))
+            run.assert_not_called()
+
+    def test_scan_defers_mapped_bridge_checks_per_pid(self):
+        from tempfile import TemporaryDirectory
+        with TemporaryDirectory() as tmp:
+            cfg = agent.AgentConfig(hub_url="", token="", node_name="n1", state_dir=tmp, svc_min_scans=1)
+            ag = agent.SecWatchAgent(cfg)
+            self.addCleanup(ag.close)
+            for pid in (42, 43):
+                self.mapped_bridge(tmp, pid, "ssserver")
+            calls = []
+            bridge = agent._bridge_services
+
+            def scan(pid, ports, watched, **kwargs):
+                calls.append(pid)
+                return bridge(pid, ports, watched, proc=tmp, **kwargs)
+
+            def docker(state, *, issues=None, published_containers=None):
+                published_containers.extend([(42, {("tcp", 8388): 18388}), (43, {("tcp", 8388): 28388})])
+                return [], True, [], []
+
+            def stream(cmd, accept, **kwargs):
+                calls.append(cmd)
+                if cmd == ["ss", "-tunap"]:
+                    return "ok"
+                info = "ESTAB 0 0 [::ffff:172.17.0.2]:8388 [::ffff:1.1.1.1]:4660\n\tcubic segs_in:5"
+                return fake_stream(info + (" bytes_sent:1" if cmd[2] == "43" else ""))(cmd, accept)
+
+            with patch.object(agent, "collect_ssh_auth", return_value=[]), \
+                    patch.object(agent, "collect_firewall", return_value=([], False)), \
+                    patch.object(agent, "collect_web", return_value=([], False)), \
+                    patch.object(agent, "collect_fim", return_value=[]), \
+                    patch.object(agent, "scan_proc_anomalies", return_value=[]), \
+                    patch.object(agent, "collect_frp", return_value=([], [])), \
+                    patch.object(agent, "collect_raid", return_value=None), \
+                    patch.object(agent, "collect_smart", return_value=None), \
+                    patch.object(agent, "collect_docker", side_effect=docker), \
+                    patch.object(agent, "_bridge_services", side_effect=scan), \
+                    patch.object(agent.shutil, "which", return_value="ss"), \
+                    patch.object(agent, "_stream_log_lines", side_effect=stream):
+                ag._collect_events(100.0)
+            detail = ["-n", "ss", "-tni", "(", "sport", "=", ":8388", ")"]
+            self.assertEqual(calls, [42, 43, ["nsenter", "-t", "42"] + detail,
+                                     ["nsenter", "-t", "43"] + detail, ["ss", "-tunap"]])
+            self.assertEqual(ag._service_clients,
+                             [dict(service="ssserver", port=28388, ip="1.1.1.1", connections=1)])
+
     def test_published_ports_require_an_actual_container_mapping(self):
         item = {"HostConfig": {"NetworkMode": "bridge"}, "State": {"Pid": 42},
                 "NetworkSettings": {"Ports": {"8388/tcp": [{"HostPort": "18388"}],
@@ -113,7 +267,25 @@ class DockerBridgeTest(unittest.TestCase):
                 "2: 020011AC:20C4 08080808:1234 01 0 0 0 0 0 999\n")
             (root / "net/udp").write_text("header\n0: 00000000:20C4 00000000:0000 07 0 0 0 0 0 102\n")
             ports = {("tcp", 8388): 18388, ("udp", 8388): 18388}
-            names, peers = agent._bridge_services(42, ports, agent.DEFAULT_WATCH_SERVICES, tmp)
+            info = "ESTAB 0 0 172.17.0.2:8388 1.1.1.1:4660\n\tcubic segs_in:5"
+            with patch.object(agent, "_stream_log_lines", side_effect=fake_stream(info)) as run:
+                self.assertEqual(agent._bridge_services(42, ports, agent.DEFAULT_WATCH_SERVICES, tmp),
+                                 ({"ssserver"}, {}))
+                self.assertEqual(run.call_args.args[0], ["nsenter", "-t", "42", "-n", "ss", "-tni",
+                                                         "(", "sport", "=", ":8388", ")"])
+                pending = []
+                _, counts = agent._bridge_services(42, ports, agent.DEFAULT_WATCH_SERVICES, tmp,
+                                                   pending_checks=pending)
+                agent._exclude_unanswered(counts, pending[0][1], 42, deadline=0)
+                self.assertEqual(sum(counts.values()), 1)
+                agent._bridge_services(42, {("udp", 8388): 18388}, agent.DEFAULT_WATCH_SERVICES, tmp)
+                run.assert_called_once()
+                with patch.object(agent.time, "monotonic", return_value=10):
+                    agent._exclude_unanswered(counts, pending[0][1], 42, deadline=10.25)
+                self.assertEqual(run.call_args.kwargs["timeout"], 0.25)
+                self.assertEqual(counts, {})
+            with patch.object(agent, "_stream_log_lines", side_effect=FileNotFoundError):
+                names, peers = agent._bridge_services(42, ports, agent.DEFAULT_WATCH_SERVICES, tmp)
             self.assertEqual(names, {"ssserver"})
             self.assertEqual(peers, {("ssserver", 18388, "1.1.1.1"): 1})
             state = SimpleNamespace(data={})
@@ -125,7 +297,8 @@ class DockerBridgeTest(unittest.TestCase):
             (root / "comm").write_text("nginx")
             self.assertEqual(agent._bridge_services(42, ports, agent.DEFAULT_WATCH_SERVICES, tmp), (set(), {}))
 
-    def test_ssservice_server_vs_local_in_docker_bridge(self):
+    @patch.object(agent, "_stream_log_lines", return_value="ok")
+    def test_ssservice_server_vs_local_in_docker_bridge(self, _stream):
         from tempfile import TemporaryDirectory
         with TemporaryDirectory() as tmp:
             root = Path(tmp) / "42"
@@ -178,7 +351,8 @@ class DockerBridgeTest(unittest.TestCase):
             (root / "cmdline").unlink()
             self.assertEqual(agent._bridge_services(42, ports, agent.DEFAULT_WATCH_SERVICES, tmp), (set(), {}))
 
-    def test_ssservice_native_ss_server_vs_local(self):
+    @patch.object(agent, "_stream_log_lines", return_value="ok")
+    def test_ssservice_native_ss_server_vs_local(self, _stream):
         from tempfile import TemporaryDirectory
         with TemporaryDirectory() as tmp:
             for pid, cmd in (
