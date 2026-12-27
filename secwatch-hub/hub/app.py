@@ -130,6 +130,22 @@ def _match_row_id(path: str, prefix: str) -> Optional[int]:
     return int(match[1]) if match and int(match[1]) <= MAX_SQLITE_ID else None
 
 
+def _etag_matches(if_none_match: str, etag: str) -> bool:
+    """RFC 9110 weak comparison for If-None-Match (compatible with proxy W/ weakening)."""
+    if not if_none_match:
+        return False
+    target = etag[2:] if etag.startswith("W/") else etag
+    for raw_tag in if_none_match.split(","):
+        tag = raw_tag.strip()
+        if tag == "*":
+            return True
+        if tag.startswith("W/"):
+            tag = tag[2:]
+        if tag == target:
+            return True
+    return False
+
+
 def _read_static_asset(path: str) -> bytes:
     if os.path.islink(os.path.dirname(path)):
         raise OSError("Symbolic link in static asset path")
@@ -251,6 +267,13 @@ class HubRuntime:
         self.server = None
         with open(STATIC_INDEX_PATH, "r", encoding="utf-8") as fh:
             self.index_html_bytes = fh.read().encode("utf-8")
+        en_html_bytes = self.index_html_bytes.replace(b'<html lang="zh-CN"', b'<html lang="en"', 1)
+        self.index_variants: Dict[Tuple[str, bool], Tuple[bytes, str]] = {}
+        for lang_code, raw_html in (("zh", self.index_html_bytes), ("en", en_html_bytes)):
+            gz_html = gzip.compress(raw_html, compresslevel=9, mtime=0)
+            for compressed, payload in ((False, raw_html), (True, gz_html)):
+                etag = f'"{hashlib.sha256(payload).hexdigest()[:16]}"'
+                self.index_variants[(lang_code, compressed)] = (payload, etag)
         icon_cache: Dict[str, Optional[bytes]] = {}
         self.icon_assets: Dict[str, Tuple[bytes, str]] = {}
         for route, (asset_path, content_type) in STATIC_ICON_ROUTES.items():
@@ -717,16 +740,14 @@ def make_handler(runtime: HubRuntime):
             self.end_headers()
             self.wfile.write(body)
 
-        def _send_html(self, body: bytes) -> None:
-            self.send_response(200)
+        def _send_html(self) -> None:
+            lang = "en" if self._request_language() == "en" else "zh"
+            compressed = transfer.accepts_gzip(self.headers.get("Accept-Encoding", ""))
+            body, etag = runtime.index_variants[(lang, compressed)]
+            not_modified = _etag_matches(self.headers.get("If-None-Match", ""), etag)
+            self.send_response(304 if not_modified else 200)
             self.send_header("Vary", "Accept-Encoding, Accept-Language")
-            if self._request_language() == "en":
-                body = body.replace(b'<html lang="zh-CN"', b'<html lang="en"', 1)
-            if transfer.accepts_gzip(self.headers.get("Accept-Encoding", "")):
-                body = gzip.compress(body, compresslevel=3)
-                self.send_header("Content-Encoding", "gzip")
-            self.send_header("Content-Type", "text/html; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("ETag", etag)
             self.send_header("Cache-Control", "no-cache")
             self.send_header("X-Frame-Options", "DENY")
             self.send_header("X-Content-Type-Options", "nosniff")
@@ -736,10 +757,16 @@ def make_handler(runtime: HubRuntime):
                 "img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; "
                 "form-action 'self'; frame-ancestors 'none'; frame-src 'none'",
             )
+            if not not_modified:
+                if compressed:
+                    self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
             if self.close_connection:
                 self.send_header("Connection", "close")
             self.end_headers()
-            self.wfile.write(body)
+            if not not_modified:
+                self.wfile.write(body)
 
         def _send_static_bytes(
             self,
@@ -825,7 +852,7 @@ def make_handler(runtime: HubRuntime):
             qs = urllib.parse.parse_qs(parsed.query)
 
             if path == "/":
-                self._send_html(runtime.index_html_bytes)
+                self._send_html()
                 return
             icon_asset = runtime.icon_assets.get(path)
             if icon_asset is not None:
