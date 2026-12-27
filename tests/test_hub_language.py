@@ -92,6 +92,37 @@ class ResponseTests(unittest.TestCase):
         self.assertEqual(status, 200)
         self.assertIn(b'<html lang="zh-CN"', body)
 
+    def test_index_etag_and_precompression(self):
+        status, headers, raw = self.h.request("GET", "/", headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["content-encoding"], "gzip")
+        self.assertEqual(headers["cache-control"], "no-cache")
+        self.assertEqual(headers["vary"], "Accept-Encoding, Accept-Language")
+        zh_gz_etag = headers["etag"]
+        self.assertRegex(zh_gz_etag, r'^"[0-9a-f]{16}"$')
+        self.assertIn(b'<html lang="zh-CN"', gzip.decompress(raw))
+
+        # Strong ETag and proxy-weakened W/ ETag both return 304 with empty body.
+        for inm in (zh_gz_etag, f"W/{zh_gz_etag}", f'"other", W/{zh_gz_etag}', "*"):
+            code, h304, body304 = self.h.request("GET", "/", headers={"Accept-Encoding": "gzip", "If-None-Match": inm})
+            self.assertEqual(code, 304)
+            self.assertEqual(body304, b"")
+            self.assertEqual(h304["etag"], zh_gz_etag)
+            self.assertEqual(h304["cache-control"], "no-cache")
+            self.assertEqual(h304["vary"], "Accept-Encoding, Accept-Language")
+
+        # Switching language or encoding changes the representation ETag and returns 200.
+        code_en, h_en, raw_en = self.h.request("GET", "/", headers={**EN, "Accept-Encoding": "gzip", "If-None-Match": zh_gz_etag})
+        self.assertEqual(code_en, 200)
+        self.assertNotEqual(h_en["etag"], zh_gz_etag)
+        self.assertIn(b'<html lang="en"', gzip.decompress(raw_en))
+
+        code_raw, h_raw, raw_plain = self.h.request("GET", "/", headers={"Accept-Encoding": "identity", "If-None-Match": zh_gz_etag})
+        self.assertEqual(code_raw, 200)
+        self.assertNotEqual(h_raw["etag"], zh_gz_etag)
+        self.assertNotIn("content-encoding", h_raw)
+        self.assertIn(b'<html lang="zh-CN"', raw_plain)
+
     def test_negotiation_html_and_sse(self):
         for header, expected in [("fr", "zh"), ("en;q=0", "zh"), ("EN-US,zh", "en"),
                                  ("en;q=bad,zh", "zh"), ("zh;q=0.8,en;q=0.8", "zh")]:
