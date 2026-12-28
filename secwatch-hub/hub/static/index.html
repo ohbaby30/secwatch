@@ -1686,7 +1686,7 @@
     "监控摘要无效或已过期": "Invalid or stale monitoring summary.",
     "旧版": "Legacy",
     "{0} 最新": "{0} up to date",
-    "在 Agent 服务端执行 sudo secwatch-update 即可升级": "Run sudo secwatch-update on the node to upgrade",
+    "在 Agent 客户端执行 sudo secwatch-update 即可升级": "Run sudo secwatch-update on the node to upgrade",
     "{0} · 需升级": "{0} · Update available",
     "节点顺序已保存": "Node order saved.",
     "阵列失效": "Array failure",
@@ -3104,7 +3104,7 @@
     if (!n.needs_update) {
       return `<span class="tag" style="color:var(--ok);border-color:rgba(16,185,129,0.4)">${t`${esc(ver)} 最新`}</span>`;
     }
-    return `<span class="tag" style="color:var(--medium);border-color:rgba(245,158,11,0.45)" title="${t`在 Agent 服务端执行 sudo secwatch-update 即可升级`}">${t`${esc(ver)} · 需升级`}</span>`;
+    return `<span class="tag" style="color:var(--medium);border-color:rgba(245,158,11,0.45)" title="${t`在 Agent 客户端执行 sudo secwatch-update 即可升级`}">${t`${esc(ver)} · 需升级`}</span>`;
   }
 
   async function saveNodeOrder(nodeIds) {

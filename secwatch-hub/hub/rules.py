@@ -57,7 +57,7 @@ RULE_CATALOG: Dict[str, RuleMeta] = {
     "RES-715": RuleMeta("RES-715", "硬盘健康异常", "high", "system", "硬盘自检未通过，或出现坏扇区、寿命将尽、温度过高"),
     "HUB-900": RuleMeta("HUB-900", "看板管理员登录", "high", "hub", "监控看板管理员登录记录（陌生新 IP 登录将触发高危告警）"),
     "HUB-901": RuleMeta("HUB-901", "看板登录爆破锁定", "high", "hub", "监控来源 IP、账号或全局验证失败达到限制"),
-    "NODE-902": RuleMeta("NODE-902", "节点失联或恢复", "high", "hub", "Agent 服务端心跳过期失联或恢复上线"),
+    "NODE-902": RuleMeta("NODE-902", "节点失联或恢复", "high", "hub", "Agent 客户端心跳过期失联或恢复上线"),
 }
 
 VALID_SEVERITIES = {"critical", "high", "medium", "info"}

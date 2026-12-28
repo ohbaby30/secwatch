@@ -28,7 +28,7 @@
   <a href="#文档">文档</a>
 </p>
 
-SecWatch 由 **Hub 监控器** 与 **Agent 服务端** 组成。Agent 服务端部署于每台服务器，采集安全事件与运行状态，经 HTTPS 上报；Hub 监控器以单容器运行，负责存储、关联分析、告警与看板。Hub 监控器不持有任何服务器的 SSH 凭据。
+SecWatch 由 **Hub 监控器** 与 **Agent 客户端** 组成。Agent 客户端部署于每台服务器，采集安全事件与运行状态，经 HTTPS 上报；Hub 监控器以单容器运行，负责存储、关联分析、告警与看板。Hub 监控器不持有任何服务器的 SSH 凭据。
 
 **系统支持**：Debian / Ubuntu；RHEL 9 / 10 系为测试支持。详见[系统支持](docs/接入被控端.md#系统支持)。
 
@@ -88,7 +88,7 @@ cat /opt/secwatch-hub/data/secwatch.db.initial-password
 
 ### 3. 接入服务器
 
-Agent 服务端需具备 Python 3.8+、systemd、`curl`，以及 OpenSSH 8.1+ 的 `ssh-keygen`（用于更新验签）。
+Agent 客户端需具备 Python 3.8+、systemd、`curl`，以及 OpenSSH 8.1+ 的 `ssh-keygen`（用于更新验签）。
 
 1. 在 **节点与系统设置 → 服务器节点** 中创建节点。
 2. 在目标服务器执行页面生成的安装命令。
@@ -146,7 +146,7 @@ curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/secwatch-age
 | :--- | :--- |
 | [安装 Hub 监控器](docs/安装主控端.md) | 部署模式、预检与复查、故障恢复、参数 |
 | [手动部署](docs/手动部署.md) | Docker Compose 与反向代理配置 |
-| [接入 Agent 服务端](docs/接入被控端.md) | 系统支持、手动安装、采集参数 |
+| [接入 Agent 客户端](docs/接入被控端.md) | 系统支持、手动安装、采集参数 |
 | [运维与救援](docs/运维与救援.md) | 日常命令、告警参考、版本回退、账号救援 |
 
 ## 贡献与许可
