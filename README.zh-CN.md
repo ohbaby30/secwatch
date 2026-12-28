@@ -88,7 +88,7 @@ cat /opt/secwatch-hub/data/secwatch.db.initial-password
 
 ### 3. 接入服务器
 
-被控服务器需具备 Python 3.8+、systemd、`curl`，以及 OpenSSH 8.1+ 的 `ssh-keygen`（用于更新验签）。
+Agent 服务端需具备 Python 3.8+、systemd、`curl`，以及 OpenSSH 8.1+ 的 `ssh-keygen`（用于更新验签）。
 
 1. 在 **节点与系统设置 → 服务器节点** 中创建节点。
 2. 在目标服务器执行页面生成的安装命令。
