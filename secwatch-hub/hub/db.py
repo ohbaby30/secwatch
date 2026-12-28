@@ -33,6 +33,7 @@ REPLAY_WINDOW_DAYS = 30
 RECEIPT_DAYS = REPLAY_WINDOW_DAYS + 1
 COLLECTOR_ISSUE_VIEWS_KEY = "collector_issue_views"
 SUMMARY_CACHE_SECONDS = 2
+SUMMARY_STATS_CACHE_SECONDS = 10
 
 SCHEMA_SQL = """
 PRAGMA journal_mode=WAL;
@@ -217,6 +218,7 @@ CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts DESC);
 CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at);
 CREATE INDEX IF NOT EXISTS idx_events_severity_created_at ON events(severity, created_at);
 CREATE INDEX IF NOT EXISTS idx_events_filter ON events(status, severity, category, node_id, ts DESC);
+CREATE INDEX IF NOT EXISTS idx_events_status_ts ON events(status, ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_events_source_window ON events(node_id, src_ip, ts);
 CREATE INDEX IF NOT EXISTS idx_events_gap_window ON events(node_id, ts) WHERE rule_id='AGENT-801';
 CREATE INDEX IF NOT EXISTS idx_events_rule_ip ON events(rule_id, src_ip, ts DESC);
@@ -473,6 +475,14 @@ class Database:
         self._totp_challenge_user: OrderedDict[str, List[Any]] = OrderedDict()
         self._after_commit = []
         self._summary_cache: Dict[tuple, Tuple[int, int, Dict[str, Any]]] = {}
+        self._event_stats_cache: Dict[tuple, Tuple[int, int, Dict[str, Any]]] = {}
+        self._stats_inflight: Dict[tuple, threading.Event] = {}
+        self._stats_inflight_lock = threading.Lock()
+        self._event_version = 0
+        self._tx_events_dirty = False
+        self._tx_pending_ui_lang: Optional[str] = None
+        self._ui_lang_cache: Optional[str] = None
+        self._ui_lang_tx_owner: Optional[int] = None
         # Only valid recovery codes use this lane. Never wait for it inside tx().
         self.recovery_verify_lock = threading.Lock()
         self._conn = sqlite3.connect(db_path, check_same_thread=False, timeout=10.0)
@@ -481,6 +491,7 @@ class Database:
             self._conn.executescript(SCHEMA_SQL + guests.SCHEMA)
             self._conn.commit()
             self._run_migrations()
+            self._ui_lang_cache = self._read_ui_language_unlocked()
 
     def _run_migrations(self) -> None:
         """Apply idempotent schema and data migrations for existing databases."""
@@ -607,6 +618,8 @@ class Database:
                                  ("gone" if gone else "unknown", key, row["id"]))
             conn.execute("""CREATE INDEX IF NOT EXISTS idx_events_finding
                             ON events(node_id,rule_id,finding_key,id DESC)""")
+            conn.execute("""CREATE INDEX IF NOT EXISTS idx_events_status_ts
+                            ON events(status, ts DESC, id DESC)""")
         traffic_cols = (
             ("traffic_sample_ts", "INTEGER NOT NULL DEFAULT 0"),
             ("traffic_sample_rx", "INTEGER NOT NULL DEFAULT -1"),
@@ -672,9 +685,12 @@ class Database:
                 conn.execute("INSERT INTO settings VALUES (?, '1', ?)", (key, int(time.time())))
 
     @contextmanager
-    def active(self, stop: threading.Event) -> Iterator[bool]:
-        """Gate background DB work and let close wait for an admitted operation."""
-        with self._lock:
+    def active(self, stop: threading.Event, *, lock: bool = True) -> Iterator[bool]:
+        """Gate DB work against shutdown; lock=False is safe for memory-only reads."""
+        if lock:
+            with self._lock:
+                yield not stop.is_set()
+        else:
             yield not stop.is_set()
 
     def close(self) -> None:
@@ -692,14 +708,27 @@ class Database:
                 self._conn.execute("BEGIN IMMEDIATE" if immediate else "BEGIN")
                 yield self._conn
                 self._conn.commit()
+                if self._tx_events_dirty:
+                    self._event_version += 1
+                if self._tx_pending_ui_lang is not None:
+                    self._ui_lang_cache = self._tx_pending_ui_lang
                 callbacks = self._after_commit
             except BaseException:
                 self._conn.rollback()
                 raise
             finally:
+                self._tx_events_dirty = False
+                self._tx_pending_ui_lang = None
+                if self._ui_lang_tx_owner == threading.get_ident():
+                    self._ui_lang_tx_owner = None
                 self._after_commit = []
         for callback in callbacks:
             callback()
+
+    def _mark_events_changed(self) -> None:
+        if not self._conn.in_transaction:
+            raise RuntimeError("_mark_events_changed requires a transaction")
+        self._tx_events_dirty = True
 
     def after_commit(self, callback) -> None:
         """Called inside tx(); nested writes share the outermost commit."""
@@ -1627,28 +1656,35 @@ class Database:
             row = self._conn.execute("SELECT * FROM nodes WHERE token_hash = ?", (token_hash,)).fetchone()
             return self._serialize_node(row) if row else None
 
-    def list_nodes(self, mask_ip: bool = False, *, guest: bool = False) -> List[Dict[str, Any]]:
+    def list_nodes(
+        self,
+        mask_ip: bool = False,
+        *,
+        guest: bool = False,
+        open_counts: Optional[Dict[str, int]] = None,
+    ) -> List[Dict[str, Any]]:
+        now = int(time.time())
         with self._lock:
             rows = self._conn.execute("SELECT * FROM nodes ORDER BY sort_order ASC, created_at ASC, rowid ASC").fetchall()
-            open_counts = {
-                r["node_id"]: int(r["c"])
-                for r in self._conn.execute(
-                    f"""SELECT node_id, COUNT(*) AS c FROM events WHERE status = 'open'
-                        AND severity IN ('critical', 'high') {_guest_filter(guest)} GROUP BY node_id"""
-                ).fetchall()
-            }
-            result = []
-            now = int(time.time())
+            if open_counts is None:
+                open_counts = {
+                    r["node_id"]: int(r["c"])
+                    for r in self._conn.execute(
+                        f"""SELECT node_id, COUNT(*) AS c FROM events WHERE status = 'open'
+                            AND severity IN ('critical', 'high') {_guest_filter(guest)} GROUP BY node_id"""
+                    ).fetchall()
+                }
             views, _ = self._load_collector_issue_views(self._conn, now)
             totals = self._today_totals(get_local_day_bounds(now), now)
-            for idx, row in enumerate(rows, start=1):
-                item = self._serialize_node(
-                    row, mask_ip=mask_ip, today=totals.get(row["id"]), issue_views=views, now=now,
-                )
-                item["seq"] = idx
-                item["open_high_count"] = open_counts.get(item["id"], 0)
-                result.append(item)
-            return result
+        result = []
+        for idx, row in enumerate(rows, start=1):
+            item = self._serialize_node(
+                row, mask_ip=mask_ip, today=totals.get(row["id"]), issue_views=views, now=now,
+            )
+            item["seq"] = idx
+            item["open_high_count"] = open_counts.get(item["id"], 0)
+            result.append(item)
+        return result
 
     def update_node_token(self, node_id: str, token_hash: str) -> Optional[Dict[str, int]]:
         with self.tx() as conn:
@@ -2363,10 +2399,13 @@ class Database:
 
     def resolve_stale_events(self, cutoff: int) -> int:
         with self.tx(immediate=True) as conn:
-            return conn.execute(
+            changed = conn.execute(
                 f"UPDATE events SET status='resolved', reviewed_at=? WHERE {self._STALE_SQL}",
                 (int(time.time()), cutoff),
             ).rowcount
+            if changed:
+                self._mark_events_changed()
+            return changed
 
     def accept_event_once(self, node_id: str, uid: str, now: int) -> bool:
         """Always called inside the heartbeat/event transaction."""
@@ -2420,6 +2459,7 @@ class Database:
                      _read_event_count(count), "gone" if target_gone else "active",
                      ids, json.dumps(samples, ensure_ascii=False), previous["id"]),
                 )
+                self._mark_events_changed()
                 return self.get_event(previous["id"]), False
 
             ev = self.insert_event(node_id=node_id, node_name=node_name, rule_id=rule_id, ts=ts,
@@ -2451,15 +2491,19 @@ class Database:
                     if row["presence_state"] != state:
                         conn.execute("UPDATE events SET presence_state=? WHERE id=?", (state, row["id"]))
                         changed += 1
+            if changed:
+                self._mark_events_changed()
         return changed
 
     def close_state_event(self, event_id: int) -> None:
         """End a node-state episode without overriding the operator's review."""
         with self.tx() as conn:
-            conn.execute(
+            cur = conn.execute(
                 """UPDATE events SET presence_state='gone',
                        status=CASE WHEN status='open' AND reopened=0 THEN 'resolved' ELSE status END
                    WHERE id=?""", (event_id,))
+            if cur.rowcount:
+                self._mark_events_changed()
 
     def container_restart_loop(self, node_id: str, target: str, count: int, ts: int) -> bool:
         """At least 3 restarts in 10 minutes, reported at most once every 6 hours."""
@@ -2533,13 +2577,16 @@ class Database:
 
     def auto_resolve_offline_events(self, node_id: str) -> int:
         with self.tx() as conn:
-            return conn.execute(
+            changed = conn.execute(
                 """UPDATE events
                    SET presence_state = 'gone',
                        status = CASE WHEN status = 'open' AND reopened = 0 THEN 'resolved' ELSE status END
                    WHERE node_id = ? AND rule_id = 'NODE-902' AND presence_state IN ('active', 'unknown')""",
                 (node_id,),
             ).rowcount
+            if changed:
+                self._mark_events_changed()
+            return changed
 
     def insert_event(
         self,
@@ -2596,6 +2643,7 @@ class Database:
                 ),
             )
             event_id = int(cur.lastrowid)
+            self._mark_events_changed()
         event = self.get_event(event_id)
         assert event is not None
         return event
@@ -2744,6 +2792,8 @@ class Database:
                    WHERE id = ?""",
                 (status, status, None if status == "open" else int(time.time()), event_id),
             )
+            if cur.rowcount > 0:
+                self._mark_events_changed()
             return cur.rowcount > 0
 
     def update_event_status_if_open(self, event_id: int, status: str) -> bool:
@@ -2755,6 +2805,8 @@ class Database:
                    WHERE id = ? AND status = 'open'""",
                 (status, status, None if status == "open" else int(time.time()), event_id),
             )
+            if cur.rowcount > 0:
+                self._mark_events_changed()
             return cur.rowcount > 0
 
     def whitelist_event_source(
@@ -2813,6 +2865,8 @@ class Database:
             params.append(expected_status)
         with self.tx() as conn:
             cur = conn.execute(sql, params)
+            if cur.rowcount > 0:
+                self._mark_events_changed()
             return int(cur.rowcount)
 
     def get_max_event_id(self) -> int:
@@ -2992,6 +3046,7 @@ class Database:
                 """,
                 (ip, country_code, *zh, *en, asn, org, 1 if is_private else 0, now),
             )
+            self._mark_events_changed()
 
     def get_telegram_cursor(self, bot_key: str) -> Optional[Tuple[int, int]]:
         with self._lock:
@@ -3024,15 +3079,25 @@ class Database:
 
     # --- Settings ---
 
+    def _read_ui_language_unlocked(self) -> str:
+        row = self._conn.execute("SELECT value FROM settings WHERE key='ui_lang'").fetchone()
+        return row[0] if row and row[0] in i18n.LANGUAGES else ""
+
     def ui_language(self) -> str:
+        cached = self._ui_lang_cache
+        if cached is not None and self._ui_lang_tx_owner != threading.get_ident():
+            return cached
         with self._lock:
-            row = self._conn.execute("SELECT value FROM settings WHERE key='ui_lang'").fetchone()
-            return row[0] if row and row[0] in i18n.LANGUAGES else ""
+            return self._read_ui_language_unlocked()
 
     def initialize_language(self, lang: str) -> None:
+        normalized = lang if lang in i18n.LANGUAGES else "zh"
         with self.tx() as conn:
-            conn.execute("INSERT OR IGNORE INTO settings(key,value,updated_at) VALUES ('ui_lang',?,?)",
-                         (lang if lang in i18n.LANGUAGES else 'zh', int(time.time())))
+            cur = conn.execute("INSERT OR IGNORE INTO settings(key,value,updated_at) VALUES ('ui_lang',?,?)",
+                               (normalized, int(time.time())))
+            if cur.rowcount:
+                self._ui_lang_tx_owner = threading.get_ident()
+                self._tx_pending_ui_lang = normalized
 
     def get_settings(self) -> Dict[str, str]:
         with self._lock:
@@ -3043,6 +3108,7 @@ class Database:
         now = int(time.time())
         with self.tx() as conn:
             changed = False
+            ui_lang_updated: Optional[str] = None
             for k, v in items.items():
                 updated = conn.execute(
                     """
@@ -3052,6 +3118,8 @@ class Database:
                     """,
                     (k, str(v), now),
                 )
+                if updated.rowcount and k == "ui_lang":
+                    ui_lang_updated = str(v) if str(v) in i18n.LANGUAGES else ""
                 if updated.rowcount and k in {
                     "telegram_bot_token", "telegram_chat_id", "telegram_interactive", "telegram_group_actions",
                     "telegram_allowed_user_ids", "webhook_url", "notify_cooldown_seconds", "notify_recovery",
@@ -3063,38 +3131,94 @@ class Database:
                        ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1,
                        updated_at = excluded.updated_at""", (now,),
                 )
+            if ui_lang_updated is not None:
+                self._ui_lang_tx_owner = threading.get_ident()
+                self._tx_pending_ui_lang = ui_lang_updated
 
     # --- Dashboard & Retention ---
 
     def get_dashboard_summary(self, node_id: str = "", mask_node_ip: bool = False, *, guest: bool = False) -> Dict[str, Any]:
         """Share one result between viewers. Any write through this connection makes it stale."""
         key = (node_id, mask_node_ip, guest)
-        with self._lock:
-            now = int(time.time())
-            cached = self._summary_cache.get(key)
-            if not (cached and not self._conn.in_transaction and cached[0] == self._conn.total_changes
-                    and 0 <= now - cached[1] < SUMMARY_CACHE_SECONDS):
-                data = self._build_dashboard_summary(node_id, mask_node_ip, guest=guest)
-                cached = (self._conn.total_changes, now, data)
-                if not self._conn.in_transaction:
-                    if len(self._summary_cache) >= 32:
-                        self._summary_cache.clear()
-                    self._summary_cache[key] = cached
-        # Callers trim and annotate the result.
-        return copy.deepcopy(cached[2])
-
-    def _build_dashboard_summary(self, node_id: str = "", mask_node_ip: bool = False, *, guest: bool = False) -> Dict[str, Any]:
         now = int(time.time())
+        with self._lock:
+            in_tx = self._conn.in_transaction
+            before_changes = self._conn.total_changes
+            before_event_ver = self._event_version
+            cached = self._summary_cache.get(key)
+            if (
+                cached
+                and not in_tx
+                and cached[0] == before_changes
+                and 0 <= now - cached[1] < SUMMARY_CACHE_SECONDS
+            ):
+                data = cached[2]
+                hit = True
+            else:
+                data = None
+                hit = False
+        if hit:
+            return copy.deepcopy(data)
+        built = self._build_dashboard_summary(node_id, mask_node_ip, guest=guest)
+        with self._lock:
+            if (
+                not self._conn.in_transaction
+                and self._conn.total_changes == before_changes
+                and self._event_version == before_event_ver
+            ):
+                if len(self._summary_cache) >= 32:
+                    self._summary_cache.clear()
+                self._summary_cache[key] = (before_changes, now, built)
+        # Callers trim and annotate the result.
+        return copy.deepcopy(built)
+
+    def _get_event_stats(self, node_id: str, guest: bool, now: int) -> Dict[str, Any]:
+        """Cache 24h event aggregates independently of node heartbeats with version-bound singleflight."""
+        stats_key = (node_id, guest)
+        while True:
+            with self._lock:
+                in_tx = self._conn.in_transaction
+                before_ver = self._event_version
+                cached = self._event_stats_cache.get(stats_key)
+                if cached and not in_tx and cached[0] == before_ver and 0 <= now - cached[1] < SUMMARY_STATS_CACHE_SECONDS:
+                    return cached[2]
+            if in_tx:
+                return self._build_event_stats(node_id, guest, now)
+            flight_key = (node_id, guest, before_ver)
+            with self._stats_inflight_lock:
+                slot = self._stats_inflight.get(flight_key)
+                if slot is None:
+                    slot = [threading.Event(), None]
+                    self._stats_inflight[flight_key] = slot
+                    owner = True
+                else:
+                    owner = False
+            if not owner:
+                slot[0].wait()
+                if slot[1] is not None:
+                    return slot[1]
+                # Owner failed without producing stats; re-compete cleanly instead of storming.
+                continue
+            try:
+                stats = self._build_event_stats(node_id, guest, now)
+                with self._lock:
+                    if not self._conn.in_transaction and self._event_version == before_ver:
+                        if len(self._event_stats_cache) >= 32:
+                            self._event_stats_cache.clear()
+                        self._event_stats_cache[stats_key] = (before_ver, now, stats)
+                slot[1] = stats
+                return stats
+            finally:
+                with self._stats_inflight_lock:
+                    if self._stats_inflight.get(flight_key) is slot:
+                        self._stats_inflight.pop(flight_key, None)
+                    slot[0].set()
+
+    def _build_event_stats(self, node_id: str, guest: bool, now: int) -> Dict[str, Any]:
         since_24h = now - 24 * 3600
         latest_ts = now + 300
-        nodes = self.list_nodes(mask_ip=mask_node_ip, guest=guest)
-        online_count = sum(1 for n in nodes if n["status"] == "online" and n["enabled"])
-        offline_count = sum(1 for n in nodes if n["status"] == "offline" and n["enabled"])
-
         node_filter_sql = " AND node_id = ?" if node_id else ""
-        node_filter_e_sql = " AND e.node_id = ?" if node_id else ""
         node_filter_sql += _guest_filter(guest)
-        node_filter_e_sql += _guest_filter(guest)
         node_params: Tuple[Any, ...] = (node_id,) if node_id else ()
 
         attack_rules = (
@@ -3102,27 +3226,16 @@ class Database:
             "'PROC-301','PROC-302','FW-401','FW-402','WEB-401','WEB-402','WEB-403',"
             "'DOCK-501','FRP-601','HUB-901'"
         )
+        current_hour = (now // 3600) * 3600
+        start_hour = current_hour - 23 * 3600
 
         with self._lock:
-            open_high_row = self._conn.execute(
-                f"SELECT COUNT(*) AS c FROM events WHERE status = 'open' AND severity IN ('critical', 'high'){node_filter_sql}",
-                node_params,
-            ).fetchone()
-            attacks_24h_row = self._conn.execute(
-                f"SELECT COUNT(*) AS s FROM events WHERE ts BETWEEN ? AND ? AND status != 'ignored' AND severity != 'info' AND NOT (rule_id = 'SSH-102' AND status = 'resolved') AND rule_id IN ({attack_rules}){EXCLUDE_UNBAN_SQL}{node_filter_sql}",
-                (since_24h, latest_ts, *node_params),
-            ).fetchone()
-            unique_ips_row = self._conn.execute(
-                f"SELECT COUNT(DISTINCT src_ip) AS c FROM events WHERE ts BETWEEN ? AND ? AND src_ip != '' AND status != 'ignored' AND severity != 'info' AND NOT (rule_id = 'SSH-102' AND status = 'resolved') AND rule_id IN ({attack_rules}){EXCLUDE_UNBAN_SQL}{node_filter_sql}",
-                (since_24h, latest_ts, *node_params),
-            ).fetchone()
-
-            # 24-hour trend buckets (24 hourly slots)
-            current_hour = (now // 3600) * 3600
-            start_hour = current_hour - 23 * 3600
-            buckets_map: Dict[int, Dict[str, int]] = {
-                start_hour + i * 3600: {"ts": start_hour + i * 3600, "high": 0, "other": 0}
-                for i in range(24)
+            open_counts = {
+                r["node_id"]: int(r["c"])
+                for r in self._conn.execute(
+                    f"""SELECT node_id, COUNT(*) AS c FROM events WHERE status = 'open'
+                        AND severity IN ('critical', 'high') {_guest_filter(guest)} GROUP BY node_id"""
+                ).fetchall()
             }
             bucket_rows = self._conn.execute(
                 f"""
@@ -3133,31 +3246,62 @@ class Database:
                 """,
                 (start_hour, latest_ts, *node_params),
             ).fetchall()
-            for r in bucket_rows:
-                h = int(r["h"])
-                if h in buckets_map:
-                    if r["severity"] in ("critical", "high"):
-                        buckets_map[h]["high"] += int(r["total"])
-                    else:
-                        buckets_map[h]["other"] += int(r["total"])
-
-            # Top attacking source IPs
-            top_ip_rows = self._conn.execute(
+            attack_ip_rows = self._conn.execute(
                 f"""
-                SELECT e.src_ip, COALESCE(SUM({_event_count_sql('e.count')}), 0) AS hits, COUNT(DISTINCT e.node_id) AS node_count,
-                       MAX(e.ts) AS last_ts,
-                       GROUP_CONCAT(DISTINCT e.rule_id) AS rules,
-                       g.country_code, g.country_name, g.city, g.country_en, g.city_en, g.asn, g.org, g.is_private
-                FROM events e
-                LEFT JOIN geoip_cache g ON g.ip = e.src_ip
-                WHERE e.ts BETWEEN ? AND ? AND e.src_ip != '' AND e.status != 'ignored' AND e.severity != 'info' AND NOT (e.rule_id = 'SSH-102' AND e.status = 'resolved') AND e.rule_id IN ({attack_rules}){EXCLUDE_UNBAN_SQL}{node_filter_e_sql}
-                GROUP BY e.src_ip
-                ORDER BY hits DESC
-                LIMIT 12
+                SELECT src_ip, COUNT(*) AS rows_c,
+                       COALESCE(SUM({_event_count_sql('count')}), 0) AS hits,
+                       COUNT(DISTINCT node_id) AS node_count,
+                       MAX(ts) AS last_ts,
+                       GROUP_CONCAT(DISTINCT rule_id) AS rules
+                FROM events
+                WHERE ts BETWEEN ? AND ? AND status != 'ignored' AND severity != 'info'
+                  AND NOT (rule_id = 'SSH-102' AND status = 'resolved')
+                  AND rule_id IN ({attack_rules}){EXCLUDE_UNBAN_SQL}{node_filter_sql}
+                GROUP BY src_ip
                 """,
                 (since_24h, latest_ts, *node_params),
             ).fetchall()
 
+        open_high_alerts = open_counts.get(node_id, 0) if node_id else sum(open_counts.values())
+        buckets_map: Dict[int, Dict[str, int]] = {
+            start_hour + i * 3600: {"ts": start_hour + i * 3600, "high": 0, "other": 0}
+            for i in range(24)
+        }
+        for r in bucket_rows:
+            h = int(r["h"])
+            if h in buckets_map:
+                if r["severity"] in ("critical", "high"):
+                    buckets_map[h]["high"] += int(r["total"])
+                else:
+                    buckets_map[h]["other"] += int(r["total"])
+
+        attacks_24h = 0
+        unique_attack_ips_24h = 0
+        non_empty_ip_rows = []
+        for r in attack_ip_rows:
+            attacks_24h += int(r["rows_c"])
+            if r["src_ip"]:
+                unique_attack_ips_24h += 1
+                non_empty_ip_rows.append(r)
+
+        non_empty_ip_rows.sort(key=lambda r: (-int(r["hits"]), -int(r["last_ts"]), r["src_ip"]))
+        top_rows = non_empty_ip_rows[:12]
+
+        top_geo_map: Dict[str, Any] = {}
+        if top_rows:
+            top_ips_keys = [r["src_ip"] for r in top_rows]
+            placeholders = ",".join("?" for _ in top_ips_keys)
+            with self._lock:
+                for gr in self._conn.execute(
+                    f"SELECT ip, country_code, country_name, city, country_en, city_en, asn, org, is_private FROM geoip_cache WHERE ip IN ({placeholders})",
+                    top_ips_keys,
+                ).fetchall():
+                    top_geo_map[gr["ip"]] = gr
+
+        empty_geo = {
+            "country_code": None, "country_name": None, "city": None,
+            "country_en": None, "city_en": None, "asn": None, "org": None, "is_private": None,
+        }
         top_ips = [
             {
                 "ip": r["src_ip"],
@@ -3165,10 +3309,37 @@ class Database:
                 "node_count": int(r["node_count"]),
                 "last_ts": int(r["last_ts"]),
                 "rules": sorted({x for x in (r["rules"] or "").split(",") if x}),
-                **_geo_fields(r),
+                **_geo_fields(top_geo_map.get(r["src_ip"], empty_geo)),
             }
-            for r in top_ip_rows
+            for r in top_rows
         ]
+        return {
+            "open_counts": open_counts,
+            "open_high_alerts": open_high_alerts,
+            "attacks_24h": attacks_24h,
+            "unique_attack_ips_24h": unique_attack_ips_24h,
+            "trend_24h": [buckets_map[k] for k in sorted(buckets_map.keys())],
+            "top_ips": top_ips,
+        }
+
+    def _build_dashboard_summary(self, node_id: str = "", mask_node_ip: bool = False, *, guest: bool = False) -> Dict[str, Any]:
+        now = int(time.time())
+        consistent = False
+        for _ in range(2):
+            with self._lock:
+                ver_before = self._event_version
+            stats = self._get_event_stats(node_id, guest, now)
+            nodes = self.list_nodes(mask_ip=mask_node_ip, guest=guest, open_counts=stats["open_counts"])
+            with self._lock:
+                if self._conn.in_transaction or self._event_version == ver_before:
+                    consistent = True
+                    break
+        if not consistent:
+            with self._lock:
+                stats = self._build_event_stats(node_id, guest, now)
+                nodes = self.list_nodes(mask_ip=mask_node_ip, guest=guest, open_counts=stats["open_counts"])
+        online_count = sum(1 for n in nodes if n["status"] == "online" and n["enabled"])
+        offline_count = sum(1 for n in nodes if n["status"] == "offline" and n["enabled"])
 
         # Aggregate active service visitors (e.g. xray/sing-box) across online nodes (filtered if node_id set)
         active_visitors: List[Dict[str, Any]] = []
@@ -3214,13 +3385,13 @@ class Database:
                 "total_nodes": len(nodes),
                 "online_nodes": online_count,
                 "offline_nodes": offline_count,
-                "open_high_alerts": int(open_high_row["c"]) if open_high_row else 0,
-                "attacks_24h": int(attacks_24h_row["s"]) if attacks_24h_row else 0,
-                "unique_attack_ips_24h": int(unique_ips_row["c"]) if unique_ips_row else 0,
+                "open_high_alerts": stats["open_high_alerts"],
+                "attacks_24h": stats["attacks_24h"],
+                "unique_attack_ips_24h": stats["unique_attack_ips_24h"],
             },
             "nodes": nodes,
-            "trend_24h": [buckets_map[k] for k in sorted(buckets_map.keys())],
-            "top_ips": top_ips,
+            "trend_24h": stats["trend_24h"],
+            "top_ips": stats["top_ips"],
             "active_service_visitors": active_visitors,
         }
 
@@ -3322,6 +3493,8 @@ class Database:
                             params,
                         )
                         batch_size = int(cur.rowcount)
+                        if batch_size and table in ("events", "geoip_cache"):
+                            self._mark_events_changed()
                 if table == "events":
                     deleted += batch_size
                 if batch_size < 2000:

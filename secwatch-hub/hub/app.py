@@ -120,6 +120,13 @@ HEALTH_REQUEST_LINE = re.compile(rb"GET /healthz(?:\?[^ \r\n]*)? HTTP/1\.[01]\r?
 SSE_WRITE_TIMEOUT = 5.0
 SSE_SESSION_CHECK_INTERVAL = 1.0
 SSE_PING_INTERVAL = 10.0
+_REUSABLE_READ_PATHS = frozenset({
+    "/api/auth/me",
+    "/api/rules",
+    "/api/dashboard/summary",
+    "/api/events",
+    "/api/nodes",
+})
 LOCAL_PROXY_NETWORKS = tuple(
     ipaddress.ip_network(cidr) for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
 )
@@ -274,6 +281,15 @@ class HubRuntime:
             for compressed, payload in ((False, raw_html), (True, gz_html)):
                 etag = f'"{hashlib.sha256(payload).hexdigest()[:16]}"'
                 self.index_variants[(lang_code, compressed)] = (payload, etag)
+        self.latest_agent_version = get_latest_agent_version()
+        self.rules_variants: Dict[Tuple[str, bool], Tuple[bytes, str]] = {}
+        for lang_code in i18n.LANGUAGES:
+            raw_rules = json.dumps({"rules": i18n.catalog(lang_code)}, allow_nan=False).encode("utf-8")
+            gz_rules = gzip.compress(raw_rules, compresslevel=9, mtime=0)
+            for compressed, payload in ((False, raw_rules), (True, gz_rules)):
+                etag_src = f"{HUB_VERSION}:{lang_code}:{'gz' if compressed else 'raw'}:".encode("ascii") + payload
+                etag = f'"{hashlib.sha256(etag_src).hexdigest()[:16]}"'
+                self.rules_variants[(lang_code, compressed)] = (payload, etag)
         icon_cache: Dict[str, Optional[bytes]] = {}
         self.icon_assets: Dict[str, Tuple[bytes, str]] = {}
         for route, (asset_path, content_type) in STATIC_ICON_ROUTES.items():
@@ -498,6 +514,8 @@ def make_handler(runtime: HubRuntime):
     class SecWatchHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
         guest = None
+        _admitted_token_hash: Optional[str] = None
+        _admitted_user: Optional[Dict[str, Any]] = None
         _body_length = 0
         _body_seconds = HTTP_BODY_SECONDS
 
@@ -520,6 +538,8 @@ def make_handler(runtime: HubRuntime):
         def parse_request(self) -> bool:
             self._body_length = 0
             self._body_seconds = HTTP_BODY_SECONDS
+            self._admitted_token_hash = None
+            self._admitted_user = None
             if not super().parse_request():
                 return False
             raw_target = self.requestline.split()[1]
@@ -564,8 +584,13 @@ def make_handler(runtime: HubRuntime):
                     kind = "ingest"
                     self._body_seconds = INGEST_BODY_SECONDS
             elif (self.command, path) != ("POST", "/api/auth/login") and token:
-                if runtime.db.get_session_user(sha256_hex(token)):
+                token_hash = sha256_hex(token)
+                user = runtime.db.get_session_user(token_hash)
+                if user:
                     kind = "session"
+                    if self.command == "GET" and path in _REUSABLE_READ_PATHS:
+                        self._admitted_token_hash = token_hash
+                        self._admitted_user = user
             if self.server.admit(self.connection, kind):
                 return True
             self._send_json(503, {"error": "请求连接数已达上限"})
@@ -671,7 +696,7 @@ def make_handler(runtime: HubRuntime):
             return data, 200
 
         def _request_language(self, guest=None):
-            with runtime.db.active(runtime._stop) as active:
+            with runtime.db.active(runtime._stop, lock=False) as active:
                 return i18n.request_language(runtime.db, self.headers, guest) if active else "zh"
 
         @property
@@ -768,6 +793,27 @@ def make_handler(runtime: HubRuntime):
             if not not_modified:
                 self.wfile.write(body)
 
+        def _send_rules(self) -> None:
+            lang = "en" if self.lang == "en" else "zh"
+            compressed = transfer.accepts_gzip(self.headers.get("Accept-Encoding", ""))
+            body, etag = runtime.rules_variants[(lang, compressed)]
+            not_modified = _etag_matches(self.headers.get("If-None-Match", ""), etag)
+            self.send_response(304 if not_modified else 200)
+            self.send_header("Vary", "Accept-Encoding, Accept-Language, X-SecWatch-Lang")
+            self.send_header("ETag", etag)
+            self.send_header("Cache-Control", "private, no-cache")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            if not not_modified:
+                if compressed:
+                    self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            self.end_headers()
+            if not not_modified:
+                self.wfile.write(body)
+
         def _send_static_bytes(
             self,
             body: bytes,
@@ -806,7 +852,16 @@ def make_handler(runtime: HubRuntime):
             if not token:
                 self._send_json(401, {"error": "未登录或会话已过期"})
                 return None
-            user = runtime.db.get_session_user(sha256_hex(token))
+            token_hash = sha256_hex(token)
+            if (
+                self.command == "GET"
+                and not check_csrf
+                and self._admitted_token_hash == token_hash
+                and self._admitted_user is not None
+            ):
+                user = self._admitted_user
+            else:
+                user = runtime.db.get_session_user(token_hash)
             if not user:
                 self._send_json(401, {"error": "未登录或会话已过期"})
                 return None
@@ -904,7 +959,7 @@ def make_handler(runtime: HubRuntime):
             if path == "/api/rules":
                 if not self._require_reader():
                     return
-                self._send_json(200, {"rules": i18n.catalog(self.lang)})
+                self._send_rules()
                 return
             if path == "/api/dashboard/summary":
                 if not self._require_reader():
@@ -915,7 +970,7 @@ def make_handler(runtime: HubRuntime):
                     guest=bool(self.guest),
                     mask_node_ip=bool(self.guest) or runtime.config.mask_node_ip,
                 )
-                latest_ver = get_latest_agent_version()
+                latest_ver = runtime.latest_agent_version
                 _annotate_nodes_version(summary.get("nodes", []), latest_ver)
                 summary["lang"] = self.lang
                 summary["active_service_visitors"] = _public_visitors(summary["active_service_visitors"], summary["lang"])
@@ -959,7 +1014,7 @@ def make_handler(runtime: HubRuntime):
             if path == "/api/nodes":
                 if not self._require_reader():
                     return
-                latest_ver = get_latest_agent_version()
+                latest_ver = runtime.latest_agent_version
                 nodes = _annotate_nodes_version(
                     runtime.db.list_nodes(mask_ip=bool(self.guest) or runtime.config.mask_node_ip, guest=bool(self.guest)),
                     latest_ver,

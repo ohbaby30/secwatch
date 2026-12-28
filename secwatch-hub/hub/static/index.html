@@ -74,6 +74,46 @@
 
   .hidden { display: none !important; }
 
+  /* Neutral Boot Skeleton */
+  .boot-wrap {
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 14px;
+    padding: 20px;
+  }
+  .boot-brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 18px;
+    font-weight: 700;
+    color: var(--text);
+  }
+  .boot-bar {
+    width: 148px;
+    height: 3px;
+    border-radius: 999px;
+    background: var(--border);
+    overflow: hidden;
+    position: relative;
+  }
+  .boot-bar::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    width: 45%;
+    border-radius: inherit;
+    background: var(--accent);
+    animation: boot-slide 1.1s ease-in-out infinite;
+  }
+  @keyframes boot-slide {
+    0% { transform: translateX(-110%); }
+    100% { transform: translateX(240%); }
+  }
+
   /* Login */
   .login-wrap {
     min-height: 100vh;
@@ -715,10 +755,19 @@
   }
 </style>
 </head>
-<body hidden>
+<body>
+
+<!-- Neutral Boot Skeleton -->
+<div id="boot-screen" class="boot-wrap" aria-busy="true">
+  <div class="boot-brand">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+    <span>SecWatch</span>
+  </div>
+  <div class="boot-bar" role="progressbar" aria-label="SecWatch"></div>
+</div>
 
 <!-- Login Screen -->
-<div id="login-screen" class="login-wrap">
+<div id="login-screen" class="login-wrap hidden">
   <form id="login-form" class="login-card">
     <div class="login-brand">
       <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
@@ -1951,6 +2000,7 @@
 
   const initialLang = document.documentElement.lang === "en" ? "en" : "zh";
   const guestLangKey = "secwatch_guest_lang";
+  const sessionHintKey = "secwatch_has_session";
   const reloadKey = "secwatch_language_reload";
   const validLang = value => value === "zh" || value === "en";
   let lang = initialLang;
@@ -2413,10 +2463,15 @@
       return fetch(url, Object.assign({}, init, { signal: reqEntry.controller.signal }));
     };
     let resp, data;
+    const silentAuth = Boolean(opts._silentAuth);
+    const bootPrefetch = Boolean(opts._bootPrefetch);
     try {
       const fetchOpts = Object.assign({}, opts);
       delete fetchOpts._tag;
-      const init = Object.assign(fetchOpts, { headers, credentials: "same-origin", cache: "no-store" });
+      delete fetchOpts._silentAuth;
+      delete fetchOpts._bootPrefetch;
+      const cacheMode = fetchOpts.cache || "no-store";
+      const init = Object.assign(fetchOpts, { headers, credentials: "same-origin", cache: cacheMode });
       if (typeof AbortController === "undefined") resp = await fetch(url, init);
       else if (!isGet) resp = await send(init, 20000);
       else {
@@ -2441,7 +2496,7 @@
           error.passwordInvalid = true;
           throw error;
         }
-        showLogin();
+        if (!silentAuth) showLogin();
         throw new Error((errData && errData.error) || t`未登录`);
       }
       data = await resp.json();
@@ -2458,7 +2513,7 @@
       clearTimeout(timer);
       activeGets.delete(reqEntry);
     }
-    if (sessionVersion !== state.sessionVersion) throw new Error(t`会话已变更`);
+    if (!bootPrefetch && sessionVersion !== state.sessionVersion) throw new Error(t`会话已变更`);
     if (!resp.ok) {
       const error = new Error(data.error || t`请求失败 (${resp.status})`);
       error.status = resp.status;
@@ -2482,6 +2537,8 @@
     state.sessionVersion++;
     if (state.sse) { state.sse.close(); state.sse = null; }
     stopPolling();
+    try { localStorage.removeItem(sessionHintKey); } catch {}
+    if ($("boot-screen")) $("boot-screen").classList.add("hidden");
     $("login-screen").classList.add("hidden");
     $("app-screen").classList.add("hidden");
     $("rebind-err").classList.add("hidden");
@@ -2561,11 +2618,13 @@
     for (const id of ["twofa-dis-pw", "twofa-dis-code", "twofa-regen-pw", "twofa-regen-code", "twofa-enable-pw", "login-totp", "login-recovery", "rebind-pw", "rebind-code", "n-tg-token", "n-webhook", "pw-old", "pw-new"]) {
       if ($(id)) $(id).value = "";
     }
+    if ($("boot-screen")) $("boot-screen").classList.add("hidden");
+    try { localStorage.removeItem(sessionHintKey); } catch {}
     $("app-screen").classList.add("hidden");
     $("login-screen").classList.remove("hidden");
   }
 
-  async function showApp() {
+  async function showApp(prefetched = null) {
     setLayout(preference(focusKey) === "focus");
     state.appActive = true;
     state.suspended = document.hidden;
@@ -2573,6 +2632,13 @@
     state.dashboardBases = {};
     state.summaryAt = state.eventsAt = 0;
     state.sessionVersion++;
+    const session = state.sessionVersion;
+    if (!state.isGuest) {
+      try { localStorage.setItem(sessionHintKey, "1"); } catch {}
+    } else {
+      try { localStorage.removeItem(sessionHintKey); } catch {}
+    }
+    if ($("boot-screen")) $("boot-screen").classList.add("hidden");
     $("login-screen").classList.add("hidden");
     $("app-screen").classList.remove("hidden");
     document.body.hidden = false;
@@ -2583,7 +2649,18 @@
     connectSSE();
     if (location.hash === "#traffic") openTraffic();
     state.rulesPending = true;
-    if (!state.suspended) await Promise.allSettled([ensureRules(), refreshAll()]);
+    if (!state.suspended) {
+      ensureRules();
+      if (prefetched && !state.isGuest) {
+        if (state.focus) state.focusNode = state.selectedNodeId;
+        await Promise.allSettled([
+          loadSummary(prefetched.summary),
+          loadEvents(prefetched.events),
+        ]);
+      } else {
+        await Promise.allSettled([refreshAll()]);
+      }
+    }
   }
 
   async function ensureRules() {
@@ -2599,7 +2676,7 @@
   }
 
   async function loadRules() {
-    const data = await api("/api/rules");
+    const data = await api("/api/rules", { cache: "no-cache" });
     state.rules = data.rules || [];
     const sel = $("f-rule");
     sel.innerHTML = `<option value="">${t`全部规则编号`}</option>`;
@@ -2852,10 +2929,11 @@
     return data;
   }
 
-  async function fetchDashboard(url, feed, bases) {
+  async function fetchDashboard(url, feed, bases, extraOpts = {}) {
     const last = bases[feed];
     const base = last && last.url === url ? last : null;
-    const packet = await api(url, {headers: {"X-SecWatch-Base": base?.revision || "full"}, _tag: feed});
+    const headers = Object.assign({ "X-SecWatch-Base": base?.revision || "full" }, extraOpts.headers || {});
+    const packet = await api(url, Object.assign({}, extraOpts, { headers, _tag: feed }));
     // A legacy Hub (or proxy stripping the opt-in header) returns plain JSON.
     if (!Object.prototype.hasOwnProperty.call(packet, "revision")) return {data:packet};
     return {url, revision:packet.revision, data:decodeDashboard(packet, base)};
@@ -2866,6 +2944,7 @@
     let pending = false;
     let targetUrl;
     let queryVersion = 0;
+    let queuedPrefetch = null;
 
     async function drain() {
       let error = null;
@@ -2884,8 +2963,27 @@
         const session = state.sessionVersion;
         const bases = feed && state.dashboardBases;
         const hadBase = Boolean(bases && bases[feed] && bases[feed].url === url);
+        const prefetchEntry = queuedPrefetch;
+        queuedPrefetch = null;
         try {
-          const reply = bases ? await fetchDashboard(url, feed, bases) : {data:await api(url, feed ? {_tag: feed} : {})};
+          let reply;
+          if (prefetchEntry && prefetchEntry.url === url && !hadBase) {
+            try {
+              reply = await prefetchEntry.promise;
+              if (feed === "summary" && reply && reply.data && validLang(reply.data.lang) && reply.data.lang !== lang) {
+                reply = null;
+              }
+            } catch (_) {
+              reply = null;
+            }
+            if (!reply && session === state.sessionVersion && version === getVersion() &&
+                query === queryVersion && url === getUrl() && state.appActive && !state.suspended) {
+              reply = bases ? await fetchDashboard(url, feed, bases) : {data:await api(url, feed ? {_tag: feed} : {})};
+            }
+          } else {
+            reply = bases ? await fetchDashboard(url, feed, bases) : {data:await api(url, feed ? {_tag: feed} : {})};
+          }
+          if (!reply) continue;
           const data = reply.data;
           if (session === state.sessionVersion && version === getVersion() &&
               query === queryVersion && url === getUrl()) {
@@ -2917,7 +3015,7 @@
       if (error) throw error;
     }
 
-    return function refresh() {
+    return function refresh(prefetchEntry = null) {
       if (!state.appActive) return Promise.resolve();
       if (state.suspended) {
         if (typeof document !== "undefined" && document.hidden === false) state.suspended = false;
@@ -2929,6 +3027,7 @@
         queryVersion++;
         if (inflight && feed && typeof abortGetsByTag === "function") abortGetsByTag(feed);
       }
+      queuedPrefetch = prefetchEntry || null;
       pending = true;
       if (!inflight) {
         const run = drain().finally(() => {
@@ -5289,18 +5388,33 @@
   });
   $("btn-diag-refresh").addEventListener("click", () => loadDiagnostics());
 
-  async function resumeSession() {
+  async function resumeSession({ prefetch = false } = {}) {
+    let prefetched = null;
+    if (prefetch && !document.hidden && preference(sessionHintKey) === "1") {
+      setLayout(preference(focusKey) === "focus");
+      const sUrl = summaryUrl();
+      const eUrl = eventsUrl();
+      const sPromise = fetchDashboard(sUrl, "summary", {}, { _silentAuth: true, _bootPrefetch: true });
+      const ePromise = fetchDashboard(eUrl, "events", {}, { _silentAuth: true, _bootPrefetch: true });
+      // Attach no-op handlers so rejected prefetches (e.g. 401/403) never emit unhandled rejections.
+      sPromise.catch(() => {});
+      ePromise.catch(() => {});
+      prefetched = {
+        summary: { url: sUrl, promise: sPromise },
+        events: { url: eUrl, promise: ePromise },
+      };
+    }
     const me = await api("/api/auth/me");
     if (me.guest) return startGuest(me);
     applyLanguage(me.lang);
     if (me.via_recovery) return showRecoveryRebind();
-    return showApp();
+    return showApp(me.lang === initialLang ? prefetched : null);
   }
 
   // Init
   applyLanguage(initialLang);
   applyThemeMode(state.themeMode);
-  resumeSession().catch(() => showLogin()).finally(() => { document.body.hidden = false; });
+  resumeSession({ prefetch: true }).catch(() => showLogin()).finally(() => { document.body.hidden = false; });
 })();
 </script>
 </body>
