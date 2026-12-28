@@ -28,7 +28,7 @@
   <a href="#文档">文档</a>
 </p>
 
-SecWatch 由主控端 **Hub** 与被控端 **Agent** 组成。Agent 部署于每台服务器，采集安全事件与运行状态，经 HTTPS 上报；Hub 以单容器运行，负责存储、关联分析、告警与看板。Hub 不持有任何服务器的 SSH 凭据。
+SecWatch 由 **Hub 监控器** 与 **Agent 服务端** 组成。Agent 服务端部署于每台服务器，采集安全事件与运行状态，经 HTTPS 上报；Hub 监控器以单容器运行，负责存储、关联分析、告警与看板。Hub 监控器不持有任何服务器的 SSH 凭据。
 
 **系统支持**：Debian / Ubuntu；RHEL 9 / 10 系为测试支持。详见[系统支持](docs/接入被控端.md#系统支持)。
 
@@ -71,7 +71,7 @@ curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/install-hub 
 80、443 端口空闲时，选择 **独立 Caddy** 模式。向导将安装所需的 Docker 组件，启动 Hub 并申请 HTTPS 证书。
 
 > [!NOTE]
-> - 安装向导为测试版，验证范围见[安装主控端](docs/安装主控端.md#验证范围)。
+> - 安装向导为测试版，验证范围见[安装 Hub 监控器](docs/安装主控端.md#验证范围)。
 > - Hub 默认将待查询的公网 IP 发送至 `ipwho.is` 以获取归属地。如需关闭，请在命令末尾附加 `--no-geoip`。
 
 自行管理 Compose 时，参阅[手动部署](docs/手动部署.md)。
@@ -144,9 +144,9 @@ curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/secwatch-age
 
 | 文档 | 内容 |
 | :--- | :--- |
-| [安装主控端](docs/安装主控端.md) | 部署模式、预检与复查、故障恢复、参数 |
+| [安装 Hub 监控器](docs/安装主控端.md) | 部署模式、预检与复查、故障恢复、参数 |
 | [手动部署](docs/手动部署.md) | Docker Compose 与反向代理配置 |
-| [接入被控端](docs/接入被控端.md) | 系统支持、手动安装、采集参数 |
+| [接入 Agent 服务端](docs/接入被控端.md) | 系统支持、手动安装、采集参数 |
 | [运维与救援](docs/运维与救援.md) | 日常命令、告警参考、版本回退、账号救援 |
 
 ## 贡献与许可

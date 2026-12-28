@@ -35,7 +35,7 @@ usage() {
   sudo bash install-agent.sh --uninstall
 
 可选参数:
-  --hub <URL>              主控端 Hub 地址 (必填)
+  --hub <URL>              Hub 监控器地址 (必填)
   --token-stdin           从标准输入读入节点密钥
   SECWATCH_TOKEN         也可从环境变量传入节点密钥
   --token <TOKEN>          兼容旧用法，密钥会进入进程参数

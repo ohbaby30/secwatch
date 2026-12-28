@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: AGPL-3.0-only
 """SecWatch Hub 独立安装入口（单文件，Python 3.8+ 标准库）。
 
-只负责主控端首次安装与只读复查，不改现有仓库内的安装入口，不接管已有站点。
+只负责 Hub 监控器首次安装与只读复查，不改现有仓库内的安装入口，不接管已有站点。
 所有系统修改都在展示计划并得到明确同意后执行；--dry-run / --check 完全只读。
 """
 
@@ -2309,7 +2309,7 @@ def run_install(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description=T("SecWatch 主控端独立安装器（只读预检 / 明确同意后安装 / 只读复查）"),
+        description=T("SecWatch Hub 监控器独立安装器（只读预检 / 明确同意后安装 / 只读复查）"),
     )
     parser.add_argument("--version", action="version", version="install-hub %s (SecWatch Hub %s)" % (INSTALLER_VERSION, HUB_VERSION))
     parser.add_argument("--lang", choices=LANGUAGES, default="zh", help="language / 语言: zh, en (default/默认: zh)")
@@ -3035,7 +3035,7 @@ ENGLISH: Dict[str, str] = {
         "Next steps:",
     "复查命令: %s --check --dir %s":
         "To check again: %s --lang en --check --dir %s",
-    "SecWatch 主控端独立安装器（只读预检 / 明确同意后安装 / 只读复查）":
+    "SecWatch Hub 监控器独立安装器（只读预检 / 明确同意后安装 / 只读复查）":
         "SecWatch Hub standalone installer (read-only pre-check / install after explicit confirmation / read-only check)",
     "主控域名（仅 A 记录 IPv4，如 sec.example.com）":
         "Hub domain (IPv4 A record only, such as sec.example.com)",
