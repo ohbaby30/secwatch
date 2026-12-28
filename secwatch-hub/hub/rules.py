@@ -710,13 +710,13 @@ def event_presentation(event: Dict[str, Any]) -> Dict[str, Any]:
             title = event.get("title") or "宿主机 CLI 重置全局登录限流"
             cleared = raw.get("cleared") if isinstance(raw.get("cleared"), int) else 0
             summary = f"管理员在宿主机通过 CLI 重置了全局登录失败计数水位（清除活跃计数 {cleared} 条），未删除审计日志。"
-            steps = ["确认是否为本人在主控端宿主机执行的应急解锁操作。", "查看同期登录失败记录与来源 IP，确认全局限流触发原因。"]
+            steps = ["确认是否为本人在 Hub 监控器宿主机执行的应急解锁操作。", "查看同期登录失败记录与来源 IP，确认全局限流触发原因。"]
         elif action == "unlock_username":
             uname = _text(raw.get("username")) or "指定账号"
             cleared = raw.get("cleared") if isinstance(raw.get("cleared"), int) else 0
             title = event.get("title") or f"宿主机 CLI 解锁账号: {uname}"
             summary = f"管理员在宿主机通过 CLI 重置了账号 {uname} 的登录失败计数水位（清除活跃计数 {cleared} 条），未删除审计日志。"
-            steps = ["确认是否为本人在主控端宿主机执行的账号解锁操作。", "核对该账号同期失败记录，建议为管理员账号开启两步验证（2FA）。"]
+            steps = ["确认是否为本人在 Hub 监控器宿主机执行的账号解锁操作。", "核对该账号同期失败记录，建议为管理员账号开启两步验证（2FA）。"]
         elif action == "recovery_rebind":
             uname = _text(raw.get("username")) or "管理员"
             title = event.get("title") or "管理员完成 2FA 恢复重绑"
