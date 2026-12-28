@@ -644,7 +644,7 @@ def render_proxy_readme(spec: "DeploymentSpec", proxy_files: Sequence[str]) -> s
             T("1. 在 NPM（异机）新建 Proxy Host: 域名 %s -> 主机 %s，端口 8780。") % (spec.domain, spec.hub_bind_ip),
             T("2. 启用 Websockets Support 与 Force SSL/证书；在 Advanced 粘贴 proxy/secwatch-hub.npm-advanced.conf 的内容。"),
             T("3. 云安全组/防火墙仅允许 NPM 可信来源（%s）访问本机 %s:8780，禁止对公网开放 8780。") % (spec.trusted_proxies, spec.hub_bind_ip),
-            T("4. 域名 A 记录指向异机入口（NPM 主机）公网 IPv4，不是主控机；严格校验入口 IP 请安装时传 --expected-ip。"),
+            T("4. 域名 A 记录指向异机入口（NPM 主机）公网 IPv4，不是 Hub 监控器主机；严格校验入口 IP 请安装时传 --expected-ip。"),
             T("5. 完成后执行: %s --check --dir %s") % (INSTALL_CMD, spec.directory),
         ]
     elif spec.mode == "manual":
@@ -1149,7 +1149,7 @@ def build_spec(args: argparse.Namespace, mode: str, probe: Dict[str, Any]) -> De
             network_exists = True
     elif mode == "npm-remote":
         if not args.hub_bind_ip:
-            raise ValidationError(T("npm-remote 模式必须指定 --hub-bind-ip（主控机私网 IPv4）"))
+            raise ValidationError(T("npm-remote 模式必须指定 --hub-bind-ip（Hub 监控器主机私网 IPv4）"))
         hub_bind_ip = validate_private_bind_ip(args.hub_bind_ip, allow_loopback=False)
         if not args.trusted_proxies:
             raise ValidationError(T("npm-remote 模式必须显式指定 --trusted-proxies（异机 NPM 的私网 IP/CIDR）"))
@@ -1209,7 +1209,7 @@ def check_dns(domain: str, expected_ip: Optional[str], compare_local: bool = Tru
         target_note += T("；预期 IP: %s") % expected_ip
     elif not compare_local:
         warnings.append(T("异机入口模式不默认比对本机 IPv4；如需校验入口公网 IP，请显式传入 --expected-ip 后复查"))
-        target_note += T("；未指定 --expected-ip（不比对主控机 IP）")
+        target_note += T("；未指定 --expected-ip（不比对 Hub 监控器主机 IP）")
     else:
         detected = detect_primary_ipv4()
         if detected is None:
@@ -1980,7 +1980,7 @@ def do_check(args: argparse.Namespace) -> int:
     trusted = meta["trusted_proxies"]
     bind_ip = meta["hub_bind_ip"]
     npm_network = meta.get("npm_network")
-    print(T("SecWatch 主控复查: %s（目录 %s，模式 %s）") % (domain, directory, mode))
+    print(T("SecWatch Hub 监控器复查: %s（目录 %s，模式 %s）") % (domain, directory, mode))
     state, detail = get_container_health(meta["project_name"], directory)
     if state == "healthy":
         print(T("[通过] Hub 容器健康"))
@@ -2084,7 +2084,7 @@ def prompt_missing_options(args: argparse.Namespace, interactive: bool) -> None:
         if interactive:
             if not args.hub_bind_ip:
                 args.hub_bind_ip = prompt_with_validation(
-                    T("主控机私网 IPv4 监听地址"), lambda v: validate_private_bind_ip(v, allow_loopback=False)
+                    T("Hub 监控器主机私网 IPv4 监听地址"), lambda v: validate_private_bind_ip(v, allow_loopback=False)
                 )
             if not args.trusted_proxies:
                 args.trusted_proxies = prompt_with_validation(
@@ -2214,9 +2214,9 @@ def run_install(args: argparse.Namespace) -> int:
     interactive = is_interactive()
     if not args.domain:
         if interactive:
-            args.domain = prompt_with_validation(T("主控域名（如 sec.example.com）"), validate_domain)
+            args.domain = prompt_with_validation(T("Hub 监控器域名（如 sec.example.com）"), validate_domain)
         else:
-            raise ValidationError(T("缺少 --domain（非交互环境必须提供主控域名）"))
+            raise ValidationError(T("缺少 --domain（非交互环境必须提供 Hub 监控器域名）"))
     else:
         args.domain = validate_domain(args.domain)
 
@@ -2253,7 +2253,7 @@ def run_install(args: argparse.Namespace) -> int:
     result = build_checks(args, probe, spec)
     actions = build_actions(args, probe, spec)
 
-    print(T("SecWatch 主控安装预检（Hub %s）") % HUB_VERSION)
+    print(T("SecWatch Hub 监控器安装预检（Hub %s）") % HUB_VERSION)
     print_checks(result)
     print(T("计划操作:"))
     print_actions(actions)
@@ -2313,7 +2313,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version="install-hub %s (SecWatch Hub %s)" % (INSTALLER_VERSION, HUB_VERSION))
     parser.add_argument("--lang", choices=LANGUAGES, default="zh", help="language / 语言: zh, en (default/默认: zh)")
-    parser.add_argument("--domain", help=T("主控域名（仅 A 记录 IPv4，如 sec.example.com）"))
+    parser.add_argument("--domain", help=T("Hub 监控器域名（仅 A 记录 IPv4，如 sec.example.com）"))
     parser.add_argument("--mode", choices=("auto",) + MODES, default="auto", help=T("反向代理模式，默认 auto"))
     parser.add_argument("--dir", help=T("独立安装目录，默认 %s") % DEFAULT_DIR)
     parser.add_argument("--project-name", default=DEFAULT_PROJECT, help=T("独立 Compose 项目名，默认 %s") % DEFAULT_PROJECT)
@@ -2328,7 +2328,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--yes", action="store_true", help=T("明确同意执行安装（非交互环境必需）"))
     parser.add_argument("--dry-run", action="store_true", help=T("只读预检并展示计划，不做任何更改"))
     parser.add_argument("--check", "--recheck", dest="check", action="store_true",
-                        help=T("只读复查已安装主控（退出码 0=已就绪，3=待配置，1=异常）"))
+                        help=T("只读复查已安装 Hub 监控器（退出码 0=已就绪，3=待配置，1=异常）"))
     return parser
 
 
@@ -2507,7 +2507,7 @@ ENGLISH: Dict[str, str] = {
         "2. Turn on Websockets Support and Force SSL/certificate. Paste the contents of proxy/secwatch-hub.npm-advanced.conf into Advanced.",
     "3. 云安全组/防火墙仅允许 NPM 可信来源（%s）访问本机 %s:8780，禁止对公网开放 8780。":
         "3. In your cloud security group or firewall, allow only the trusted NPM source (%s) to reach %s:8780 on this server. Never open 8780 to the public.",
-    "4. 域名 A 记录指向异机入口（NPM 主机）公网 IPv4，不是主控机；严格校验入口 IP 请安装时传 --expected-ip。":
+    "4. 域名 A 记录指向异机入口（NPM 主机）公网 IPv4，不是 Hub 监控器主机；严格校验入口 IP 请安装时传 --expected-ip。":
         "4. The domain's A record must point to the public IPv4 address of the entry host (the NPM host), not this Hub server. To check the entry IP strictly, pass --expected-ip during installation.",
     "5. 完成后执行: %s --check --dir %s":
         "5. When finished, run: %s --lang en --check --dir %s",
@@ -2597,7 +2597,7 @@ ENGLISH: Dict[str, str] = {
         "This mode determines the trusted proxy source automatically; do not pass --trusted-proxies",
     "该模式固定使用 127.0.0.1，不能指定其他 --hub-bind-ip":
         "This mode always uses 127.0.0.1; no other --hub-bind-ip can be set",
-    "npm-remote 模式必须指定 --hub-bind-ip（主控机私网 IPv4）":
+    "npm-remote 模式必须指定 --hub-bind-ip（Hub 监控器主机私网 IPv4）":
         "npm-remote mode requires --hub-bind-ip (the Hub server's private IPv4 address)",
     "npm-remote 模式必须显式指定 --trusted-proxies（异机 NPM 的私网 IP/CIDR）":
         "npm-remote mode requires --trusted-proxies (the private IP/CIDR of the remote NPM)",
@@ -2619,7 +2619,7 @@ ENGLISH: Dict[str, str] = {
         "; expected IP: %s",
     "异机入口模式不默认比对本机 IPv4；如需校验入口公网 IP，请显式传入 --expected-ip 后复查":
         "When the entry point is on another host, the A record is not compared with this server's IPv4 address by default. To verify the entry point's public IP, check again with --expected-ip",
-    "；未指定 --expected-ip（不比对主控机 IP）":
+    "；未指定 --expected-ip（不比对 Hub 监控器主机 IP）":
         "; --expected-ip not set (not compared with the Hub server's IP)",
     "无法自动判断本机公网 IPv4；已确认存在 A 记录但未做目标 IP 比对，可用 --expected-ip 指定后复查":
         "Could not determine this server's public IPv4 address. An A record exists, but its target was not compared; you can check again with --expected-ip",
@@ -2887,7 +2887,7 @@ ENGLISH: Dict[str, str] = {
         "In NPM, set the proxy target to %s:8780 and paste the Advanced snippet. Allow only the trusted source %s, and point the domain to the remote entry host",
     "按 %s/proxy/README.txt 配置反代、证书与转发头（可信来源 %s）":
         "Follow %s/proxy/README.txt to set up the reverse proxy, certificate and forwarded headers (trusted source %s)",
-    "SecWatch 主控复查: %s（目录 %s，模式 %s）":
+    "SecWatch Hub 监控器复查: %s（目录 %s，模式 %s）":
         "SecWatch Hub check: %s (directory %s, mode %s)",
     "[通过] Hub 容器健康":
         "[OK] Hub container is healthy",
@@ -2925,7 +2925,7 @@ ENGLISH: Dict[str, str] = {
         "Docker network shared with NPM on this host (NPM must already be connected)",
     "NPM 容器名（可留空自动检测网络中唯一容器）":
         "NPM container name (leave empty to detect the only container on the network)",
-    "主控机私网 IPv4 监听地址":
+    "Hub 监控器主机私网 IPv4 监听地址":
         "Private IPv4 listen address of the Hub server",
     "异机 NPM 可信来源（私网 IPv4/CIDR，禁止公网与 0.0.0.0/0）":
         "Trusted source of the remote NPM (private IPv4/CIDR; public ranges and 0.0.0.0/0 are not allowed)",
@@ -2993,9 +2993,9 @@ ENGLISH: Dict[str, str] = {
         "The installer never overwrites an existing directory or deletes project files or user data. To run the installer again, deal with this project yourself first, or use a new --dir/--project-name.",
     "若独立入口网络 %s 是本次失败尝试创建且确认未被其他容器使用，可先检查再人工移除后重试: docker network inspect %s":
         "If dedicated ingress network %s was created by this failed attempt and no other container uses it, inspect it, remove it manually and try again: docker network inspect %s",
-    "主控域名（如 sec.example.com）":
+    "Hub 监控器域名（如 sec.example.com）":
         "Hub domain (such as sec.example.com)",
-    "缺少 --domain（非交互环境必须提供主控域名）":
+    "缺少 --domain（非交互环境必须提供 Hub 监控器域名）":
         "Missing --domain (required in a non-interactive environment)",
     "安装目录":
         "Installation directory",
@@ -3003,7 +3003,7 @@ ENGLISH: Dict[str, str] = {
         "The directory already exists and will not be overwritten. Choose one that does not exist.",
     "无法自动选择反向代理模式（80/443 被占用且未识别到现有 Nginx/Caddy）；请用 --mode 指定":
         "Could not choose a reverse proxy mode automatically (80/443 are in use and no existing Nginx/Caddy was found); specify one with --mode",
-    "SecWatch 主控安装预检（Hub %s）":
+    "SecWatch Hub 监控器安装预检（Hub %s）":
         "SecWatch Hub installation pre-check (Hub %s)",
     "计划操作:":
         "Planned actions:",
@@ -3037,7 +3037,7 @@ ENGLISH: Dict[str, str] = {
         "To check again: %s --lang en --check --dir %s",
     "SecWatch Hub 监控器独立安装器（只读预检 / 明确同意后安装 / 只读复查）":
         "SecWatch Hub standalone installer (read-only pre-check / install after explicit confirmation / read-only check)",
-    "主控域名（仅 A 记录 IPv4，如 sec.example.com）":
+    "Hub 监控器域名（仅 A 记录 IPv4，如 sec.example.com）":
         "Hub domain (IPv4 A record only, such as sec.example.com)",
     "反向代理模式，默认 auto":
         "reverse proxy mode, default auto",
@@ -3065,7 +3065,7 @@ ENGLISH: Dict[str, str] = {
         "explicitly agree to install (required in non-interactive environments)",
     "只读预检并展示计划，不做任何更改":
         "run a read-only pre-check and show the plan without making changes",
-    "只读复查已安装主控（退出码 0=已就绪，3=待配置，1=异常）":
+    "只读复查已安装 Hub 监控器（退出码 0=已就绪，3=待配置，1=异常）":
         "read-only check of an installed Hub (exit codes: 0=ready, 3=configuration pending, 1=error)",
     "--check 只读，--no-geoip 仅用于新装或预检":
         "--check is read-only; --no-geoip applies only to a new installation or pre-check",
