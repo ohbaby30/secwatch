@@ -17,7 +17,7 @@
 
 <p align="center">
   <strong>面向 Linux 多机环境的轻量级自托管安全监控平台</strong><br>
-  Agent 客户端单向只上报（不监听端口、无远程指令） · 单容器 SQLite · Telegram 双向告警处置
+  Agent 客户端仅单向上报（不监听端口、无远程指令） · 单容器 SQLite · Telegram 双向告警处置
 </p>
 
 <p align="center">
@@ -32,7 +32,7 @@
 SecWatch 由 **Hub 监控器** 与 **Agent 客户端** 组成。Agent 客户端部署于每台服务器，采集安全事件与运行状态并经单向 HTTPS 上报；Hub 监控器以单容器运行并内置 SQLite WAL，负责存储、跨节点关联分析、告警推送与无外部 CDN 依赖的 Web 看板。Hub 监控器不持有任何服务器的 SSH 凭据。
 
 <p align="center">
-  <img src="docs/architecture.zh-CN.svg" width="100%" alt="SecWatch 系统架构图：单向只上报 Agent 客户端经 HTTPS 连接单容器 SQLite Hub 监控器，提供安全看板与 Telegram 双向告警处置">
+  <img src="docs/architecture.zh-CN.svg" width="100%" alt="SecWatch 系统架构图：仅单向上报的 Agent 客户端经 HTTPS 连接单容器 SQLite Hub 监控器，提供安全看板与 Telegram 双向告警处置">
 </p>
 
 **系统支持**：Debian / Ubuntu；RHEL 9 / 10 系为测试支持。详见[系统支持](docs/接入被控端.md#系统支持)。
@@ -47,7 +47,7 @@ SecWatch 由 **Hub 监控器** 与 **Agent 客户端** 组成。Agent 客户端�
 | :--- | :--- | :--- | :--- | :--- |
 | **部署资源开销** | 单容器 + SQLite | 多组件集群，内存占用较高 | 节点本地常驻服务 | 轻量 |
 | **节点通信攻击面** | **仅单向 HTTPS 上报，不监听端口、无远程指令** | 双向通信协议 | 本地守护进程 | 主动推送 / WebSocket |
-| **跨节点 SSH 关联** | 内置（比对全网攻击来源并升级告警级别） | 支持 | 共享封禁列表 | 无 |
+| **跨节点 SSH 关联** | 内置（比对各节点攻击来源并升级告警级别） | 支持 | 共享封禁列表 | 无 |
 | **主机与容器安全** | SSH、提权、关键文件、可疑进程、容器权限 | 全面 | 侧重网络与日志封禁 | 仅资源指标 |
 | **告警处置闭环** | **Telegram 与看板双向状态同步** | 需外部集成 | 告警与自动封禁 | 仅单向通知 |
 
