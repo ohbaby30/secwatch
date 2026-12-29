@@ -1,0 +1,110 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 420" width="1120" height="420" role="img" aria-label="SecWatch Architecture: Report-only Agents to Single-Container Hub and Triage Channels">
+  <defs>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#071426"/>
+      <stop offset="100%" stop-color="#0d223d"/>
+    </linearGradient>
+    <linearGradient id="hubGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#103456"/>
+      <stop offset="100%" stop-color="#0b2540"/>
+    </linearGradient>
+    <linearGradient id="accentLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#2dd4bf"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <marker id="arrowRight" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#2dd4bf"/>
+    </marker>
+    <marker id="arrowBothEnd" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrowBothStart" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+      <path d="M 10 1 L 0 5 L 10 9 z" fill="#38bdf8"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1120" height="420" rx="16" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1118" height="418" rx="15" fill="none" stroke="#1e3a5f" stroke-width="1.5"/>
+
+  <!-- Subtle Header -->
+  <text x="40" y="42" fill="#e2e8f0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="16" font-weight="700" letter-spacing="0.4">SECWATCH ARCHITECTURE</text>
+  <text x="275" y="42" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13">One-way HTTPS reporting · Zero open ports on nodes · No SSH credentials on Hub</text>
+  <line x1="40" y1="58" x2="1080" y2="58" stroke="#1e3a5f" stroke-width="1"/>
+
+  <!-- Column 1: Monitored Linux Servers (Agents) -->
+  <rect x="40" y="84" width="280" height="296" rx="12" fill="#0c1e36" stroke="#1e3a5f" stroke-width="1.5"/>
+  <text x="60" y="114" fill="#2dd4bf" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700" letter-spacing="0.6">MONITORED SERVERS</text>
+  <text x="60" y="133" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">Debian / Ubuntu · RHEL 9/10 (Beta)</text>
+
+  <!-- Node Cards -->
+  <rect x="60" y="152" width="240" height="46" rx="8" fill="#102947" stroke="#234873" stroke-width="1"/>
+  <circle cx="78" cy="175" r="5" fill="#2dd4bf"/>
+  <text x="94" y="172" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600">Linux Node A · Agent</text>
+  <text x="94" y="188" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11">SSH, sudo, files, processes, Docker</text>
+
+  <rect x="60" y="210" width="240" height="46" rx="8" fill="#102947" stroke="#234873" stroke-width="1"/>
+  <circle cx="78" cy="233" r="5" fill="#2dd4bf"/>
+  <text x="94" y="230" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600">Linux Node B · Agent</text>
+  <text x="94" y="246" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11">Web logs, ports, RAID/ZFS, SMART</text>
+
+  <rect x="60" y="268" width="240" height="46" rx="8" fill="#102947" stroke="#234873" stroke-width="1"/>
+  <circle cx="78" cy="291" r="5" fill="#2dd4bf"/>
+  <text x="94" y="288" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600">Linux Node N · Agent</text>
+  <text x="94" y="304" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11">Python 3.8+ stdlib · systemd</text>
+
+  <!-- Agent Security Footer Pill -->
+  <rect x="60" y="328" width="240" height="36" rx="8" fill="#09292e" stroke="#145c63" stroke-width="1"/>
+  <text x="180" y="350" text-anchor="middle" fill="#5eead4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5" font-weight="600">0 open ports · No remote commands</text>
+
+  <!-- Arrow: Agents -> Hub (One-way) -->
+  <line x1="322" y1="232" x2="424" y2="232" stroke="#2dd4bf" stroke-width="2.5" marker-end="url(#arrowRight)"/>
+  <rect x="330" y="198" width="88" height="24" rx="12" fill="#09292e" stroke="#145c63" stroke-width="1"/>
+  <text x="374" y="214" text-anchor="middle" fill="#5eead4" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11" font-weight="600">HTTPS Push</text>
+  <text x="374" y="253" text-anchor="middle" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11">One-way only</text>
+  <text x="374" y="268" text-anchor="middle" fill="#64748b" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5">Per-node token</text>
+
+  <!-- Column 2: SecWatch Hub -->
+  <rect x="432" y="84" width="290" height="296" rx="12" fill="url(#hubGrad)" stroke="#2563eb" stroke-width="1.8"/>
+  <text x="454" y="114" fill="#38bdf8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700" letter-spacing="0.6">SECWATCH HUB</text>
+  <text x="454" y="133" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12">Single Container · SQLite WAL</text>
+
+  <rect x="454" y="152" width="246" height="54" rx="8" fill="#0c223b" stroke="#1e4976" stroke-width="1"/>
+  <text x="470" y="174" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600">Cross-Node Correlation</text>
+  <text x="470" y="193" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">Matches SSH logins vs. fleet-wide attacks</text>
+
+  <rect x="454" y="218" width="246" height="54" rx="8" fill="#0c223b" stroke="#1e4976" stroke-width="1"/>
+  <text x="470" y="240" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="600">Storage &amp; Rule Engine</text>
+  <text x="470" y="259" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">Hashed tokens · SSE live stream · No DB server</text>
+
+  <rect x="454" y="284" width="246" height="80" rx="8" fill="#0b1d33" stroke="#1d4ed8" stroke-width="1"/>
+  <text x="470" y="306" fill="#93c5fd" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12" font-weight="700">HARDENED RUNTIME</text>
+  <text x="470" y="326" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">• Non-root user, read-only root FS</text>
+  <text x="470" y="344" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">• All Linux capabilities dropped</text>
+  <text x="470" y="359" fill="#cbd5e1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">• Holds zero SSH keys for nodes</text>
+
+  <!-- Arrows: Hub <-> Dashboard & Telegram -->
+  <line x1="726" y1="164" x2="808" y2="164" stroke="#38bdf8" stroke-width="2" marker-start="url(#arrowBothStart)" marker-end="url(#arrowBothEnd)"/>
+  <text x="767" y="152" text-anchor="middle" fill="#93c5fd" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11">HTTPS / SSE</text>
+
+  <line x1="726" y1="306" x2="808" y2="306" stroke="#38bdf8" stroke-width="2" marker-start="url(#arrowBothStart)" marker-end="url(#arrowBothEnd)"/>
+  <text x="767" y="294" text-anchor="middle" fill="#93c5fd" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11">Two-Way</text>
+  <text x="767" y="324" text-anchor="middle" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="10.5">Triage Sync</text>
+
+  <!-- Column 3: Operator Interfaces -->
+  <!-- Web Dashboard -->
+  <rect x="816" y="84" width="264" height="140" rx="12" fill="#0c1e36" stroke="#1e3a5f" stroke-width="1.5"/>
+  <text x="836" y="114" fill="#38bdf8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700" letter-spacing="0.6">WEB DASHBOARD</text>
+  <text x="836" y="140" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5">• Fleet security &amp; health overview</text>
+  <text x="836" y="162" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5">• Built-in 2FA &amp; read-only guests</text>
+  <text x="836" y="184" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5">• English &amp; Simplified Chinese UI</text>
+  <text x="836" y="206" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">Zero external CDN dependencies</text>
+
+  <!-- Telegram & Webhook -->
+  <rect x="816" y="240" width="264" height="140" rx="12" fill="#0c1e36" stroke="#1e3a5f" stroke-width="1.5"/>
+  <text x="836" y="270" fill="#2dd4bf" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="13" font-weight="700" letter-spacing="0.6">TELEGRAM &amp; WEBHOOK</text>
+  <text x="836" y="296" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5">• Real-time alert delivery</text>
+  <text x="836" y="318" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5">• Triage alerts directly in Telegram</text>
+  <text x="836" y="340" fill="#f1f5f9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="12.5">• Status synced with dashboard</text>
+  <text x="836" y="362" fill="#94a3b8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif" font-size="11.5">Detect &amp; alert only · No auto-blocking</text>
+</svg>

@@ -16,11 +16,12 @@
 <h1 align="center">SecWatch</h1>
 
 <p align="center">
-  <strong>Self-hosted security monitoring for Linux server fleets</strong><br>
-  Intrusion detection · System health monitoring · Centralized alerting and triage
+  <strong>Lightweight self-hosted security monitoring for Linux server fleets</strong><br>
+  Report-only agents (zero open ports, no SSH keys) · Single SQLite container · Two-way Telegram alert triage
 </p>
 
 <p align="center">
+  <a href="#why-secwatch">Why SecWatch</a>　·　
   <a href="#capabilities">Capabilities</a>　·　
   <a href="#quick-start">Quick Start</a>　·　
   <a href="#upgrade-and-uninstall">Upgrade &amp; Uninstall</a>　·　
@@ -28,18 +29,36 @@
   <a href="#documentation">Documentation</a>
 </p>
 
-SecWatch consists of a central **Hub** and an **Agent** on each monitored server. Agents collect security events and system status and report them over HTTPS. The Hub runs as a single container and provides storage, correlation, alerting and the dashboard. It holds no SSH credentials for any server.
+SecWatch consists of a central **Hub** and an **Agent** on each monitored server. Agents collect security events and system health metrics and report them over outbound HTTPS. The Hub runs as a single container backed by SQLite WAL, providing storage, cross-node correlation, alerting, and a zero-CDN web dashboard—without holding SSH credentials for any server.
+
+<p align="center">
+  <img src="docs/architecture.svg" width="100%" alt="SecWatch architecture diagram: outbound-only Agents reporting over HTTPS to a single-container SQLite Hub with web dashboard and two-way Telegram triage">
+</p>
 
 **Supported systems**: Debian / Ubuntu, with beta support for the RHEL 9 / 10 family. See [Supported systems](docs/agent-setup.md#supported-systems).
 
-**Languages**: English and Simplified Chinese for the dashboard, notifications, installer and documentation. See [Language](docs/operations.md#language).
+**Languages**: English and Simplified Chinese for the dashboard, notifications, installer, and documentation. See [Language](docs/operations.md#language).
+
+## Why SecWatch
+
+Operators managing multiple Linux VPS or homelab hosts often face a gap between enterprise SIEM platforms that require heavy memory and search clusters, and basic server monitors that report resource metrics without intrusion visibility. SecWatch is designed specifically for that middle ground:
+
+| Dimension | SecWatch | Enterprise SIEM (e.g., Wazuh) | Local Ban Tools (e.g., Fail2ban / CrowdSec) | Resource Probes |
+| :--- | :--- | :--- | :--- | :--- |
+| **Deployment footprint** | Single container + SQLite | Multi-component cluster (high RAM) | Local daemon per host | Lightweight |
+| **Node attack surface** | **Outbound HTTPS only; zero open ports, no remote execution** | Bidirectional agent protocol | Local daemon | Push / WebSocket |
+| **Cross-node SSH correlation** | Built-in (escalates logins from fleet-wide attackers) | Supported | Shared blocklists | Not included |
+| **Host & container security** | SSH, privilege escalation, critical files, processes, Docker privileges | Comprehensive | Focused on network / log bans | Resource metrics only |
+| **Alert triage workflow** | **Two-way Telegram & dashboard sync** | Via external integrations | Alerting / auto-ban | Notification only |
+
+SecWatch detects and alerts only. It does not block IP addresses or perform automated remediation on monitored nodes.
 
 ## Capabilities
 
 | Category | Coverage | Alerts sent |
 | :--- | :--- | :--- |
 | **Identity and privilege** | SSH logins, `sudo` / `su`, account and password changes, dashboard sign-ins | Successful logins, successful privilege escalation, account changes, dashboard sign-ins from new IPs; a login from an attacking source is raised to critical |
-| **Critical files** | Accounts and `sudoers`, SSH configuration and keys, scheduled jobs, systemd units | Additions, changes and deletions |
+| **Critical files** | Accounts and `sudoers`, SSH configuration and keys, scheduled jobs, systemd units | Additions, changes, and deletions |
 | **Processes and ports** | Processes running from temporary directories or deleted files, reverse shell and mining patterns, listening ports | Suspicious processes; designated critical ports that stop listening |
 | **Network attacks** | Caddy / Nginx logs, Fail2ban, firewall blocks | Injection and path traversal; other events are recorded only |
 | **Containers** | Docker container state and privileges | Privileged containers, host root mounts, abnormal exits, restart loops |
@@ -50,15 +69,17 @@ SecWatch consists of a central **Hub** and an **Agent** on each monitored server
 - **Alert triage**: Delivers alerts to Telegram and webhooks. Alerts can be handled directly in Telegram, with status synchronized with the dashboard in both directions.
 - **Additional monitoring**: Optionally shows active connection sources for services such as Xray and frps.
 
-SecWatch detects and alerts only. It does not block IPs or perform remediation on nodes. For trigger conditions and thresholds, see the [alert reference](docs/operations.md#alert-reference).
+For trigger conditions and thresholds, see the [alert reference](docs/operations.md#alert-reference).
 
 ## Quick Start
 
 ### 1. Deploy the Hub
 
+**Option A: Guided production deployment (recommended)**
+
 Requirements:
 
-- Debian / Ubuntu (AMD64 / ARM64) with root access, `curl` and Python 3.8+
+- Debian / Ubuntu (AMD64 / ARM64) with root access, `curl`, and Python 3.8+
 - A domain with an A record pointing to the public IP of the entry server (the host running the reverse proxy, by default this server); on Cloudflare, use "DNS only"
 - TCP ports 80 and 443 on the entry server open to the public; standalone Caddy mode also requires both ports to be unused. For an existing reverse proxy, see [Deployment modes](docs/install-hub.md#deployment-modes)
 
@@ -68,13 +89,15 @@ Run as root in an empty directory:
 curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/install-hub -o install-hub && chmod +x ./install-hub && ./install-hub --lang en
 ```
 
-If ports 80 and 443 are unused, select the **standalone Caddy** mode. The wizard installs the required Docker components, starts the Hub and obtains an HTTPS certificate.
+If ports 80 and 443 are unused, select the **standalone Caddy** mode. The wizard installs the required Docker components, starts the Hub, and obtains an HTTPS certificate.
 
 > [!NOTE]
 > - The installation wizard is in beta. See [Verification scope](docs/install-hub.md#verification-scope).
 > - By default, the Hub sends public IPs to `ipwho.is` for geolocation. To disable this, append `--no-geoip` to the command.
 
-To manage Compose directly, see [Manual deployment](docs/manual-deployment.md).
+**Option B: Manual Docker Compose or trusted private-network evaluation**
+
+To manage Docker Compose directly or evaluate the Hub on a trusted private network without a public domain, follow [Manual deployment](docs/manual-deployment.md).
 
 ### 2. Sign in
 
@@ -84,7 +107,7 @@ Read the initial password and sign in as `admin`:
 cat /opt/secwatch-hub/data/secwatch.db.initial-password
 ```
 
-After signing in, immediately change the password, delete this file and enable two-factor authentication.
+After signing in, immediately change the password, delete this file, and enable two-factor authentication. Temporary read-only guest accounts can also be created from the dashboard for sharing visibility without administrative access.
 
 ### 3. Add a server
 
@@ -122,13 +145,13 @@ docker compose pull && docker compose up -d
 sudo secwatch-update
 ```
 
-**Uninstall the Agent**: This also deletes the local configuration, offline queue and backups.
+**Uninstall the Agent**: This also deletes the local configuration, offline queue, and backups.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/secwatch-agent/install-agent.sh | sudo bash -s -- --uninstall
 ```
 
-For service control, logs, version rollback and account recovery, see [Operations and recovery](docs/operations.md).
+For service control, logs, version rollback, and account recovery, see [Operations and recovery](docs/operations.md).
 
 ## Security Design
 
