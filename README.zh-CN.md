@@ -16,11 +16,12 @@
 <h1 align="center">SecWatch</h1>
 
 <p align="center">
-  <strong>自托管的 Linux 多机安全监控平台</strong><br>
-  入侵检测 · 运行状态监控 · 集中告警与处置
+  <strong>面向 Linux 多机环境的轻量级自托管安全监控平台</strong><br>
+  Agent 客户端单向只上报（不监听端口、无远程指令） · 单容器 SQLite · Telegram 双向告警处置
 </p>
 
 <p align="center">
+  <a href="#为什么选择-secwatch">为什么选择 SecWatch</a>　·　
   <a href="#核心能力">核心能力</a>　·　
   <a href="#快速开始">快速开始</a>　·　
   <a href="#升级与卸载">升级与卸载</a>　·　
@@ -28,11 +29,29 @@
   <a href="#文档">文档</a>
 </p>
 
-SecWatch 由 **Hub 监控器** 与 **Agent 客户端** 组成。Agent 客户端部署于每台服务器，采集安全事件与运行状态，经 HTTPS 上报；Hub 监控器以单容器运行，负责存储、关联分析、告警与看板。Hub 监控器不持有任何服务器的 SSH 凭据。
+SecWatch 由 **Hub 监控器** 与 **Agent 客户端** 组成。Agent 客户端部署于每台服务器，采集安全事件与运行状态并经单向 HTTPS 上报；Hub 监控器以单容器运行并内置 SQLite WAL，负责存储、跨节点关联分析、告警推送与无外部 CDN 依赖的 Web 看板。Hub 监控器不持有任何服务器的 SSH 凭据。
+
+<p align="center">
+  <img src="docs/architecture.zh-CN.svg" width="100%" alt="SecWatch 系统架构图：单向只上报 Agent 客户端经 HTTPS 连接单容器 SQLite Hub 监控器，提供安全看板与 Telegram 双向告警处置">
+</p>
 
 **系统支持**：Debian / Ubuntu；RHEL 9 / 10 系为测试支持。详见[系统支持](docs/接入被控端.md#系统支持)。
 
 **界面语言**：看板、通知、安装器与文档均提供简体中文和英文。详见[界面语言](docs/运维与救援.md#界面语言)。
+
+## 为什么选择 SecWatch
+
+维护多台 Linux 服务器时，传统企业级 SIEM 平台通常需要较高的内存开销与独立检索引擎集群，而常规服务器探针主要关注资源指标，缺乏入侵迹象检测与跨机关联分析能力。SecWatch 面向轻量级多机安全监控场景设计：
+
+| 对比维度 | SecWatch | 企业级 SIEM（如 Wazuh） | 本地封禁工具（如 Fail2ban / CrowdSec） | 常规资源监控探针 |
+| :--- | :--- | :--- | :--- | :--- |
+| **部署资源开销** | 单容器 + SQLite | 多组件集群，内存占用较高 | 节点本地常驻服务 | 轻量 |
+| **节点通信攻击面** | **仅单向 HTTPS 上报，不监听端口、无远程指令** | 双向通信协议 | 本地守护进程 | 主动推送 / WebSocket |
+| **跨节点 SSH 关联** | 内置（比对全网攻击来源并升级告警级别） | 支持 | 共享封禁列表 | 无 |
+| **主机与容器安全** | SSH、提权、关键文件、可疑进程、容器权限 | 全面 | 侧重网络与日志封禁 | 仅资源指标 |
+| **告警处置闭环** | **Telegram 与看板双向状态同步** | 需外部集成 | 告警与自动封禁 | 仅单向通知 |
+
+SecWatch 仅检测与告警，不封禁 IP，也不在节点上执行远程处置操作。
 
 ## 核心能力
 
@@ -50,11 +69,13 @@ SecWatch 由 **Hub 监控器** 与 **Agent 客户端** 组成。Agent 客户端�
 - **告警处置**：支持 Telegram 与 Webhook 推送。Telegram 可直接处置告警，状态与看板双向同步。
 - **附加监控**：可选展示 Xray、frps 等服务的活跃连接来源。
 
-SecWatch 仅检测与告警，不封禁 IP，也不在节点上执行处置操作。触发条件与阈值见[告警参考](docs/运维与救援.md#告警参考)。
+触发条件与阈值见[告警参考](docs/运维与救援.md#告警参考)。
 
 ## 快速开始
 
-### 1. 部署 Hub
+### 1. 部署 Hub 监控器
+
+**方式一：生产环境安装向导（推荐）**
 
 环境要求：
 
@@ -68,13 +89,15 @@ SecWatch 仅检测与告警，不封禁 IP，也不在节点上执行处置操�
 curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/install-hub -o install-hub && chmod +x ./install-hub && ./install-hub
 ```
 
-80、443 端口空闲时，选择 **独立 Caddy** 模式。向导将安装所需的 Docker 组件，启动 Hub 并申请 HTTPS 证书。
+80、443 端口空闲时，选择 **独立 Caddy** 模式。向导将安装所需的 Docker 组件，启动 Hub 监控器并申请 HTTPS 证书。
 
 > [!NOTE]
 > - 安装向导为测试版，验证范围见[安装 Hub 监控器](docs/安装主控端.md#验证范围)。
-> - Hub 默认将待查询的公网 IP 发送至 `ipwho.is` 以获取归属地。如需关闭，请在命令末尾附加 `--no-geoip`。
+> - Hub 监控器默认将待查询的公网 IP 发送至 `ipwho.is` 以获取归属地。如需关闭，请在命令末尾附加 `--no-geoip`。
 
-自行管理 Compose 时，参阅[手动部署](docs/手动部署.md)。
+**方式二：手动部署或可信私网评估**
+
+如需自行管理 Docker Compose，或在无公网域名的可信私网环境中部署评估，参阅[手动部署](docs/手动部署.md)。
 
 ### 2. 登录看板
 
@@ -84,7 +107,7 @@ curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/install-hub 
 cat /opt/secwatch-hub/data/secwatch.db.initial-password
 ```
 
-登录后立即修改密码、删除该文件，并启用两步验证。
+登录后立即修改密码、删除该文件，并启用两步验证。如需向他人展示监控视图而不授予管理权限，可在看板内创建临时只读体验账号。
 
 ### 3. 接入服务器
 
@@ -102,27 +125,27 @@ Agent 客户端需具备 Python 3.8+、systemd、`curl`，以及 OpenSSH 8.1+ �
 
 ## 升级与卸载
 
-先升级 Hub，确认正常后再逐台升级 Agent。升级前请查阅[版本说明](https://github.com/ohbaby30/secwatch/releases)。
+先升级 Hub 监控器，确认正常后再逐台升级 Agent 客户端。升级前请查阅[版本说明](https://github.com/ohbaby30/secwatch/releases)。
 
-**Hub**：以 root 身份停止服务并备份，以下以默认安装目录为例。
+**Hub 监控器**：以 root 身份停止服务并备份，以下以默认安装目录为例。
 
 ```bash
 cd /opt/secwatch-hub && docker compose stop && cp -a /opt/secwatch-hub "/opt/secwatch-hub.bak-$(date +%Y%m%d%H%M)"
 ```
 
-将 `docker-compose.yml` 中的 Hub 镜像标签改为目标版本（使用 `latest` 时无需修改），然后执行：
+将 `docker-compose.yml` 中的 Hub 监控器镜像标签改为目标版本（使用 `latest` 时无需修改），然后执行：
 
 ```bash
 docker compose pull && docker compose up -d
 ```
 
-**Agent**：
+**Agent 客户端**：
 
 ```bash
 sudo secwatch-update
 ```
 
-**卸载 Agent**：同时删除本机配置、离线队列与备份。
+**卸载 Agent 客户端**：同时删除本机配置、离线队列与备份。
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/secwatch-agent/install-agent.sh | sudo bash -s -- --uninstall
@@ -132,13 +155,13 @@ curl -fsSL https://raw.githubusercontent.com/ohbaby30/secwatch/main/secwatch-age
 
 ## 安全设计
 
-- **单向通信**：Agent 仅主动连接 Hub，不监听端口，不接收远程指令。
-- **凭据隔离**：各节点使用独立密钥，Hub 仅保存其哈希值。
-- **更新验签**：更新器使用内置公钥验证离线签名。Hub 不持有私钥，无法伪造更新。
-- **最小权限**：Hub 以非 root 用户运行，根文件系统只读，并移除全部 Linux capabilities。
+- **单向通信**：Agent 客户端仅主动连接 Hub 监控器，不监听端口，不接收远程指令。
+- **凭据隔离**：各节点使用独立密钥，Hub 监控器仅保存其哈希值。
+- **更新验签**：更新器使用内置公钥验证离线签名。Hub 监控器不持有私钥，无法伪造更新。
+- **最小权限**：Hub 监控器以非 root 用户运行，根文件系统只读，并移除全部 Linux capabilities。
 
 > [!IMPORTANT]
-> Agent 需以 root 权限读取系统日志。首次安装文件由 Hub 提供，不经签名验证，其可信性取决于 Hub。请为 Hub 启用 HTTPS 与两步验证，并严格限制主机访问。
+> Agent 客户端需以 root 权限读取系统日志。首次安装文件由 Hub 监控器提供，不经签名验证，其可信性取决于 Hub 监控器。请为 Hub 监控器启用 HTTPS 与两步验证，并严格限制主机访问。
 
 ## 文档
 
