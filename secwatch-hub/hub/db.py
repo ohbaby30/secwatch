@@ -332,19 +332,63 @@ def _traffic_start(raw, start, now):
     return ts if type(ts) is int and start <= ts <= now else None
 
 
+def _traffic_counter_reset(old_rx, old_tx, rx, tx):
+    """Distinguish a real counter reset/wrap from an out-of-order stale sample."""
+    if rx == 0 and tx == 0:
+        return True
+    # Both directions collapsing from >= 100 MiB to < 1 MiB indicates an interface reset.
+    if (old_rx >= 100 * 1024 * 1024 and rx < 1 * 1024 * 1024
+            and old_tx >= 100 * 1024 * 1024 and tx < 1 * 1024 * 1024):
+        return True
+
+    def _wrap32(old, new):
+        return (1 << 32) - 512 * 1024 * 1024 <= old < (1 << 32) and new < (1 << 31)
+
+    rx_wrap = _wrap32(old_rx, rx)
+    tx_wrap = _wrap32(old_tx, tx)
+    # A genuine 32-bit wrap on one direction will not make the other direction regress slightly.
+    if rx_wrap and (tx >= old_tx or tx_wrap):
+        return True
+    if tx_wrap and (rx >= old_rx or rx_wrap):
+        return True
+    return False
+
+
 def _sample_traffic(conn, node_id, row, now, rx, tx, iface, boot, day, peak_rx=None, peak_tx=None):
     """Return the start of a measured interval, if this sample completes one."""
     prev, old_rx, old_tx, old_iface, old_boot = (
         row["traffic_sample_" + key] for key in ("ts", "rx", "tx", "iface", "boot_id"))
     if (prev, old_rx, old_tx, old_iface, old_boot) == (now, rx, tx, iface, boot):
         return
+    dt = now - prev
+    same_identity = (
+        prev > 0 and old_rx >= 0 and old_tx >= 0
+        and bool(boot) and boot == old_boot
+        and bool(iface) and iface == old_iface
+    )
+    counter_drop = rx < old_rx or tx < old_tx
+    stale_counters = (
+        same_identity and -60 <= dt <= 60 and counter_drop
+        and rx <= old_rx and tx <= old_tx
+        and not _traffic_counter_reset(old_rx, old_tx, rx, tx)
+    )
+    if stale_counters:
+        return
+    sample_ts = max(prev, now) if same_identity and -60 <= dt <= 0 else now
     conn.execute("""UPDATE nodes SET traffic_sample_ts=?, traffic_sample_rx=?,
         traffic_sample_tx=?, traffic_sample_iface=?, traffic_sample_boot_id=? WHERE id=?""",
-        (now, rx, tx, iface, boot, node_id))
+        (sample_ts, rx, tx, iface, boot, node_id))
     if prev <= 0 or min(old_rx, old_tx) < 0 or (iface and old_iface and iface != old_iface):
         return
     dt, delta_rx, delta_tx = now - prev, rx - old_rx, tx - old_tx
     current = _bucket(now, day)
+    if same_identity and -60 <= dt <= 0 and delta_rx >= 0 and delta_tx >= 0:
+        if delta_rx > 0 or delta_tx > 0:
+            p_rx = peak_rx if type(peak_rx) is int and peak_rx >= 0 else 0
+            p_tx = peak_tx if type(peak_tx) is int and peak_tx >= 0 else 0
+            _add_bucket(conn, node_id, _bucket(sample_ts, day), delta_rx, delta_tx,
+                        seconds=0, peak_rx=p_rx, peak_tx=p_tx)
+        return
     if dt <= 0 or not boot or boot != old_boot or iface != old_iface or min(delta_rx, delta_tx) < 0:
         _add_bucket(conn, node_id, current, flag=DISCONTINUITY)
         return
@@ -1540,6 +1584,13 @@ class Database:
                    MAX(quality_flags) AS flags, MAX(quality_flags & {UNALLOCATED}) AS gap,
                    MAX(quality_flags & {ESTIMATED}) AS estimated
             FROM ranked GROUP BY node_id""", params)
+        sample_where = " WHERE id=?" if node_id is not None else ""
+        sample_params = [node_id] if node_id is not None else []
+        sample_ts_by_node = {
+            r["id"]: int(r["traffic_sample_ts"] or 0)
+            for r in self._conn.execute(
+                f"SELECT id, traffic_sample_ts FROM nodes{sample_where}", sample_params)
+        }
         result = {}
         for r in rows:
             item = {k: r[k] for k in TRAFFIC_COLUMNS if k.startswith(("estimated_", "unallocated_"))}
@@ -1548,10 +1599,16 @@ class Database:
                     for prefix in ("", "unallocated_", "estimated_")))
                 item["peak_" + d] = (dict(bucket_ts=r[d + "_ts"], bytes_per_sec=r[d + "_rate"])
                                       if r[d + "_ts"] is not None else None)
+            sample_ts = sample_ts_by_node.get(r["node_id"], 0)
+            expected_closed = current - day["day_start_ts"]
+            if (sample_ts > 0 and 0 <= now - sample_ts <= 60
+                    and current - BUCKET_SECONDS <= sample_ts < current):
+                # The just-ended bucket's tail awaits the next cross-boundary heartbeat.
+                expected_closed = max(0, sample_ts - day["day_start_ts"])
             item.update(total_bytes=min(MAX_SAFE_INTEGER, item["rx_bytes"] + item["tx_bytes"]),
                         has_data=bool(r["coverage"] or r["estimated"] or r["gap"]),
                         estimated=bool(r["estimated"]),
-                        incomplete=bool(r["flags"] or r["closed_coverage"] < current - day["day_start_ts"]))
+                        incomplete=bool(r["flags"] or r["closed_coverage"] < expected_closed))
             result[r["node_id"]] = item
         return result
 
@@ -1592,7 +1649,7 @@ class Database:
         for kind in ("estimated", "unallocated"):
             summary[kind + "_bytes"] = min(MAX_SAFE_INTEGER, sum(
                 n[kind + "_" + d + "_bytes"] for n in nodes for d in ("rx", "tx")))
-        summary["incomplete_nodes"] = sum(n["incomplete"] for n in nodes)
+        summary["incomplete_nodes"] = sum(n["incomplete"] for n in nodes if n["enabled"])
         peaks = {}
         for d in ("rx", "tx"):
             candidates = (dict(node_id=n["node_id"], name=n["name"], **n["peak_" + d])
@@ -1834,36 +1891,47 @@ class Database:
                         alert_level = 0
                     iface_changed = curr_iface and last_iface and curr_iface != last_iface
                     rebooted = curr_boot_id and last_boot_id and curr_boot_id != last_boot_id
-                    # A delta spanning the boundary is assigned to the new period.
-                    if last_raw_rx >= 0 and last_raw_tx >= 0 and (rebooted or not iface_changed):
-                        d_rx = curr_rx if rebooted or curr_rx < last_raw_rx else curr_rx - last_raw_rx
-                        d_tx = curr_tx if rebooted or curr_tx < last_raw_tx else curr_tx - last_raw_tx
-                        rx_total = min(MAX_SAFE_INTEGER, rx_total + d_rx)
-                        tx_total = min(MAX_SAFE_INTEGER, tx_total + d_tx)
-                    last_raw_rx, last_raw_tx = curr_rx, curr_tx
-                    last_iface = curr_iface or last_iface
-                    last_boot_id = curr_boot_id
+                    prev_monthly_ts = int(row["traffic_sample_ts"] or row["last_seen_at"] or 0) if row else 0
+                    stale_monthly = (
+                        last_raw_rx >= 0 and last_raw_tx >= 0
+                        and prev_monthly_ts > 0 and -60 <= now - prev_monthly_ts <= 60
+                        and bool(curr_boot_id) and curr_boot_id == last_boot_id
+                        and bool(curr_iface) and curr_iface == last_iface
+                        and curr_rx <= last_raw_rx and curr_tx <= last_raw_tx
+                        and (curr_rx < last_raw_rx or curr_tx < last_raw_tx)
+                        and not _traffic_counter_reset(last_raw_rx, last_raw_tx, curr_rx, curr_tx)
+                    )
+                    if not stale_monthly:
+                        # A delta spanning the boundary is assigned to the new period.
+                        if last_raw_rx >= 0 and last_raw_tx >= 0 and (rebooted or not iface_changed):
+                            d_rx = curr_rx if rebooted or curr_rx < last_raw_rx else curr_rx - last_raw_rx
+                            d_tx = curr_tx if rebooted or curr_tx < last_raw_tx else curr_tx - last_raw_tx
+                            rx_total = min(MAX_SAFE_INTEGER, rx_total + d_rx)
+                            tx_total = min(MAX_SAFE_INTEGER, tx_total + d_tx)
+                        last_raw_rx, last_raw_tx = curr_rx, curr_tx
+                        last_iface = curr_iface or last_iface
+                        last_boot_id = curr_boot_id
 
-                    if quota_gb > 0:
-                        used_bytes = calc_traffic_used_bytes(rx_total, tx_total, offset_bytes, mode)
-                        used_pct = min(MAX_SAFE_INTEGER, (used_bytes / (quota_gb * BYTES_PER_GB)) * 100.0)
-                        hit_threshold = 0
-                        for thr in (100, 95, 85):
-                            if used_pct >= thr:
-                                hit_threshold = thr
-                                break
-                        if hit_threshold > alert_level:
-                            alert_level = hit_threshold
-                            traffic_alert = {
-                                "threshold": hit_threshold,
-                                "severity": "critical" if hit_threshold >= 95 else "high",
-                                "used_bytes": used_bytes,
-                                "quota_gb": quota_gb,
-                                "used_pct": round(used_pct, 1),
-                                "mode": mode,
-                                "period_key": period_key,
-                                "iface": last_iface,
-                            }
+                        if quota_gb > 0:
+                            used_bytes = calc_traffic_used_bytes(rx_total, tx_total, offset_bytes, mode)
+                            used_pct = min(MAX_SAFE_INTEGER, (used_bytes / (quota_gb * BYTES_PER_GB)) * 100.0)
+                            hit_threshold = 0
+                            for thr in (100, 95, 85):
+                                if used_pct >= thr:
+                                    hit_threshold = thr
+                                    break
+                            if hit_threshold > alert_level:
+                                alert_level = hit_threshold
+                                traffic_alert = {
+                                    "threshold": hit_threshold,
+                                    "severity": "critical" if hit_threshold >= 95 else "high",
+                                    "used_bytes": used_bytes,
+                                    "quota_gb": quota_gb,
+                                    "used_pct": round(used_pct, 1),
+                                    "mode": mode,
+                                    "period_key": period_key,
+                                    "iface": last_iface,
+                                }
 
             conn.execute(
                 """

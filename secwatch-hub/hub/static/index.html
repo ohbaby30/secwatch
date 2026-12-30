@@ -1619,6 +1619,7 @@
     "曲线": "Chart",
     " · 已停用": " · Disabled",
     " · 离线": " · Offline",
+    " · 采样不完整": " · Incomplete samples",
     " · 含估算": " · Includes estimates",
     "详情 ⌄": "View ⌄",
     "暂无节点": "No nodes",
@@ -2280,7 +2281,7 @@
         </div>
         <table class="day-list"><thead><tr><th>${t`节点`}</th><th>${t`总流量 ↓`}</th><th>${t`↑ 上行`}</th><th>${t`↓ 下行`}</th><th>${t`曲线`}</th></tr></thead>
           <tbody>${data.nodes.map(n => `<tr class="day-node">
-            <td>${esc(n.name)}${!n.enabled ? t` · 已停用` : n.status === "offline" ? t` · 离线` : ""}</td>
+            <td>${esc(n.name)}${!n.enabled ? t` · 已停用` : n.status === "offline" ? t` · 离线` : ""}${n.enabled && n.incomplete ? t` · 采样不完整` : ""}</td>
             <td><b>${amount(n,"total_bytes")}</b>${n.estimated ? t` · 含估算` : ""}</td>
             <td>${amount(n,"tx_bytes")}</td><td>${amount(n,"rx_bytes")}</td>
             <td><button type="button" class="btn btn-sm" aria-expanded="false" data-curve="${esc(n.node_id)}">${t`详情 ⌄`}</button></td>
