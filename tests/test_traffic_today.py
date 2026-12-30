@@ -3,6 +3,7 @@ import json
 import os
 import secrets
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -10,6 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_security_hardening import _HubTestHarness
 from hub import db
 
@@ -35,6 +37,15 @@ class TrafficToday(unittest.TestCase):
         if peak_tx is not None:
             metrics["net_tx_peak_bps"] = peak_tx
         self.db.record_node_heartbeat(node, "", "", metrics, [], [], [], now_ts=self.start + offset)
+
+    def direct_beat(self, offset, rx, tx, iface="eth0", boot="boot", node=NODE, peak_rx=None, peak_tx=None):
+        now = self.start + offset
+        day = db.get_local_day_bounds(now)
+        with self.db.tx(immediate=True) as conn:
+            row = conn.execute("""SELECT traffic_sample_ts, traffic_sample_rx, traffic_sample_tx,
+                traffic_sample_iface, traffic_sample_boot_id FROM nodes WHERE id=?""", (node,)).fetchone()
+            return db._sample_traffic(conn, node, row, now, rx, tx, iface, boot, day,
+                                      peak_rx=peak_rx, peak_tx=peak_tx)
 
     def buckets(self):
         return list(self.conn.execute("SELECT * FROM node_traffic_5m ORDER BY bucket_ts"))
@@ -263,6 +274,202 @@ class TrafficToday(unittest.TestCase):
                     self.assertEqual((row["peak_rx_bps"], row["peak_tx_bps"]), (0, 0))
                 finally:
                     upgraded.close()
+
+    def test_stale_out_of_order_heartbeat_ignored(self):
+        self.beat(0, 0, 0)
+        for t in range(15, 301, 15):
+            if t == 45:
+                self.beat(t, t * 100, t * 200)
+                before = self.baseline()
+                # A delayed old packet arrives 8s later with smaller counters from the same boot.
+                self.beat(t + 8, 3000, 6000)
+                self.assertEqual(self.baseline(), before)
+                bucket, = self.buckets()
+                self.assertEqual((bucket["rx_bytes"], bucket["tx_bytes"], bucket["covered_sec"],
+                                  bucket["quality_flags"]), (4500, 9000, 45, 0))
+            else:
+                self.beat(t, t * 100, t * 200)
+        bucket, = self.buckets()
+        self.assertEqual((bucket["rx_bytes"], bucket["tx_bytes"], bucket["covered_sec"],
+                          bucket["quality_flags"]), (30000, 60000, 300, 0))
+
+    def test_stale_out_of_order_heartbeat_does_not_inflate_monthly_quota(self):
+        # Set a 0.5 GiB quota so any bogus 500 MiB addition would immediately trigger a critical alert.
+        self.db.update_node_traffic_config(NODE, quota_gb=0.5, mode="both", reset_day=1)
+        base_rx, base_tx = 500 * 1024 * 1024, 300 * 1024 * 1024
+        self.beat(0, base_rx, base_tx)
+        self.beat(15, base_rx + 2000, base_tx + 1000)
+        # Delayed old packet arrives 8s later with slightly smaller counters: must not add 500MiB or trigger alert.
+        _, _, alert = self.db.record_node_heartbeat(
+            NODE, "", "",
+            dict(net_iface="eth0", net_boot_id="boot", net_rx_bytes=base_rx + 1000, net_tx_bytes=base_tx + 500),
+            [], [], [], now_ts=self.start + 23,
+        )
+        self.assertIsNone(alert)
+        row = self.conn.execute(
+            "SELECT traffic_rx_bytes, traffic_tx_bytes, traffic_last_raw_rx, traffic_last_raw_tx FROM nodes WHERE id=?",
+            (NODE,),
+        ).fetchone()
+        self.assertEqual(
+            (row["traffic_rx_bytes"], row["traffic_tx_bytes"], row["traffic_last_raw_rx"], row["traffic_last_raw_tx"]),
+            (2000, 1000, base_rx + 2000, base_tx + 1000),
+        )
+        # Next normal heartbeat continues smoothly from the un-regressed baseline.
+        self.beat(30, base_rx + 5000, base_tx + 2500)
+        row = self.conn.execute(
+            "SELECT traffic_rx_bytes, traffic_tx_bytes FROM nodes WHERE id=?", (NODE,),
+        ).fetchone()
+        self.assertEqual((row["traffic_rx_bytes"], row["traffic_tx_bytes"]), (5000, 2500))
+        # Genuine reboot still counts post-boot counters normally.
+        self.beat(45, 400, 600, boot="boot-2")
+        row = self.conn.execute(
+            "SELECT traffic_rx_bytes, traffic_tx_bytes FROM nodes WHERE id=?", (NODE,),
+        ).fetchone()
+        self.assertEqual((row["traffic_rx_bytes"], row["traffic_tx_bytes"]), (5400, 3100))
+
+    def test_stale_packet_with_large_rx_burst_and_slight_tx_drop_ignored(self):
+        self.db.update_node_traffic_config(NODE, quota_gb=100, mode="both", reset_day=1)
+        gib = 1024 * 1024 * 1024
+        self.beat(0, 100 * 1024 * 1024 + 512, 1000 * gib)
+        _, _, alert = self.db.record_node_heartbeat(
+            NODE, "", "",
+            dict(net_iface="eth0", net_boot_id="boot", net_rx_bytes=512, net_tx_bytes=999 * gib),
+            [], [], [], now_ts=self.start + 8,
+        )
+        self.assertIsNone(alert)
+        row = self.conn.execute(
+            "SELECT traffic_rx_bytes, traffic_tx_bytes, traffic_last_raw_rx, traffic_last_raw_tx FROM nodes WHERE id=?",
+            (NODE,),
+        ).fetchone()
+        self.assertEqual(
+            (row["traffic_rx_bytes"], row["traffic_tx_bytes"], row["traffic_last_raw_rx"], row["traffic_last_raw_tx"]),
+            (0, 0, 100 * 1024 * 1024 + 512, 1000 * gib),
+        )
+
+    def test_real_32bit_single_direction_wrap_still_counted(self):
+        self.beat(0, (1 << 32) - 1, 50000)
+        self.beat(15, 2 * 1024 * 1024, 50000)
+        row = self.conn.execute(
+            "SELECT traffic_rx_bytes, traffic_tx_bytes, traffic_last_raw_rx, traffic_last_raw_tx FROM nodes WHERE id=?",
+            (NODE,),
+        ).fetchone()
+        self.assertEqual(
+            (row["traffic_rx_bytes"], row["traffic_tx_bytes"], row["traffic_last_raw_rx"], row["traffic_last_raw_tx"]),
+            (2 * 1024 * 1024, 0, 2 * 1024 * 1024, 50000),
+        )
+        self.assertTrue(self.buckets()[0]["quality_flags"] & db.DISCONTINUITY)
+
+    def test_64bit_high_bandwidth_stale_packet_not_treated_as_32bit_wrap(self):
+        gib = 1024 * 1024 * 1024
+        self.beat(0, 1 * gib, 50000)
+        self.beat(15, 5 * gib, 50000)
+        # Delayed 1 GiB packet arrives after 5 GiB (> 2**32 -> 64-bit counter, cannot be 32-bit wrap).
+        self.beat(23, 1 * gib, 50000)
+        self.beat(30, 5 * gib + 100, 50000)
+        row = self.conn.execute(
+            "SELECT traffic_rx_bytes, traffic_tx_bytes, traffic_last_raw_rx FROM nodes WHERE id=?",
+            (NODE,),
+        ).fetchone()
+        self.assertEqual(
+            (row["traffic_rx_bytes"], row["traffic_tx_bytes"], row["traffic_last_raw_rx"]),
+            (4 * gib + 100, 0, 5 * gib + 100),
+        )
+        self.assertEqual(self.buckets()[0]["quality_flags"], 0)
+        # Single-direction burst from 512 B to 5 GiB followed by stale 512 B packet (TX unchanged).
+        self.db.create_node(OTHER, "beta", "other")
+        self.beat(0, 512, 50000, node=OTHER)
+        self.beat(15, 5 * gib, 50000, node=OTHER)
+        self.beat(23, 512, 50000, node=OTHER)
+        self.beat(30, 5 * gib + 100, 50000, node=OTHER)
+        row = self.conn.execute(
+            "SELECT traffic_rx_bytes, traffic_tx_bytes, traffic_last_raw_rx FROM nodes WHERE id=?",
+            (OTHER,),
+        ).fetchone()
+        self.assertEqual(
+            (row["traffic_rx_bytes"], row["traffic_tx_bytes"], row["traffic_last_raw_rx"]),
+            (5 * gib + 100 - 512, 0, 5 * gib + 100),
+        )
+        other_bucket, = [r for r in self.buckets() if r["node_id"] == OTHER]
+        self.assertEqual(other_bucket["quality_flags"], 0)
+        # Near-4GiB drop paired with non-wrap drop to 0 on the opposite direction must still be treated as stale.
+        self.assertFalse(db._traffic_counter_reset(3840 * 1024 * 1024, 50000, 2 * 1024 * 1024, 0))
+        self.assertFalse(db._traffic_counter_reset(50000, 3840 * 1024 * 1024, 0, 2 * 1024 * 1024))
+
+    def test_real_counter_reset_and_wrap_still_discontinuity(self):
+        self.beat(1, 100000, 200000)
+        self.beat(16, 0, 0)
+        self.assertEqual(self.baseline()[:3], (self.start + 16, 0, 0))
+        self.assertTrue(self.buckets()[0]["quality_flags"] & db.DISCONTINUITY)
+        self.db.create_node(OTHER, "beta", "other")
+        self.beat(1, 200 * 1024 * 1024, 200 * 1024 * 1024, node=OTHER)
+        self.beat(16, 512, 512, node=OTHER)
+        other_bucket, = [r for r in self.buckets() if r["node_id"] == OTHER]
+        self.assertTrue(other_bucket["quality_flags"] & db.DISCONTINUITY)
+
+    def test_same_second_and_small_clock_rollback_keep_traffic(self):
+        self.beat(10, 1000, 2000)
+        self.beat(25, 1300, 2600, peak_rx=50, peak_tx=60)
+        self.beat(25, 1600, 3200, peak_rx=70, peak_tx=80)
+        self.assertEqual(self.baseline()[:3], (self.start + 25, 1600, 3200))
+        bucket, = self.buckets()
+        self.assertEqual((bucket["rx_bytes"], bucket["tx_bytes"], bucket["covered_sec"],
+                          bucket["quality_flags"]), (600, 1200, 15, 0))
+        self.assertEqual((bucket["peak_rx_bps"], bucket["peak_tx_bps"]), (70, 80))
+        # Heartbeat replay guard rejects earlier wall-clock stamps, so exercise the DB layer directly.
+        self.direct_beat(20, 1900, 3800, peak_rx=90, peak_tx=100)
+        self.assertEqual(self.baseline()[:3], (self.start + 25, 1900, 3800))
+        bucket, = self.buckets()
+        self.assertEqual((bucket["rx_bytes"], bucket["tx_bytes"], bucket["covered_sec"],
+                          bucket["quality_flags"]), (900, 1800, 15, 0))
+        self.assertEqual((bucket["peak_rx_bps"], bucket["peak_tx_bps"]), (90, 100))
+        self.direct_beat(40, 2500, 5000)
+        self.assertEqual(self.baseline()[:3], (self.start + 40, 2500, 5000))
+        bucket, = self.buckets()
+        self.assertEqual((bucket["rx_bytes"], bucket["tx_bytes"], bucket["covered_sec"],
+                          bucket["quality_flags"]), (1500, 3000, 30, 0))
+
+    def test_large_clock_rollback_still_discontinuity(self):
+        self.direct_beat(500, 1000, 2000)
+        self.direct_beat(380, 1500, 3000)
+        bucket, = self.buckets()
+        self.assertEqual(bucket["bucket_ts"], self.start + 300)
+        self.assertTrue(bucket["quality_flags"] & db.DISCONTINUITY)
+
+    def test_five_minute_boundary_grace_and_timeout(self):
+        self.beat(0, 0, 0)
+        for t in list(range(15, 600, 15)) + [592]:
+            self.beat(t, t * 10, t * 20)
+        self.clock.return_value = self.start + 605
+        tr = self.db.get_node(NODE)["traffic"]
+        self.assertFalse(tr["today_incomplete"])
+        self.clock.return_value = self.start + 665
+        tr = self.db.get_node(NODE)["traffic"]
+        self.assertTrue(tr["today_incomplete"])
+
+    def test_first_bucket_gap_not_masked_by_boundary_grace(self):
+        self.beat(50, 0, 0)
+        for t in list(range(300, 600, 15)) + [592]:
+            self.beat(t, t * 10, t * 20)
+        self.clock.return_value = self.start + 605
+        tr = self.db.get_node(NODE)["traffic"]
+        self.assertTrue(tr["today_incomplete"])
+
+    def test_disabled_nodes_excluded_from_incomplete_summary(self):
+        self.db.create_node(OTHER, "beta", "other")
+        self.db.update_node_meta(OTHER, enabled=False)
+        data = self.db.traffic_today()
+        by_id = {n["node_id"]: n for n in data["nodes"]}
+        self.assertTrue(by_id[NODE]["incomplete"])
+        self.assertTrue(by_id[OTHER]["incomplete"])
+        self.assertEqual(data["summary"]["incomplete_nodes"], 1)
+        with self.db.tx():
+            for ts in range(0, 1200, 300):
+                db._add_bucket(self.conn, NODE, self.start + ts, 100, 100, 300)
+        data = self.db.traffic_today()
+        by_id = {n["node_id"]: n for n in data["nodes"]}
+        self.assertFalse(by_id[NODE]["incomplete"])
+        self.assertTrue(by_id[OTHER]["incomplete"])
+        self.assertEqual(data["summary"]["incomplete_nodes"], 0)
 
     def test_one_second_peak_and_old_agent_fallback(self):
         # Bucket 0 (0..300): sustained 200 B/s avg, 300 B/s 1s peak
