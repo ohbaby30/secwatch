@@ -3542,7 +3542,7 @@
     syncNodeSelection();
     if (typeof clearEventSelection === "function") clearEventSelection();
     if ($("chk-all")) $("chk-all").disabled = true;
-    if ($("btn-batch-resolve")) $("btn-batch-resolve").disabled = true;
+    if (!state.uncertainBatch && $("btn-batch-resolve")) $("btn-batch-resolve").disabled = true;
     refreshAll().catch((err) => {
       if (err && err.name !== "AbortError") showToast(err.message || t`加载失败`);
     });

@@ -508,6 +508,14 @@ const classic=$("btn-batch-resolve"),focus=$("fx-batch-resolve");
   $("f-status").value="ignored";await classic.click();
   for(const button of [classic,focus])assert.match(button.textContent,/重新核对上批（3）/);
   $("btn-clear-selection").click();assert.equal(classic.disabled,false);
+  ctx.syncNodeSelection=()=>{};
+  ctx.refreshAll=async()=>{throw Error("offline")};
+  for(const name of ["clearEventSelection","toggleNode"]){
+    vm.runInContext(src.match(new RegExp("^  function "+name+"\\([\\s\\S]*?^  }$","m"))[0],ctx);
+  }
+  ctx.toggleNode("other");await new Promise(setImmediate);
+  assert.equal(classic.disabled,false,"offline node switch must preserve read-back");
+  assert.equal($("chk-all").disabled,true);
   await classic.click();assert.equal(writes,1);assert.equal(reads,2);
   state.selectedEventIds=new Set([1,2,3,7]);$("f-status").value="open";offline=false;
   await focus.click();assert.equal(writes,1);assert.equal(reads,3);
