@@ -121,7 +121,7 @@ async function boot(initial, me, local, sessionStorage = storage(), summaryLang 
   const elements = new Map(), requests = [], timers = [], alerts = [], questions = [];
   function element(id) {
     if (elements.has(id)) return elements.get(id);
-    const classes = new Set(["hidden"]), handlers = {};
+    const classes = new Set(id === "boot-screen" ? [] : ["hidden"]), handlers = {};
     const el = {
       id, value:"", textContent:"", innerHTML:"", options:[], dataset:{}, handlers,
       classList:{add:k=>classes.add(k),remove:k=>classes.delete(k),contains:k=>classes.has(k),

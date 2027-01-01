@@ -64,7 +64,7 @@ class GuestTests(unittest.TestCase):
     def test_isolation_and_logout(self):
         _, _, cookie = self.create()
         routes = {
-            "GET": "guests auth/login-history auth/2fa/status whitelist settings/notifications "
+            "GET": "guests events/statuses?ids=1 auth/login-history auth/2fa/status whitelist settings/notifications "
                    "v1/agent/script v1/agent/updater v1/agent/install v1/agent/service-tmpl v1/agent/other",
             "POST": "guests auth/login auth/change-password auth/2fa/setup auth/2fa/enable auth/2fa/disable "
                     "auth/2fa/recovery-codes/regenerate auth/2fa/recovery-rebind/start auth/2fa/recovery-rebind/confirm "

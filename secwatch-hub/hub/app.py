@@ -990,6 +990,18 @@ def make_handler(runtime: HubRuntime):
                     return
                 self._handle_list_events(qs)
                 return
+            if path == "/api/events/statuses":
+                if not self._require_user():
+                    return
+                values = qs.get("ids", [])
+                ids = values[0].split(",") if len(values) == 1 else []
+                if not 1 <= len(ids) <= 100 or any(
+                    not re.fullmatch(r"[1-9][0-9]{0,18}", v) or int(v) > MAX_SQLITE_ID for v in ids
+                ):
+                    self._send_json(400, {"error": "参数无效"})
+                    return
+                self._send_json(200, {"statuses": runtime.db.event_statuses([int(v) for v in ids])})
+                return
             event_id = _match_row_id(path, "/api/events")
             if event_id is not None:
                 if not self._require_reader():
@@ -2717,7 +2729,7 @@ def make_handler(runtime: HubRuntime):
                         if kind not in {"event: event", "event: event_update", "event: heartbeat", "event: node_update"}:
                             continue
                         msg = kind + "\ndata: {}\n\n"
-                    self.wfile.write(msg.encode("utf-8") if msg is not None else b": ping\n\n")
+                    self.wfile.write(msg.encode("utf-8") if msg is not None else b"event: ping\ndata: {}\n\n")
                     self.wfile.flush()
                     last_write = time.monotonic()
             except OSError:

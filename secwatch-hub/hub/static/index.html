@@ -763,6 +763,7 @@
     <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
     <span>SecWatch</span>
   </div>
+  <button id="boot-retry" class="btn hidden" type="button">暂时无法确认登录状态，点击重试</button>
   <div class="boot-bar" role="progressbar" aria-label="SecWatch"></div>
 </div>
 
@@ -812,6 +813,7 @@
       <span id="sse-pill" class="sse-pill"><span id="sse-dot" class="dot dot-warn"></span><span id="sse-text">连接中</span></span>
     </div>
     <div class="top-actions">
+      <button id="recover-dashboard" type="button" class="btn btn-sm hidden">连接异常，点击恢复</button>
       <span id="guest-clock" class="muted"></span>
       <button id="btn-today" class="tb-btn" type="button"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/></svg><span>今日流量</span></button>
       <div class="tb-wrap">
@@ -1357,6 +1359,15 @@
   ));
 
   const english = {
+    "暂时无法确认登录状态，点击重试": "Unable to verify your session. Retry",
+    "连接异常，点击恢复": "Connection problem. Reconnect",
+    "定时刷新": "Polling",
+    "正在处理（{0}）…": "Processing ({0})…",
+    "重新核对上批（{0}）": "Recheck previous batch ({0})",
+    "正在核对处理结果…": "Checking event statuses…",
+    "已核对 {0} 条，当前已处理 {1} 条，其余请复核": "Checked {0} events. {1} resolved. Review the rest.",
+    "结果暂时无法确认，请点击重新核对上批，勿重复提交": "Result unknown. Recheck the previous batch before resubmitting.",
+    "流量读取失败，请刷新重试": "Traffic unavailable. Refresh to retry.",
     "SecWatch — Debian / Ubuntu 安全监控看板": "SecWatch — Debian / Ubuntu security dashboard",
     "SecWatch 安全看板": "SecWatch security dashboard",
     "Debian / Ubuntu 多机集中安全态势监控（只读）": "Centralized, read-only security monitoring for Debian and Ubuntu",
@@ -2235,6 +2246,9 @@
 
   function leaveTraffic(clearHash = true) {
     state.trafficOpen = false;
+    state.trafficCurve = "";
+    state.trafficFailures = 0;
+    abortGetsByTag("traffic");
     $("btn-today").removeAttribute("aria-current");
     trafficVersion++;
     $("traffic-view").classList.add("hidden");
@@ -2246,7 +2260,12 @@
     }
   }
 
-  async function openTraffic() {
+  async function openTraffic(recover = false) {
+    if (!state.appActive) return;
+    const curve = recover && state.trafficOpen ? state.trafficCurve : "";
+    state.trafficCurve = curve;
+    state.trafficDue = Infinity;
+    abortGetsByTag("traffic");
     state.trafficOpen = true;
     $("btn-today").setAttribute("aria-current", "page");
     if (location.hash !== "#traffic") history.pushState(null, "", "#traffic");
@@ -2256,9 +2275,12 @@
     $("traffic-date").textContent = "";
     const body = $("traffic-body");
     body.textContent = t`正在读取今日流量…`;
-    window.scrollTo(0, 0);
+    if (!recover) {
+      state.curveFailures = 0;
+      window.scrollTo(0, 0);
+    }
     try {
-      const data = await api("/api/traffic/today");
+      const data = await api("/api/traffic/today", {_tag:"traffic"});
       if (version !== trafficVersion) return;
       trafficDay = data.day_key;
       $("traffic-date").textContent = t`${data.day_key} · ${data.timezone} · ${trafficTime(data, data.generated_at)} 更新`;
@@ -2288,14 +2310,26 @@
           </tr>`).join("")}</tbody>
         </table>${data.nodes.length ? "" : `<p>${t`暂无节点`}</p>`}
         <p class="day-note">${t`按 Hub 当地自然日统计，流量和速率采用 1024 进制换算。— 表示暂无数据。`}</p>`;
+      // Use the Hub's local midnight, including DST, without relying on the client clock.
+      state.trafficFailures = 0;
+      const remaining = data.next_day_start_ts - data.generated_at;
+      state.trafficDue = Date.now() + (remaining > 0 ? remaining : 300) * 1000;
+      if (curve) {
+        const button = [...body.querySelectorAll("[data-curve]")].find(b => b.dataset.curve === curve);
+        if (button) button.click();
+        else state.trafficCurve = "";
+      }
     } catch (err) {
-      if (version === trafficVersion) body.textContent = err.message;
+      if (version !== trafficVersion) return;
+      body.textContent = err.message || t`流量读取失败，请刷新重试`;
+      state.trafficFailures = (state.trafficFailures || 0) + 1;
+      state.trafficDue = state.trafficFailures <= 2 ? Date.now() + 30000 : Infinity;
     }
   }
 
-  $("btn-today").onclick = () => { if (!state.trafficOpen) openTraffic(); };
+  $("btn-today").onclick = () => openTraffic(state.trafficOpen);
   $("traffic-back").onclick = () => leaveTraffic(true);
-  $("traffic-refresh").onclick = openTraffic;
+  $("traffic-refresh").onclick = () => openTraffic(true);
   window.addEventListener("hashchange", () => {
     if (!state.appActive) return;
     if (location.hash === "#traffic") {
@@ -2308,6 +2342,8 @@
     const button = e.target.closest("[data-curve]");
     if (!button) return;
     const version = ++trafficVersion;
+    abortGetsByTag("traffic");
+    state.trafficCurve = "";
     const previous = $("traffic-body").querySelector('[aria-expanded="true"]');
     if (previous) {
       previous.setAttribute("aria-expanded", "false");
@@ -2315,6 +2351,7 @@
       $("day-detail").remove();
       if (previous === button) return;
     }
+    state.trafficCurve = button.dataset.curve;
     button.setAttribute("aria-expanded", "true");
     button.textContent = t`收起 ⌃`;
     const row = button.closest("tr");
@@ -2324,12 +2361,22 @@
     cell.colSpan = 5;
     cell.textContent = t`正在读取曲线…`;
     try {
-      const data = await api("/api/nodes/" + encodeURIComponent(button.dataset.curve) + "/traffic/today");
+      const data = await api("/api/nodes/" + encodeURIComponent(button.dataset.curve) + "/traffic/today", {_tag:"traffic"});
       if (version !== trafficVersion) return;
-      if (data.day_key !== trafficDay) return openTraffic();
+      if (data.day_key !== trafficDay) {
+        state.trafficCurve = "";
+        return openTraffic(true);
+      }
       renderCurve(cell, data);
+      state.curveFailures = 0;
     } catch (err) {
-      if (version === trafficVersion) cell.textContent = err.message;
+      if (version !== trafficVersion) return;
+      cell.textContent = err.message;
+      // A missing/deleted node should not trigger a permanent reload loop.
+      if (!err.status || err.status >= 500) {
+        state.curveFailures = (state.curveFailures || 0) + 1;
+        if (state.curveFailures <= 2) state.trafficDue = Math.min(state.trafficDue, Date.now() + 30000);
+      }
     }
   });
 
@@ -2453,15 +2500,24 @@
     const isGet = method === "GET";
     const activeGets = api._active ||= new Set();
     const reqEntry = { controller: null, startedAt: Date.now(), tag: opts._tag || "" };
-    let timer = null, timedOut = false;
+    let timer = null, timedOut = false, cancelled;
+    // Release callers even when the transport fails to settle after abort(),
+    // including a response whose headers arrived but whose body stalled.
     const arm = (limit) => {
       clearTimeout(timer);
       timer = setTimeout(() => { timedOut = true; reqEntry.controller.abort(); }, limit);
     };
     const send = (init, limit) => {
-      reqEntry.controller = new AbortController();
+      const controller = reqEntry.controller = new AbortController();
+      cancelled = new Promise((_, reject) => {
+        controller.signal.addEventListener("abort", () => {
+          const err = new Error();
+          err.name = "AbortError";
+          reject(err);
+        }, {once:true});
+      });
       arm(limit);
-      return fetch(url, Object.assign({}, init, { signal: reqEntry.controller.signal }));
+      return Promise.race([fetch(url, Object.assign({}, init, { signal: controller.signal })), cancelled]);
     };
     let resp, data;
     const silentAuth = Boolean(opts._silentAuth);
@@ -2480,17 +2536,19 @@
         try {
           resp = await send(init, 4000);
         } catch (err) {
-          // After sleep or a network change the browser may reuse a dead connection.
-          // Aborting drops it, so one retry gets a new one. Writes are never repeated.
+          // One retry on a read deadline. Aborting does not guarantee a new socket.
+          // Writes are never repeated.
           if (!timedOut || sessionVersion !== state.sessionVersion) throw err;
           timedOut = false;
           resp = await send(init, 10000);
         }
         arm(10000);
       }
+      const readBody = () => cancelled ? Promise.race([resp.json(), cancelled]) : resp.json();
       if (resp.status === 401 && url !== "/api/auth/login" && sessionVersion === state.sessionVersion) {
         let errData = null;
-        try { errData = await resp.json(); } catch {}
+        try { errData = await readBody(); } catch {}
+        if (sessionVersion !== state.sessionVersion) throw new Error(t`会话已变更`);
         if (errData && errData.password_invalid === true) {
           const error = new Error(errData.error || t`当前密码错误`);
           error.status = 401;
@@ -2500,7 +2558,7 @@
         if (!silentAuth) showLogin();
         throw new Error((errData && errData.error) || t`未登录`);
       }
-      data = await resp.json();
+      data = await readBody();
       if (!data || typeof data !== "object" || Array.isArray(data)) throw new Error(t`数据格式异常`);
     } catch (err) {
       if (timedOut) throw new Error(isGet ? t`网络无响应，请稍后重试` : t`请求超时，操作可能已生效，请刷新后确认`);
@@ -2601,6 +2659,9 @@
     state.appActive = false;
     state.sessionVersion++;
     state.selectedEventIds.clear();
+    state.batchSaving = false;
+    state.uncertainBatch = null;
+    state.checkingBatch = false;
     syncEventSelection();
     if (state.sse) { state.sse.close(); state.sse = null; }
     stopPolling();
@@ -2629,6 +2690,7 @@
     setLayout(preference(focusKey) === "focus");
     state.appActive = true;
     state.suspended = document.hidden;
+    state.lastTick = Date.now();
     state.startedAt = {};
     state.dashboardBases = {};
     state.summaryAt = state.eventsAt = 0;
@@ -2648,9 +2710,9 @@
     updateFeed("summary", "loading");
     updateFeed("events", "loading");
     connectSSE();
-    if (location.hash === "#traffic") openTraffic();
     state.rulesPending = true;
     if (!state.suspended) {
+      if (location.hash === "#traffic") openTraffic();
       ensureRules();
       if (prefetched && !state.isGuest) {
         if (state.focus) state.focusNode = state.selectedNodeId;
@@ -2680,6 +2742,7 @@
     const data = await api("/api/rules", { cache: "no-cache" });
     state.rules = data.rules || [];
     const sel = $("f-rule");
+    const selected = sel.value;
     sel.innerHTML = `<option value="">${t`全部规则编号`}</option>`;
     for (const r of state.rules) {
       const opt = document.createElement("option");
@@ -2687,6 +2750,7 @@
       opt.textContent = `${r.rule_id} · ${r.name}`;
       sel.appendChild(opt);
     }
+    if (selected && state.rules.some(r => r.rule_id === selected)) sel.value = selected;
   }
 
   async function refreshAll() {
@@ -2705,7 +2769,8 @@
   function manualRefresh() {
     if (!state.appActive) return Promise.resolve();
     state.suspended = false;
-    if (typeof abortStaleGets === "function") abortStaleGets(0);
+    abortGetsByTag("summary");
+    abortGetsByTag("events");
     if (state.dashboardBases) state.dashboardBases = {};
     if (!state.sse || state.sse.readyState !== 1 || Date.now() - (state.sseLastAt || 0) > 60000) {
       connectSSE();
@@ -2725,6 +2790,8 @@
   function stopPolling() {
     clearInterval(state.pollTimer);
     state.pollTimer = null;
+    state.pollOnly = false;
+    if ((state.sound || state.notifyPerm) && alertTab() === alertTabId) alertTab(null);
     state.dashboardBases = null;
     cancelRefreshes();
   }
@@ -2779,7 +2846,7 @@
   }
 
   function onAlertTabChange(event) {
-    if (event.key !== ALERT_TAB_KEY || !state.appActive || !document.hidden) return;
+    if (event.key !== ALERT_TAB_KEY || !state.appActive || state.pageAway || !document.hidden) return;
     if (event.newValue) { releaseHiddenStream(); return; }
     // The alerting tab was closed. Another hidden tab with alerts on takes over.
     if (!state.sound && !state.notifyPerm) return;
@@ -2790,13 +2857,19 @@
 
   function syncVisibility(event) {
     if (!state.appActive) return;
+    if (event.type === "pagehide") state.pageAway = true;
+    if (event.type === "pageshow" || (!document.hidden && event.type !== "pagehide")) state.pageAway = false;
+    if (state.pageAway && event.type !== "pagehide") return;
     const wasHidden = state.suspended;
     state.suspended = document.hidden || event.type === "pagehide";
     clearTimeout(state.hideTimer);
     if (state.suspended) {
       cancelRefreshes();
       if (event.type !== "pagehide") {
-        if (state.sound || state.notifyPerm) alertTab(alertTabId);
+        if (state.sound || state.notifyPerm) {
+          if (!wasHidden || !alertTab()) alertTab(alertTabId);
+          if (alertTab() === alertTabId && (event.type === "online" || !state.sse)) connectSSE();
+        }
         state.hideTimer = setTimeout(releaseHiddenStream, 20000);
       } else {
         if (alertTab() === alertTabId) alertTab(null);
@@ -2806,16 +2879,29 @@
       return;
     }
     const now = Date.now();
-    const sseClosed = !state.sse || state.sse.readyState === 2;
-    const sseStale = now - (state.sseLastAt || 0) > 60000;
+    state.lastTick = now;
+    const sseClosed = !state.pollOnly && (!state.sse || state.sse.readyState === 2);
+    const sseStale = !state.pollOnly && now - (state.sseLastAt || 0) > 60000;
     const dataStale = now - (state.summaryAt || 0) >= 30000;
     if (wasHidden || event.persisted || event.type === "online" || sseClosed || dataStale) {
-      if (typeof abortStaleGets === "function") abortStaleGets(0);
+      // Cancel only work that will be replaced. Other reads (drawer, settings,
+      // status verification) have their own deadlines and no automatic replay.
+      if (typeof abortGetsByTag === "function") {
+        abortGetsByTag("summary");
+        abortGetsByTag("events");
+      }
+      if (state.trafficOpen || (typeof location !== "undefined" && location.hash === "#traffic")) {
+        openTraffic(true);
+      }
       if (state.dashboardBases) state.dashboardBases = {};
       if (state.rulesPending) ensureRules();
-      if ((sseClosed || sseStale) && now - (state.sseReconnectAt || 0) >= 3000) connectSSE();
+      if ((sseClosed || sseStale || event.type === "online" || (wasHidden && state.pollOnly)) &&
+          now - (state.sseReconnectAt || 0) >= 3000) connectSSE();
       state.wakeGraceUntil = now + 10000;
       scheduleRefresh();
+      if (state.currentEvent && !drawerBusy && !$("drawer-backdrop").classList.contains("hidden")) {
+        openDrawer(state.currentEvent.id).catch(err => showToast(err.message));
+      }
       const modal = $("modal-backdrop");
       if (modal && modal.classList && !modal.classList.contains("hidden") && typeof loadModalTab === "function") {
         loadModalTab(getActiveModalTab()).catch((err) => showToast(err.message || t`加载失败`));
@@ -2828,7 +2914,10 @@
   window.addEventListener("focus", syncVisibility);
   window.addEventListener("online", syncVisibility);
   function wakeOnInteraction() {
-    if (state.appActive && state.suspended && !document.hidden) syncVisibility({ type: "focus" });
+    if (state.appActive && !document.hidden &&
+        (state.suspended || Date.now() - state.lastTick > 45000)) {
+      syncVisibility({type:"focus", persisted:true});
+    }
   }
   document.addEventListener("pointerdown", wakeOnInteraction, { passive: true });
   document.addEventListener("keydown", wakeOnInteraction);
@@ -2840,6 +2929,8 @@
   function updateFeed(name, status) {
     const feeds = state.feeds ||= {};
     feeds[name] = status;
+    $("recover-dashboard").classList.toggle("hidden",
+      !Object.values(feeds).some(value => value === "error" || value === "stale"));
     const k = state.kpi;
     const nodes = (state.nodes || []).filter(n => n.enabled);
     const messages = [];
@@ -3451,7 +3542,7 @@
     syncNodeSelection();
     if (typeof clearEventSelection === "function") clearEventSelection();
     if ($("chk-all")) $("chk-all").disabled = true;
-    if ($("btn-batch-resolve")) $("btn-batch-resolve").disabled = true;
+    if (!state.uncertainBatch && $("btn-batch-resolve")) $("btn-batch-resolve").disabled = true;
     refreshAll().catch((err) => {
       if (err && err.name !== "AbortError") showToast(err.message || t`加载失败`);
     });
@@ -4064,13 +4155,68 @@
     } catch (_) {}
   }
 
-  function connectSSE() {
-    if (state.sse) state.sse.close();
+  // Leave room for navigation and writes. Three general slots per origin,
+  // plus a spare for a tab that needs live sound or desktop notifications.
+  async function claimStream() {
+    if (state.claimingStream || state.sse || state.pageAway) return;
+    const session = state.sessionVersion;
+    const wanted = () => state.appActive && !state.pageAway && session === state.sessionVersion &&
+      (!document.hidden || ((state.sound || state.notifyPerm) && alertTab() === alertTabId));
+    if (!wanted()) return;
+    const owner = {};
+    state.claimingStream = owner;
+    state.sseReconnectAt = Date.now();
+    try {
+      if (typeof navigator !== "undefined" && navigator.locks) {
+        // close() resolves the callback, but the browser only frees the slot
+        // when the outer request settles. Serialize even immediate reconnects.
+        if (state.slotRequest) await state.slotRequest.catch(() => {});
+        if (!wanted()) return;
+        const slots = state.sound || state.notifyPerm ? [3, 0, 1, 2] : [0, 1, 2];
+        for (const slot of slots) {
+          state.slotRequest = navigator.locks.request("secwatch-stream-" + slot, {ifAvailable:true}, lock => {
+            if (!lock || !wanted() || (slot === 3 && !state.sound && !state.notifyPerm)) return false;
+            const es = openStream();
+            state.streamSlot = slot;
+            return new Promise(resolve => {
+              const close = es.close.bind(es);
+              es.close = () => {
+                if (state.claimingStream === owner) {
+                  state.claimingStream = null;
+                  state.streamSlot = null;
+                }
+                close();
+                resolve(true);
+              };
+            });
+          });
+          if (await state.slotRequest || !wanted()) return;
+        }
+      } else {
+        openStream();
+        return;
+      }
+    } catch (_) {
+      // Storage policy or a disabled streaming API must not stop the dashboard.
+    } finally {
+      if (state.claimingStream === owner) state.claimingStream = null;
+    }
+    if (wanted()) {
+      state.pollOnly = true;
+      $("sse-dot").className = "dot dot-warn";
+      $("sse-text").textContent = t`定时刷新`;
+    }
+  }
+
+  function openStream() {
     const es = new EventSource("/api/stream?compact=1", { withCredentials: true });
+    const catchUp = state.pollOnly;
     state.sse = es;
+    state.pollOnly = false;
+    es.addEventListener("ping", () => { if (state.sse === es) state.sseLastAt = Date.now(); });
     state.sseReconnectAt = Date.now();
     state.sseLastAt = Date.now();
-    let needsSync = false;
+    let needsSync = Boolean(catchUp);
     es.onopen = () => {
       if (state.sse !== es) return;
       state.sseLastAt = Date.now();
@@ -4122,14 +4268,38 @@
       try { change = JSON.parse(e.data); } catch (_) {}
       if (!change.id || change.id === open.id) openDrawer(open.id).catch(() => {});
     });
+    return es;
+  }
+
+  function connectSSE() {
+    if (state.sse) { state.sse.close(); state.sse = null; }
+    claimStream();
     if (!state.pollTimer) {
       state.pollTimer = setInterval(() => {
-        if (!state.appActive || state.suspended || document.hidden || state.refreshTimer !== null) return;
+        if (!state.appActive || (state.pageAway && document.hidden)) return;
         const now = Date.now();
+        const sinceConnect = now - (state.sseReconnectAt || 0);
         const sseBroken = !state.sse || state.sse.readyState === 2 ||
-          (state.sse.readyState === 0 && now - (state.sseReconnectAt || 0) >= 15000) ||
-          now - (state.sseLastAt || 0) > 90000;  // Open but silent: the connection may be dead.
-        if (sseBroken && now - (state.sseReconnectAt || 0) >= 3000) {
+          (state.sse.readyState === 0 && sinceConnect >= 15000) ||
+          now - (state.sseLastAt || 0) > 90000;
+        if (document.hidden) {
+          // Only the elected alert tab repairs its stream. No background feed loads.
+          if ((state.sound || state.notifyPerm) && alertTab() === alertTabId &&
+              sseBroken && sinceConnect >= (state.pollOnly ? 20000 : 3000)) connectSSE();
+          return;
+        }
+        const slept = state.lastTick && now - state.lastTick > 45000;
+        state.lastTick = now;
+        if (state.suspended || slept) {
+          syncVisibility({type:"watchdog", persisted:true});
+          return;
+        }
+        if (state.trafficOpen && now >= state.trafficDue) openTraffic(true);
+        if (state.refreshTimer !== null) return;
+        if (state.feeds.summary === "error" && state.feeds.events === "error" &&
+            now - (state.lastRecovery || 0) >= 60000) recoverDashboard();
+        if (state.pollOnly && !state.sse && now - state.sseReconnectAt >= 20000) claimStream();
+        if (!state.pollOnly && sseBroken && now - (state.sseReconnectAt || 0) >= 3000) {
           connectSSE();
           state.wakeGraceUntil = Math.max(state.wakeGraceUntil || 0, now + 10000);
           scheduleRefresh();
@@ -4142,7 +4312,8 @@
               state.feeds[feed] === "ok" && sinceStart > 10000 &&
               now >= (state.wakeGraceUntil || 0)) updateFeed(feed, "stale");
           // Keep detecting outages even when the stream goes quiet.
-          if (sinceStart >= (feed === "summary" ? 30000 : 60000)) queueFeed(feed, 0);
+          const period = state.pollOnly || state.feeds[feed] === "error" ? 15000 : (feed === "summary" ? 30000 : 60000);
+          if (sinceStart >= period) queueFeed(feed, 0);
         }
       }, 5000);
     }
@@ -4609,8 +4780,20 @@
     const value = e.target.closest("button")?.dataset.value;
     if (value) applyThemeMode(value);
   });
+  function syncAlertStream() {
+    if (state.sound || state.notifyPerm) {
+      if (document.hidden && !state.pageAway) alertTab(alertTabId);
+      if (!state.sse) claimStream();
+    } else {
+      if (alertTab() === alertTabId) alertTab(null);
+      if (state.streamSlot === 3) connectSSE();
+      else releaseHiddenStream();
+    }
+  }
+
   $("btn-sound").addEventListener("click", () => {
     state.sound = !state.sound;
+    syncAlertStream();
     $("btn-sound").setAttribute("aria-checked", String(Boolean(state.sound)));
   });
   $("btn-notify-perm").addEventListener("click", async () => {
@@ -4619,6 +4802,7 @@
       await Notification.requestPermission();
     }
     state.notifyPerm = Notification.permission === "granted" && !state.notifyPerm;
+    syncAlertStream();
     $("btn-notify-perm").setAttribute("aria-checked", String(state.notifyPerm));
   });
 
@@ -4720,6 +4904,25 @@
     searchTimer = setTimeout(() => loadEvents(), 250);
   });
 
+  async function recoverDashboard() {
+    if (!state.appActive || state.recovering || document.hidden) return;
+    const session = state.sessionVersion;
+    state.recovering = true;
+    state.lastRecovery = Date.now();
+    $("recover-dashboard").disabled = true;
+    try {
+      const me = await api("/api/auth/me");
+      if (session !== state.sessionVersion) return;
+      if (Boolean(me.guest) !== state.isGuest || me.via_recovery) return location.reload();
+      syncVisibility({type:"online"});
+    } catch (err) {
+      if (session === state.sessionVersion) showToast(err.message);
+    } finally {
+      state.recovering = false;
+      $("recover-dashboard").disabled = false;
+    }
+  }
+  $("recover-dashboard").onclick = recoverDashboard;
   $("btn-refresh").addEventListener("click", () => manualRefresh());
   $("btn-prev").addEventListener("click", () => {
     $("btn-prev").disabled = true;
@@ -4749,8 +4952,14 @@
     $("chk-all").checked = checked > 0 && checked === boxes.length;
     $("chk-all").indeterminate = checked > 0 && checked < boxes.length;
     const count = state.selectedEventIds.size;
-    $("btn-batch-resolve").textContent = count ? t`批量标记已处理（${count}）` : t`批量标记已处理`;
-    $("btn-batch-resolve").disabled = state.batchSaving || !count;
+    const busy = state.checkingBatch ? t`正在核对处理结果…` :
+      state.batchSaving ? t`正在处理（${state.batchSaving}）…` : "";
+    const retry = state.uncertainBatch ? t`重新核对上批（${state.uncertainBatch.ids.length}）` : "";
+    $("btn-batch-resolve").textContent = busy || retry || (count ? t`批量标记已处理（${count}）` : t`批量标记已处理`);
+    $("fx-batch-resolve").textContent = busy || retry || t`本页批量已处理`;
+    $("fx-batch-resolve").title = retry || t`仅处理本页仍为待审核的事件`;
+    $("fx-batch-resolve").disabled = Boolean(busy);
+    $("btn-batch-resolve").disabled = Boolean(busy) || (!retry && !count);
     $("btn-clear-selection").classList.toggle("hidden", !count);
   }
 
@@ -4776,60 +4985,89 @@
     syncEventSelection();
   });
 
-  $("btn-batch-resolve").addEventListener("click", async () => {
-    const ids = [...state.selectedEventIds];
-    if (!ids.length || state.batchSaving) return;
-    state.batchSaving = true;
+  async function verifyBatch(session) {
+    const {ids, onlyOpen} = state.uncertainBatch;
+    const remove = [];
+    state.checkingBatch = true;
     syncEventSelection();
-    let updated = 0;
-    let skipped = 0;
-    const expectedStatus = $("f-status").value === "open" ? "open" : "";
+    let resolved = 0;
+    for (let start = 0; start < ids.length; start += 100) {
+      const part = ids.slice(start, start + 100);
+      const {statuses} = await api("/api/events/statuses?ids=" + part.join(","));
+      if (session !== state.sessionVersion) return;
+      if (!statuses || typeof statuses !== "object" || Array.isArray(statuses)) throw new Error(t`数据格式异常`);
+      for (const id of part) {
+        const status = statuses[id];
+        if (status !== undefined && !["open","ignored","resolved"].includes(status)) throw new Error(t`数据格式异常`);
+        if (status === "resolved") resolved++;
+        // Keep ignored events eligible for a deliberate transition to resolved
+        // when the original request was not limited to pending events.
+        if (!status || status === "resolved" || (onlyOpen && status !== "open")) remove.push(id);
+      }
+    }
+    // Apply the snapshot only after every chunk was verified.
+    for (const id of remove) state.selectedEventIds.delete(id);
+    state.uncertainBatch = null;
+    showToast(t`已核对 ${ids.length} 条，当前已处理 ${resolved} 条，其余请复核`);
+  }
+
+  async function resolveBatch(ids, onlyOpen) {
+    if (state.batchSaving || (!state.uncertainBatch && !ids.length)) return;
+    const session = state.sessionVersion;
+    state.batchSaving = state.uncertainBatch?.ids.length || ids.length;
+    syncEventSelection();
+    let updated = 0, skipped = 0;
     try {
+      // If even the read-back failed, a subsequent click only checks the outcome.
+      if (state.uncertainBatch) {
+        await verifyBatch(session);
+        return;
+      }
       for (let start = 0; start < ids.length; start += 500) {
         const batch = ids.slice(start, start + 500);
-        const payload = { ids: batch, status: "resolved" };
-        if (expectedStatus) payload.expected_status = expectedStatus;
-        const res = await api("/api/events/batch-status", {
-          method: "POST", body: JSON.stringify(payload),
-        });
-        updated += Number(res.updated || 0);
+        const payload = {ids: batch, status: "resolved"};
+        if (onlyOpen) payload.expected_status = "open";
+        let res;
+        try {
+          res = await api("/api/events/batch-status", {method:"POST", body:JSON.stringify(payload)});
+          if (!Number.isSafeInteger(res.updated)) throw new Error(t`数据格式异常`);
+        } catch (err) {
+          if (session !== state.sessionVersion) return;
+          if (err.status && err.status < 500) { showToast(err.message); return; }
+          state.uncertainBatch = {ids:batch, onlyOpen};
+          await verifyBatch(session);
+          return;
+        }
+        if (session !== state.sessionVersion) return;
+        updated += res.updated;
         skipped += Number(res.skipped || 0);
         for (const id of batch) state.selectedEventIds.delete(id);
       }
       showToast(skipped > 0 ? t`已标记 ${updated} 条为已处理，跳过 ${skipped} 条已变更记录` : t`已标记 ${updated} 条为已处理`);
-    } catch (err) {
-      showToast(err.message);
+    } catch (_) {
+      if (session === state.sessionVersion) showToast(t`结果暂时无法确认，请点击重新核对上批，勿重复提交`);
     } finally {
-      state.batchSaving = false;
-      syncEventSelection();
-      scheduleRefresh();
+      if (session === state.sessionVersion) {
+        state.batchSaving = false;
+        state.checkingBatch = false;
+        syncEventSelection();
+        scheduleRefresh();
+      }
     }
-  });
+  }
+
+  $("btn-batch-resolve").addEventListener("click", () =>
+    resolveBatch([...state.selectedEventIds], $("f-status").value === "open"));
 
   $("fx-batch-resolve").addEventListener("click", async () => {
     if (state.batchSaving) return;
+    if (state.uncertainBatch) return resolveBatch([], true);
     const ids = [...$("fx-events").querySelectorAll('[data-fx-id][data-risk]:not([data-risk=""])')]
       .map((el) => Number(el.dataset.fxId))
       .filter((id) => Number.isSafeInteger(id) && id > 0);
     if (!ids.length) { showToast(t`本页暂无待审核事件`); return; }
     if (!window.confirm(t`确认将本页 ${ids.length} 条待审核事件批量标记为已处理？`)) return;
-    state.batchSaving = true;
-    $("fx-batch-resolve").disabled = true;
-    try {
-      const res = await api("/api/events/batch-status", {
-        method: "POST",
-        body: JSON.stringify({ ids, status: "resolved", expected_status: "open" }),
-      });
-      const updated = Number(res.updated || 0);
-      const skipped = Number(res.skipped || 0);
-      showToast(skipped > 0 ? t`已标记 ${updated} 条为已处理，跳过 ${skipped} 条已变更记录` : t`已标记 ${updated} 条为已处理`);
-    } catch (err) {
-      showToast(err.message);
-    } finally {
-      state.batchSaving = false;
-      $("fx-batch-resolve").disabled = false;
-      scheduleRefresh();
-    }
+    await resolveBatch(ids, true);
   });
 
   $("btn-close-drawer").addEventListener("click", () => closeDrawer());
@@ -5415,7 +5653,31 @@
   // Init
   applyLanguage(initialLang);
   applyThemeMode(state.themeMode);
-  resumeSession({ prefetch: true }).catch(() => showLogin()).finally(() => { document.body.hidden = false; });
+  // A failed transport or proxy response says nothing about the session.
+  // Only api() handles a definitive 401. Never render prefetched data before /me.
+  let bootBusy = false, bootTimer, bootAttempts = 0;
+  async function boot() {
+    if (bootBusy || state.appActive || $("boot-screen").classList.contains("hidden")) return;
+    bootBusy = true;
+    clearTimeout(bootTimer);
+    $("boot-retry").disabled = true;
+    try {
+      await resumeSession({ prefetch: bootAttempts === 0 });
+    } catch (_) {
+      if (state.appActive || $("boot-screen").classList.contains("hidden")) return;
+      $("boot-retry").classList.remove("hidden");
+      const delay = [1500, 4000, 10000][bootAttempts++];
+      if (delay) bootTimer = setTimeout(boot, delay);
+    } finally {
+      bootBusy = false;
+      $("boot-retry").disabled = false;
+      document.body.hidden = false;
+    }
+  }
+  $("boot-retry").onclick = boot;
+  window.addEventListener("online", boot);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) boot(); });
+  boot();
 })();
 </script>
 </body>
