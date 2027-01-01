@@ -1363,9 +1363,10 @@
     "连接异常，点击恢复": "Connection problem. Reconnect",
     "定时刷新": "Polling",
     "正在处理（{0}）…": "Processing ({0})…",
+    "重新核对上批（{0}）": "Recheck previous batch ({0})",
     "正在核对处理结果…": "Checking event statuses…",
     "已核对 {0} 条，当前已处理 {1} 条，其余请复核": "Checked {0} events. {1} resolved. Review the rest.",
-    "结果暂时无法确认，请先刷新核对，勿重复提交": "Result unknown. Refresh and verify before resubmitting.",
+    "结果暂时无法确认，请点击重新核对上批，勿重复提交": "Result unknown. Recheck the previous batch before resubmitting.",
     "流量读取失败，请刷新重试": "Traffic unavailable. Refresh to retry.",
     "SecWatch — Debian / Ubuntu 安全监控看板": "SecWatch — Debian / Ubuntu security dashboard",
     "SecWatch 安全看板": "SecWatch security dashboard",
@@ -2790,6 +2791,7 @@
     clearInterval(state.pollTimer);
     state.pollTimer = null;
     state.pollOnly = false;
+    if ((state.sound || state.notifyPerm) && alertTab() === alertTabId) alertTab(null);
     state.dashboardBases = null;
     cancelRefreshes();
   }
@@ -2844,7 +2846,7 @@
   }
 
   function onAlertTabChange(event) {
-    if (event.key !== ALERT_TAB_KEY || !state.appActive || !document.hidden) return;
+    if (event.key !== ALERT_TAB_KEY || !state.appActive || state.pageAway || !document.hidden) return;
     if (event.newValue) { releaseHiddenStream(); return; }
     // The alerting tab was closed. Another hidden tab with alerts on takes over.
     if (!state.sound && !state.notifyPerm) return;
@@ -2855,13 +2857,19 @@
 
   function syncVisibility(event) {
     if (!state.appActive) return;
+    if (event.type === "pagehide") state.pageAway = true;
+    if (event.type === "pageshow" || (!document.hidden && event.type !== "pagehide")) state.pageAway = false;
+    if (state.pageAway && event.type !== "pagehide") return;
     const wasHidden = state.suspended;
     state.suspended = document.hidden || event.type === "pagehide";
     clearTimeout(state.hideTimer);
     if (state.suspended) {
       cancelRefreshes();
       if (event.type !== "pagehide") {
-        if (state.sound || state.notifyPerm) alertTab(alertTabId);
+        if (state.sound || state.notifyPerm) {
+          if (!wasHidden || !alertTab()) alertTab(alertTabId);
+          if (alertTab() === alertTabId && (event.type === "online" || !state.sse)) connectSSE();
+        }
         state.hideTimer = setTimeout(releaseHiddenStream, 20000);
       } else {
         if (alertTab() === alertTabId) alertTab(null);
@@ -2872,8 +2880,8 @@
     }
     const now = Date.now();
     state.lastTick = now;
-    const sseClosed = !state.sse || state.sse.readyState === 2;
-    const sseStale = now - (state.sseLastAt || 0) > 60000;
+    const sseClosed = !state.pollOnly && (!state.sse || state.sse.readyState === 2);
+    const sseStale = !state.pollOnly && now - (state.sseLastAt || 0) > 60000;
     const dataStale = now - (state.summaryAt || 0) >= 30000;
     if (wasHidden || event.persisted || event.type === "online" || sseClosed || dataStale) {
       // Cancel only work that will be replaced. Other reads (drawer, settings,
@@ -2887,7 +2895,8 @@
       }
       if (state.dashboardBases) state.dashboardBases = {};
       if (state.rulesPending) ensureRules();
-      if ((sseClosed || sseStale || event.type === "online") && now - (state.sseReconnectAt || 0) >= 3000) connectSSE();
+      if ((sseClosed || sseStale || event.type === "online" || (wasHidden && state.pollOnly)) &&
+          now - (state.sseReconnectAt || 0) >= 3000) connectSSE();
       state.wakeGraceUntil = now + 10000;
       scheduleRefresh();
       if (state.currentEvent && !drawerBusy && !$("drawer-backdrop").classList.contains("hidden")) {
@@ -4149,9 +4158,9 @@
   // Leave room for navigation and writes. Three general slots per origin,
   // plus a spare for a tab that needs live sound or desktop notifications.
   async function claimStream() {
-    if (state.claimingStream || state.sse) return;
+    if (state.claimingStream || state.sse || state.pageAway) return;
     const session = state.sessionVersion;
-    const wanted = () => state.appActive && session === state.sessionVersion &&
+    const wanted = () => state.appActive && !state.pageAway && session === state.sessionVersion &&
       (!document.hidden || ((state.sound || state.notifyPerm) && alertTab() === alertTabId));
     if (!wanted()) return;
     const owner = {};
@@ -4159,21 +4168,29 @@
     state.sseReconnectAt = Date.now();
     try {
       if (typeof navigator !== "undefined" && navigator.locks) {
+        // close() resolves the callback, but the browser only frees the slot
+        // when the outer request settles. Serialize even immediate reconnects.
+        if (state.slotRequest) await state.slotRequest.catch(() => {});
+        if (!wanted()) return;
         const slots = state.sound || state.notifyPerm ? [3, 0, 1, 2] : [0, 1, 2];
         for (const slot of slots) {
-          const held = await navigator.locks.request("secwatch-stream-" + slot, {ifAvailable:true}, lock => {
-            if (!lock || !wanted()) return false;
+          state.slotRequest = navigator.locks.request("secwatch-stream-" + slot, {ifAvailable:true}, lock => {
+            if (!lock || !wanted() || (slot === 3 && !state.sound && !state.notifyPerm)) return false;
             const es = openStream();
+            state.streamSlot = slot;
             return new Promise(resolve => {
               const close = es.close.bind(es);
               es.close = () => {
-                if (state.claimingStream === owner) state.claimingStream = null;
+                if (state.claimingStream === owner) {
+                  state.claimingStream = null;
+                  state.streamSlot = null;
+                }
                 close();
                 resolve(true);
               };
             });
           });
-          if (held || !wanted()) return;
+          if (await state.slotRequest || !wanted()) return;
         }
       } else {
         openStream();
@@ -4259,8 +4276,18 @@
     claimStream();
     if (!state.pollTimer) {
       state.pollTimer = setInterval(() => {
-        if (!state.appActive || document.hidden) return;
+        if (!state.appActive || (state.pageAway && document.hidden)) return;
         const now = Date.now();
+        const sinceConnect = now - (state.sseReconnectAt || 0);
+        const sseBroken = !state.sse || state.sse.readyState === 2 ||
+          (state.sse.readyState === 0 && sinceConnect >= 15000) ||
+          now - (state.sseLastAt || 0) > 90000;
+        if (document.hidden) {
+          // Only the elected alert tab repairs its stream. No background feed loads.
+          if ((state.sound || state.notifyPerm) && alertTab() === alertTabId &&
+              sseBroken && sinceConnect >= (state.pollOnly ? 20000 : 3000)) connectSSE();
+          return;
+        }
         const slept = state.lastTick && now - state.lastTick > 45000;
         state.lastTick = now;
         if (state.suspended || slept) {
@@ -4271,9 +4298,6 @@
         if (state.refreshTimer !== null) return;
         if (state.feeds.summary === "error" && state.feeds.events === "error" &&
             now - (state.lastRecovery || 0) >= 60000) recoverDashboard();
-        const sseBroken = !state.sse || state.sse.readyState === 2 ||
-          (state.sse.readyState === 0 && now - (state.sseReconnectAt || 0) >= 15000) ||
-          now - (state.sseLastAt || 0) > 90000;  // Open but silent: the connection may be dead.
         if (state.pollOnly && !state.sse && now - state.sseReconnectAt >= 20000) claimStream();
         if (!state.pollOnly && sseBroken && now - (state.sseReconnectAt || 0) >= 3000) {
           connectSSE();
@@ -4756,9 +4780,20 @@
     const value = e.target.closest("button")?.dataset.value;
     if (value) applyThemeMode(value);
   });
+  function syncAlertStream() {
+    if (state.sound || state.notifyPerm) {
+      if (document.hidden && !state.pageAway) alertTab(alertTabId);
+      if (!state.sse) claimStream();
+    } else {
+      if (alertTab() === alertTabId) alertTab(null);
+      if (state.streamSlot === 3) connectSSE();
+      else releaseHiddenStream();
+    }
+  }
+
   $("btn-sound").addEventListener("click", () => {
     state.sound = !state.sound;
-    if (state.sound && state.pollOnly) claimStream();
+    syncAlertStream();
     $("btn-sound").setAttribute("aria-checked", String(Boolean(state.sound)));
   });
   $("btn-notify-perm").addEventListener("click", async () => {
@@ -4767,7 +4802,7 @@
       await Notification.requestPermission();
     }
     state.notifyPerm = Notification.permission === "granted" && !state.notifyPerm;
-    if (state.notifyPerm && state.pollOnly) claimStream();
+    syncAlertStream();
     $("btn-notify-perm").setAttribute("aria-checked", String(state.notifyPerm));
   });
 
@@ -4919,10 +4954,12 @@
     const count = state.selectedEventIds.size;
     const busy = state.checkingBatch ? t`正在核对处理结果…` :
       state.batchSaving ? t`正在处理（${state.batchSaving}）…` : "";
-    $("btn-batch-resolve").textContent = busy || (count ? t`批量标记已处理（${count}）` : t`批量标记已处理`);
-    $("fx-batch-resolve").textContent = busy || t`本页批量已处理`;
+    const retry = state.uncertainBatch ? t`重新核对上批（${state.uncertainBatch.ids.length}）` : "";
+    $("btn-batch-resolve").textContent = busy || retry || (count ? t`批量标记已处理（${count}）` : t`批量标记已处理`);
+    $("fx-batch-resolve").textContent = busy || retry || t`本页批量已处理`;
+    $("fx-batch-resolve").title = retry || t`仅处理本页仍为待审核的事件`;
     $("fx-batch-resolve").disabled = Boolean(busy);
-    $("btn-batch-resolve").disabled = Boolean(busy) || !count;
+    $("btn-batch-resolve").disabled = Boolean(busy) || (!retry && !count);
     $("btn-clear-selection").classList.toggle("hidden", !count);
   }
 
@@ -4949,7 +4986,8 @@
   });
 
   async function verifyBatch(session) {
-    const ids = state.uncertainBatch;
+    const {ids, onlyOpen} = state.uncertainBatch;
+    const remove = [];
     state.checkingBatch = true;
     syncEventSelection();
     let resolved = 0;
@@ -4959,19 +4997,24 @@
       if (session !== state.sessionVersion) return;
       if (!statuses || typeof statuses !== "object" || Array.isArray(statuses)) throw new Error(t`数据格式异常`);
       for (const id of part) {
-        if (statuses[id] === "resolved") resolved++;
-        // Never carry an invisible, removed or already reviewed event into the next write.
-        if (statuses[id] !== "open") state.selectedEventIds.delete(id);
+        const status = statuses[id];
+        if (status !== undefined && !["open","ignored","resolved"].includes(status)) throw new Error(t`数据格式异常`);
+        if (status === "resolved") resolved++;
+        // Keep ignored events eligible for a deliberate transition to resolved
+        // when the original request was not limited to pending events.
+        if (!status || status === "resolved" || (onlyOpen && status !== "open")) remove.push(id);
       }
     }
+    // Apply the snapshot only after every chunk was verified.
+    for (const id of remove) state.selectedEventIds.delete(id);
     state.uncertainBatch = null;
     showToast(t`已核对 ${ids.length} 条，当前已处理 ${resolved} 条，其余请复核`);
   }
 
   async function resolveBatch(ids, onlyOpen) {
-    if (state.batchSaving || !ids.length) return;
+    if (state.batchSaving || (!state.uncertainBatch && !ids.length)) return;
     const session = state.sessionVersion;
-    state.batchSaving = ids.length;
+    state.batchSaving = state.uncertainBatch?.ids.length || ids.length;
     syncEventSelection();
     let updated = 0, skipped = 0;
     try {
@@ -4991,7 +5034,7 @@
         } catch (err) {
           if (session !== state.sessionVersion) return;
           if (err.status && err.status < 500) { showToast(err.message); return; }
-          state.uncertainBatch = batch;
+          state.uncertainBatch = {ids:batch, onlyOpen};
           await verifyBatch(session);
           return;
         }
@@ -5002,7 +5045,7 @@
       }
       showToast(skipped > 0 ? t`已标记 ${updated} 条为已处理，跳过 ${skipped} 条已变更记录` : t`已标记 ${updated} 条为已处理`);
     } catch (_) {
-      if (session === state.sessionVersion) showToast(t`结果暂时无法确认，请先刷新核对，勿重复提交`);
+      if (session === state.sessionVersion) showToast(t`结果暂时无法确认，请点击重新核对上批，勿重复提交`);
     } finally {
       if (session === state.sessionVersion) {
         state.batchSaving = false;
@@ -5018,6 +5061,7 @@
 
   $("fx-batch-resolve").addEventListener("click", async () => {
     if (state.batchSaving) return;
+    if (state.uncertainBatch) return resolveBatch([], true);
     const ids = [...$("fx-events").querySelectorAll('[data-fx-id][data-risk]:not([data-risk=""])')]
       .map((el) => Number(el.dataset.fxId))
       .filter((id) => Number.isSafeInteger(id) && id > 0);

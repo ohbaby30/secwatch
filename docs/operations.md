@@ -18,9 +18,9 @@ Run Hub commands as root in the Compose directory, `/opt/secwatch-hub` by defaul
 
 If the session check is temporarily unavailable, the page retries automatically. You can also retry after connectivity returns. Sign in again if your session has expired.
 
-Returning to the foreground resynchronizes the overview, events, and any open traffic view. Browsers with Web Locks allow the dashboard to keep up to three regular streams per origin, plus a spare for sound or desktop alerts. A window marked “Polling” refreshes about every 15 seconds and receives no live sound or desktop notifications during that time. For alerts, check that the window with alerts enabled shows “Live”.
+Returning to the foreground resynchronizes the overview, events, and any open traffic view. Browsers with Web Locks allow the dashboard to keep up to three regular streams per origin, plus a spare for sound or desktop alerts. A window marked “Polling” refreshes about every 15 seconds and receives no live sound or desktop notifications during that time. Turning off the last alert option releases the spare stream. Only one hidden alert tab checks and reconnects its stream. Delivery can be delayed while the browser freezes a page. For alerts, check that the window with alerts enabled shows “Live”.
 
-Wait for a batch operation to finish. If the response is lost, the dashboard checks the current status by event ID without resending the write. The result is a snapshot and may include changes by another administrator. If verification fails, the next batch click on that page only retries verification. Review the pending list before submitting again.
+Wait for a batch operation to finish. If the response is lost, the dashboard checks the current status by event ID without resending the write. The result is a snapshot and may include changes by another administrator. If verification fails, select “Recheck previous batch” even if the selection is empty. This action only checks the previous result. Review the selection before submitting a new batch. An ignored event remains selected if the original operation allowed ignored events and it is still ignored.
 
 ## Account recovery
 
