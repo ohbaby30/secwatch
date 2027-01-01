@@ -2917,6 +2917,17 @@ class Database:
             conn.execute("UPDATE events SET whitelisted=1 WHERE id=?", (event_id,))
             return "ok", self.get_event(event_id), matched
 
+    def event_statuses(self, event_ids: List[int]) -> Dict[int, str]:
+        """Read back an uncertain write without fetching event evidence."""
+        if not event_ids:
+            return {}
+        placeholders = ",".join("?" for _ in event_ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT id, status FROM events WHERE id IN ({placeholders})", event_ids,
+            )
+            return {row["id"]: row["status"] for row in rows}
+
     def batch_update_event_status(
         self, event_ids: List[int], status: str, *, expected_status: Optional[str] = None,
     ) -> int:

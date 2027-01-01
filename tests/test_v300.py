@@ -217,6 +217,32 @@ class BatchOptimisticAndCrossNodeTests(unittest.TestCase):
         self.h.runtime.db.create_node("n1", "node-one", "h1")
         self.h.runtime.db.create_node("n2", "=CMD|node-two", "h2")
 
+    def test_quiet_stream_exposes_ping_to_the_browser(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.h.port, timeout=4)
+        self.addCleanup(conn.close)
+        with patch.object(hub_app, "SSE_PING_INTERVAL", 0.05), patch.object(
+            hub_app, "SSE_SESSION_CHECK_INTERVAL", 0.05,
+        ):
+            conn.request("GET", "/api/stream?compact=1", headers={"Cookie": self.cookie})
+            response = conn.getresponse()
+            self.addCleanup(response.close)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.readline(), b": connected\n")
+            self.assertEqual(response.readline(), b"\n")
+            self.assertEqual(response.readline(), b"event: ping\n")
+            self.assertEqual(response.readline(), b"data: {}\n")
+            self.assertEqual(response.readline(), b"\n")
+
+    def test_status_readback_is_bounded_and_admin_only(self):
+        route = "/api/events/statuses?ids="
+        self.assertEqual(self.h.request("GET", route + "1")[0], 401)
+        for values in ("", "0", "1,-1", "1,a", "9223372036854775808", ",".join(["1"] * 101)):
+            with self.subTest(values=values):
+                self.assertEqual(self.h.request("GET", route + values, cookie=self.cookie)[0], 400)
+        code, _, raw = self.h.request("GET", route + ",".join(["999999"] * 100), cookie=self.cookie)
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw), {"statuses": {}})
+
     def test_optimistic_batch_status_reports_updated_and_skipped(self) -> None:
         now = int(time.time())
         e1 = self.h.runtime.db.insert_event(
@@ -241,6 +267,11 @@ class BatchOptimisticAndCrossNodeTests(unittest.TestCase):
         self.assertEqual(res["skipped"], 1)
         self.assertEqual(self.h.runtime.db.get_event(e1["id"])["status"], "resolved")
         self.assertEqual(self.h.runtime.db.get_event(e2["id"])["status"], "ignored")
+        code, _, raw = self.h.request(
+            "GET", f"/api/events/statuses?ids={e1['id']},{e2['id']}", cookie=self.cookie,
+        )
+        self.assertEqual(code, 200)
+        self.assertEqual(json.loads(raw), {"statuses": {str(e1["id"]): "resolved", str(e2["id"]): "ignored"}})
 
 
 

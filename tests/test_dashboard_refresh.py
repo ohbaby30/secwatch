@@ -38,7 +38,7 @@ const ctx = vm.createContext({t:String.raw, lang:"zh", state, document:{hidden:f
   api:async k=>{requests.push([k,now]);return {}},
   EventSource:class {constructor(){this.readyState=1;} close(){} addEventListener(k,fn){handlers[k]=fn;}}});
 for(const name of ["queueFeed","cancelRefreshes","stopPolling","scheduleRefresh","syncVisibility",
-                   "connectSSE","createRefresher","refreshAll"]) {
+                   "connectSSE","claimStream","openStream","createRefresher","refreshAll"]) {
   vm.runInContext(js.match(new RegExp("^  (?:async )?function "+name+"\\([\\s\\S]*?^  }$","m"))[0],ctx);
 }
 for (const name of ["summary","events"]) {
@@ -112,6 +112,20 @@ const count=k=>requests.filter(r=>r[0]===k).length;
   assert.equal(leaveClosed, 1);
   assert.equal(state.sse, null);
   emit("event_update");ctx.stopPolling();assert.equal(timers.size,0);
+  // A tab opened hidden never sees an initial visibilitychange.
+  ctx.document.hidden=true;state.sound=false;state.suspended=true;ctx.connectSSE();
+  assert.equal(state.sse,null);
+  ctx.document.hidden=false;await advance(5500);
+  assert.ok(state.sse);assert.equal(state.suspended,false);
+  const stream=state.sse;
+  // Three days on a quiet system with only server pings. No reconnect storm.
+  for(let i=0;i<72*360;i++){
+    emit("ping");await advance(10000);
+    assert.equal(state.sse,stream);
+    assert.ok(timers.size<=3);
+  }
+  assert.ok(now-state.summaryAt<45000);assert.ok(now-state.eventsAt<90000);
+  ctx.stopPolling();assert.equal(timers.size,0);
 })().catch(e=>{console.error(e);process.exitCode=1});
 """
         result = subprocess.run(["node", "-e", script, str(page)], text=True,
@@ -289,6 +303,13 @@ const reset=n=>{calls=0;dead=n;limits.length=0;};
   // Do not resend for a session that has ended.
   reset(9); const q=ctx.api("/r"); state.sessionVersion++; await assert.rejects(q); assert.equal(calls,1);
   assert.equal(ctx.api._active.size,0);
+  // Transport ignores abort, even after receiving headers. The UI must still settle.
+  reset(0); ctx.fetch=async()=>{calls++;return {ok:true,status:200,json:()=>new Promise(()=>{})}};
+  await assert.rejects(ctx.api("/w",{method:"POST"}),/可能已生效/);
+  assert.equal(calls,1);
+  ctx.fetch=()=>{calls++;return new Promise(()=>{})};
+  await assert.rejects(ctx.api("/r"),/网络无响应/);
+  assert.equal(calls,3);assert.equal(ctx.api._active.size,0);
 })().catch(e=>{console.error(e);process.exitCode=1});
 """)
 
@@ -324,4 +345,99 @@ a.hide(); a.fire(); assert.ok(a.state.sse);
 b.hide(); b.fire(); assert.ok(b.state.sse); assert.equal(a.state.sse,null);
 b.leave(); tabs.splice(tabs.indexOf(b),1);
 assert.equal(a.opened,1); assert.ok(a.state.sse);
+""")
+
+    def test_uncertain_batch_never_replays_and_does_not_mutate_new_session(self):
+        self.run_node(r"""
+const fs=require("node:fs"),vm=require("node:vm"),assert=require("node:assert/strict");
+const src=fs.readFileSync(process.argv[1],"utf8").split("<script>")[1].split("</script>")[0];
+const state={sessionVersion:1,selectedEventIds:new Set([1,2,3])};
+let posts=0,reads=0,notices=[],refreshes=0;
+const ctx=vm.createContext({state,t:String.raw,syncEventSelection(){},
+  showToast:v=>notices.push(v),scheduleRefresh:()=>refreshes++,
+  api:async(url,opts)=>{
+    if(opts?.method==="POST"){
+      posts++;assert.equal(JSON.parse(opts.body).expected_status,"open");throw Error("timeout");
+    }
+    assert.equal(url,"/api/events/statuses?ids=1,2,3");
+    if(++reads===1)throw Error("offline");
+    return {statuses:{1:"resolved",2:"open",3:"ignored"}};
+  }});
+for(const name of ["resolveBatch","verifyBatch"]){
+  vm.runInContext(src.match(new RegExp("^  async function "+name+"\\([\\s\\S]*?^  }$","m"))[0],ctx);
+}
+(async()=>{
+  const first=ctx.resolveBatch([1,2,3],true);
+  await ctx.resolveBatch([1,2,3],true);
+  await first;
+  assert.equal(state.batchSaving,false);
+  assert.ok(state.uncertainBatch);assert.match(notices[0],/勿重复/);
+  await ctx.resolveBatch([1,2,3],true);
+  assert.equal(posts,1);assert.equal(reads,2);assert.equal(refreshes,2);
+  assert.deepEqual([...state.selectedEventIds],[2]);
+  assert.equal(state.uncertainBatch,null);
+  ctx.api=async()=>{state.sessionVersion++;state.batchSaving=10;return {updated:1}};
+  await ctx.resolveBatch([2],true);
+  assert.deepEqual([...state.selectedEventIds],[2]);assert.equal(state.batchSaving,10);
+})().catch(e=>{console.error(e);process.exitCode=1});
+""")
+
+    def test_stream_slots_reserve_capacity_and_release_on_close(self):
+        self.run_node(r"""
+const fs=require("node:fs"),vm=require("node:vm"),assert=require("node:assert/strict");
+const src=fs.readFileSync(process.argv[1],"utf8").split("<script>")[1].split("</script>")[0];
+const locks=new Set(),tick=()=>new Promise(setImmediate);
+const navigator={locks:{async request(key,opts,callback){
+  assert.equal(opts.ifAvailable,true);
+  if(locks.has(key))return callback(null);
+  locks.add(key);
+  try{return await callback({name:key})}finally{locks.delete(key)}
+}}};
+function tab(sound=false){
+  const state={appActive:true,sessionVersion:1,sound};
+  const ctx=vm.createContext({state,navigator,t:String.raw,document:{hidden:false},$:()=>({}),
+    EventSource:class {addEventListener(){} close(){}},scheduleRefresh(){state.synced=true}});
+  for(const name of ["claimStream","openStream"]){
+    vm.runInContext(src.match(new RegExp("^  (?:async )?function "+name+"\\([\\s\\S]*?^  }$","m"))[0],ctx);
+  }
+  ctx.claimStream();
+  return ctx;
+}
+(async()=>{
+  const tabs=Array.from({length:8},()=>tab());
+  await tick();assert.equal(locks.size,3);
+  assert.equal(tabs.filter(t=>t.state.pollOnly).length,5);
+  const alert=tab(true);await tick();assert.ok(alert.state.sse);assert.equal(locks.size,4);
+  const a=tabs.find(t=>t.state.sse),b=tabs.find(t=>t.state.pollOnly);
+  a.state.sse.close();a.state.sse=null;await tick();
+  b.claimStream();await tick();assert.ok(b.state.sse);b.state.sse.onopen();assert.ok(b.state.synced);
+  for(const t of [...tabs,alert])t.state.sse?.close();
+  await tick();assert.equal(locks.size,0);
+})().catch(e=>{console.error(e);process.exitCode=1});
+""")
+
+    def test_boot_retries_are_bounded_and_do_not_override_login(self):
+        self.run_node(r"""
+const fs=require("node:fs"),vm=require("node:vm"),assert=require("node:assert/strict");
+const src=fs.readFileSync(process.argv[1],"utf8").split("<script>")[1].split("</script>")[0];
+const attempts=[],timers=[],state={appActive:false};
+let hidden=false,login=false,retry=false,online;
+const ctx=vm.createContext({state,document:{body:{},addEventListener(){}},
+  window:{addEventListener(k,f){if(k==="online")online=f}},
+  $:id=>({classList:{contains:()=>hidden,remove(){if(id==="boot-retry")retry=true}}}),
+  clearTimeout(){},setTimeout(fn,ms){timers.push({fn,ms})},
+  showLogin(){login=true},async resumeSession(opts){attempts.push(opts.prefetch);throw Error("503")}});
+vm.runInContext(src.slice(src.indexOf("  let bootBusy"),src.lastIndexOf("})();")),ctx);
+(async()=>{
+  await new Promise(setImmediate);
+  assert.ok(retry);assert.equal(login,false);
+  for(const ms of [1500,4000,10000]){
+    const timer=timers.shift();assert.equal(timer.ms,ms);await timer.fn();
+  }
+  assert.equal(timers.length,0);assert.deepEqual(attempts,[true,false,false,false]);
+  ctx.resumeSession=async()=>{hidden=true;login=true;throw Error("401")};
+  await online();assert.equal(timers.length,0);
+  let resumed=false;ctx.resumeSession=async()=>{resumed=true};
+  await online();assert.equal(resumed,false);assert.equal(timers.length,0);
+})().catch(e=>{console.error(e);process.exitCode=1});
 """)
